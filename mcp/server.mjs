@@ -133,8 +133,11 @@ const TOOLS = [
     name: "desktop_click",
     description:
       "Click an element by ref from the most recent desktop_read/desktop_menu." +
-      " Prefers the AX Press action (no mouse, no focus steal); falls back to a mouse event" +
-      " delivered only to that app's event queue. Refs go stale after the next read.",
+      " Background-safe AX paths first: text controls get focused, table rows/cells get" +
+      " selected, everything else gets the Press action — no mouse, no focus change." +
+      " Only when no AX path exists (canvas UIs, mouse:true, right-click) does it fall back" +
+      " to a real mouse click via brief activation (~0.5s, focus and cursor restored;" +
+      " result reports method:hid_activated). Refs go stale after the next read.",
     inputSchema: {
       type: "object",
       properties: {
@@ -142,8 +145,16 @@ const TOOLS = [
         button: { type: "string", enum: ["left", "right"], description: "Default left." },
         action: {
           type: "string",
-          description: "Specific AX action to perform instead of Press (e.g. ShowMenu).",
+          description:
+            "Specific AX action instead of the default (e.g. ShowMenu, Increment, Decrement).",
         },
+        mouse: {
+          type: "boolean",
+          description:
+            "Force a real mouse click at the element's center instead of AX actions" +
+            " (e.g. to SELECT a table row rather than edit its cell).",
+        },
+        clicks: { type: "number", description: "1-3; 2 double-clicks (with mouse:true)." },
       },
       required: ["ref"],
     },
@@ -151,13 +162,14 @@ const TOOLS = [
   {
     name: "desktop_set_value",
     description:
-      "Set a text field's value directly via AX (instant, no keystrokes)." +
+      "Set a control's value directly via AX (instant, no keystrokes): strings for" +
+      " text fields/combo boxes, numbers for sliders/steppers." +
       " Falls back error tells you when to use desktop_click + desktop_type instead.",
     inputSchema: {
       type: "object",
       properties: {
         ref: { type: "string" },
-        value: { type: "string" },
+        value: { type: ["string", "number"] },
       },
       required: ["ref", "value"],
     },
@@ -260,7 +272,9 @@ const TOOLS = [
     name: "desktop_scroll",
     description:
       "Scroll inside an app: at a ref, at x/y, or at the focused window's center." +
-      " dy negative scrolls content down-page (default -5 lines).",
+      " dy negative scrolls content down-page (default -5 lines). Adjusts the enclosing" +
+      " scroll area's scrollbar via AX when one exists (background-safe); otherwise sends" +
+      " a real wheel event via brief activation (method:hid_activated).",
     inputSchema: {
       type: "object",
       properties: {
@@ -277,7 +291,8 @@ const TOOLS = [
     name: "desktop_drag",
     description:
       "Drag from one point/element to another inside one app (from_ref or from_x/from_y" +
-      " to to_ref or to_x/to_y), delivered to that app's event queue only.",
+      " to to_ref or to_x/to_y). Real mouse drag via brief activation (~1s; the user's" +
+      " focus and cursor are restored afterwards).",
     inputSchema: {
       type: "object",
       properties: {
@@ -294,9 +309,9 @@ const TOOLS = [
   {
     name: "desktop_click_at",
     description:
-      "Click at screen coordinates, delivered only to the target app's event queue." +
-      " Fallback for when the AX tree lacks the element (canvas UIs); prefer desktop_click" +
-      " with a ref. clicks:2 double-clicks.",
+      "Click at screen coordinates with a real mouse click via brief activation" +
+      " (~0.5s; focus and cursor restored). Fallback for when the AX tree lacks the" +
+      " element (canvas UIs); prefer desktop_click with a ref. clicks:2 double-clicks.",
     inputSchema: {
       type: "object",
       properties: {

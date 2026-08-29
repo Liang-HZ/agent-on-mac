@@ -225,7 +225,9 @@ func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
   }
   if let name = params["app"] as? String {
     let lower = name.lowercased()
-    let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+    // regular apps first; accessory apps (menu-bar utilities, agents) still reachable
+    let all = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+    let apps = all.filter { $0.activationPolicy == .regular } + all.filter { $0.activationPolicy == .accessory }
     if let hit = apps.first(where: {
       $0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower
     }) ?? apps.first(where: { $0.localizedName?.lowercased().contains(lower) == true }) {
@@ -472,48 +474,200 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   guard let (el, pid) = refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
-  let actions = axActions(el)
-  let wanted = (params["action"] as? String).map { "AX" + $0 } ?? kAXPressAction as String
-  if actions.contains(wanted) {
-    let err = AXUIElementPerformAction(el, wanted as CFString)
-    if err == .success { return ["method": "ax_action", "action": wanted] }
+  let forceMouse = (params["mouse"] as? Bool) == true || (params["button"] as? String) == "right"
+  if !forceMouse {
+    // an explicitly requested AX action is performed as-is (some elements handle
+    // actions they don't advertise — steppers respond to Increment, for example)
+    if let requested = params["action"] as? String {
+      let name = "AX" + requested
+      let err = AXUIElementPerformAction(el, name as CFString)
+      if err == .success { return ["method": "ax_action", "action": name] }
+      throw HelperError("action \(name) failed (AXError \(err.rawValue))")
+    }
+    let role = axString(el, kAXRoleAttribute as String) ?? ""
+    // a click on a table row (or a cell inside one) means: select it — AX-native.
+    // checked before text-focus so cells that happen to be text fields select
+    // their row instead of entering edit mode.
+    var rowEl: AXUIElement? = role == "AXRow" ? el : nil
+    if rowEl == nil {
+      var cursor = el
+      for _ in 0..<3 {
+        guard let parent = axAttr(cursor, kAXParentAttribute as String) else { break }
+        cursor = parent as! AXUIElement
+        if axString(cursor, kAXRoleAttribute as String) == "AXRow" {
+          rowEl = cursor
+          break
+        }
+      }
+    }
+    if let row = rowEl {
+      if AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+        == .success
+      {
+        return ["method": "ax_select_row"]
+      }
+    }
+    // clicking a text control means focusing it — that's the AX-native equivalent
+    if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
+      if AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        == .success
+      {
+        return ["method": "ax_focus"]
+      }
+    }
+    if axActions(el).contains(kAXPressAction as String) {
+      if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
+        return ["method": "ax_action", "action": kAXPressAction as String]
+      }
+    }
   }
-  // fall back to a targeted mouse event at the element's center, delivered to the pid
+  // no AX path left — real mouse click via micro-activation + HID injection
   guard let p = axPoint(el, kAXPositionAttribute as String),
     let s = axSize(el, kAXSizeAttribute as String)
   else {
     throw HelperError("element has no frame and no press action")
   }
   let center = CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
-  postClick(at: center, pid: pid, right: (params["button"] as? String) == "right")
-  return ["method": "cgevent", "at": [Int(center.x), Int(center.y)]]
+  hidMouse(
+    at: center, pid: pid, right: (params["button"] as? String) == "right",
+    clickCount: max(1, min((params["clicks"] as? Int) ?? 1, 3)))
+  return ["method": "hid_activated", "at": [Int(center.x), Int(center.y)]]
 }
 
-func postClick(at point: CGPoint, pid: pid_t, right: Bool) {
-  let src = CGEventSource(stateID: .combinedSessionState)
-  let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
-  let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
-  let button: CGMouseButton = right ? .right : .left
-  let down = CGEvent(
-    mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: button)
-  let up = CGEvent(
-    mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: button)
-  down?.postToPid(pid)
-  usleep(30_000)
-  up?.postToPid(pid)
+// Synthetic mouse events delivered to a background app are routed by the
+// "window under pointer" event fields — with them unset (0), AppKit cannot map
+// the event to a window and drops it. Resolve the target window number from the
+// system window list and stamp it on every mouse/scroll event.
+func windowNumber(pid: pid_t, containing point: CGPoint) -> Int? {
+  guard
+    let infos = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
+      as? [[String: Any]]
+  else { return nil }
+  let candidates = infos.filter {
+    ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
+      && (($0[kCGWindowLayer as String] as? Int) ?? 1) == 0
+  }
+  func contains(_ w: [String: Any]) -> Bool {
+    guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+    return CGRect(
+      x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0
+    ).contains(point)
+  }
+  func onscreen(_ w: [String: Any]) -> Bool {
+    (w[kCGWindowIsOnscreen as String] as? Bool) == true
+  }
+  // apps keep phantom offscreen windows (buffers, panels) whose bounds can overlap
+  // the real one — an onscreen window containing the point always wins
+  let pick =
+    candidates.first(where: { onscreen($0) && contains($0) })
+    ?? candidates.first(where: contains)
+    ?? candidates.first(where: onscreen)
+    ?? candidates.first
+  return pick?[kCGWindowNumber as String] as? Int
+}
+
+// PLATFORM FACT (measured): CGEventPostToPid delivers mouse events to the app,
+// but they arrive with windowNumber 0 and AppKit drops them — keyboard events
+// route fine, mouse events never do, foreground or background, and the private
+// window field (51) breaks coordinates instead. So raw-coordinate operations use
+// the only channel macOS actually honors: real HID injection, wrapped in
+// micro-activation (bring app forward, act, put the user's focus and cursor back).
+
+func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
+  let prev = NSWorkspace.shared.frontmostApplication
+  NSRunningApplication(processIdentifier: pid)?.activate()
+  usleep(300_000)
+  defer {
+    if let prev = prev, prev.processIdentifier != pid {
+      usleep(120_000)
+      prev.activate()
+    }
+  }
+  return try body()
+}
+
+func hidMouse(
+  at point: CGPoint, pid: pid_t, right: Bool = false, clickCount: Int = 1,
+  dragTo: CGPoint? = nil
+) {
+  withActivation(pid) {
+    let savedCursor = CGEvent(source: nil)?.location
+    let src = CGEventSource(stateID: .hidSystemState)
+    let button: CGMouseButton = right ? .right : .left
+    let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
+    let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
+    if let to = dragTo {
+      CGEvent(
+        mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
+        mouseButton: button)?.post(tap: .cghidEventTap)
+      usleep(80_000)
+      let steps = 12
+      for i in 1...steps {
+        let t = Double(i) / Double(steps)
+        let p = CGPoint(
+          x: point.x + (to.x - point.x) * t, y: point.y + (to.y - point.y) * t)
+        CGEvent(
+          mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p,
+          mouseButton: button)?.post(tap: .cghidEventTap)
+        usleep(15_000)
+      }
+      CGEvent(
+        mouseEventSource: src, mouseType: upType, mouseCursorPosition: to,
+        mouseButton: button)?.post(tap: .cghidEventTap)
+    } else {
+      for n in 1...max(1, clickCount) {
+        let down = CGEvent(
+          mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
+          mouseButton: button)
+        let up = CGEvent(
+          mouseEventSource: src, mouseType: upType, mouseCursorPosition: point,
+          mouseButton: button)
+        for ev in [down, up] { ev?.setIntegerValueField(.mouseEventClickState, value: Int64(n)) }
+        down?.post(tap: .cghidEventTap)
+        usleep(40_000)
+        up?.post(tap: .cghidEventTap)
+        if n < clickCount { usleep(90_000) }
+      }
+    }
+    usleep(120_000)
+    if let s = savedCursor { CGWarpMouseCursorPosition(s) }
+  }
 }
 
 func cmdSetValue(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
-  guard let ref = params["ref"] as? String, let value = params["value"] as? String else {
-    throw HelperError("missing ref or value")
-  }
+  guard let ref = params["ref"] as? String else { throw HelperError("missing ref") }
   guard let (el, _) = refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
-  let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
+  // strings for text controls, numbers for sliders/steppers — pass through as-is
+  let value: CFTypeRef
+  if let s = params["value"] as? String {
+    value = s as CFTypeRef
+  } else if let n = params["value"] as? NSNumber {
+    value = n
+  } else {
+    throw HelperError("missing value (string or number)")
+  }
+  let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value)
   guard err == .success else {
     throw HelperError("set_value failed (AXError \(err.rawValue)); try click + type instead")
+  }
+  // AX reports success even on elements that silently ignore the write — verify
+  usleep(50_000)
+  let after = axAttr(el, kAXValueAttribute as String)
+  let stuck: Bool
+  if let s = params["value"] as? String {
+    stuck = (after as? String) == s || ((after as? NSAttributedString)?.string) == s
+  } else if let n = params["value"] as? NSNumber {
+    stuck = abs(((after as? NSNumber)?.doubleValue ?? .nan) - n.doubleValue) < 0.51
+  } else {
+    stuck = false
+  }
+  guard stuck else {
+    throw HelperError(
+      "set_value was accepted but did not stick (element ignores AXValue writes);"
+        + " try click + type instead")
   }
   return ["set": true]
 }
@@ -747,11 +901,13 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   var pid: pid_t
   var point: CGPoint
+  var anchor: AXUIElement? = nil
   if let ref = params["ref"] as? String {
     guard let (el, p) = refs.lookup(ref) else {
       throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
     }
     pid = p
+    anchor = el
     guard let pos = axPoint(el, kAXPositionAttribute as String),
       let sz = axSize(el, kAXSizeAttribute as String)
     else { throw HelperError("element has no frame") }
@@ -759,27 +915,74 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
   } else {
     let app = try resolveApp(params)
     pid = app.processIdentifier
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 2.0)
+    if let w = allAXWindows(axApp).first { anchor = w }
     if let x = params["x"] as? Double, let y = params["y"] as? Double {
       point = CGPoint(x: x, y: y)
-    } else {
-      // center of the focused window
-      let axApp = AXUIElementCreateApplication(pid)
-      AXUIElementSetMessagingTimeout(axApp, 2.0)
-      guard let w = axAttr(axApp, kAXFocusedWindowAttribute as String),
-        let pos = axPoint((w as! AXUIElement), kAXPositionAttribute as String),
-        let sz = axSize((w as! AXUIElement), kAXSizeAttribute as String)
-      else { throw HelperError("no focused window to scroll; pass x/y or ref") }
+    } else if let w = anchor,
+      let pos = axPoint(w, kAXPositionAttribute as String),
+      let sz = axSize(w, kAXSizeAttribute as String)
+    {
       point = CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+    } else {
+      throw HelperError("no window to scroll; pass x/y or ref")
     }
   }
-  let dy = Int32((params["dy"] as? Int) ?? -5)  // negative = scroll down (content up)
-  let dx = Int32((params["dx"] as? Int) ?? 0)
-  let src = CGEventSource(stateID: .combinedSessionState)
-  let ev = CGEvent(
-    scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
-  ev?.location = point
-  ev?.postToPid(pid)
-  return ["scrolled": [dx, dy], "at": [Int(point.x), Int(point.y)]]
+  let dy = (params["dy"] as? Int) ?? -5  // negative = scroll down (content up)
+  let dx = (params["dx"] as? Int) ?? 0
+
+  // background-safe path: adjust the enclosing scroll area's scrollbar via AX
+  if let start = anchor {
+    var cursor: AXUIElement? = start
+    var scrollArea: AXUIElement? =
+      axString(start, kAXRoleAttribute as String) == "AXScrollArea" ? start : nil
+    if scrollArea == nil {
+      for _ in 0..<8 {
+        guard let c = cursor, let parent = axAttr(c, kAXParentAttribute as String) else { break }
+        let p = parent as! AXUIElement
+        if axString(p, kAXRoleAttribute as String) == "AXScrollArea" {
+          scrollArea = p
+          break
+        }
+        cursor = p
+      }
+      // a window anchor: look one level down for a scroll area
+      if scrollArea == nil, axString(start, kAXRoleAttribute as String) == "AXWindow" {
+        scrollArea = axChildren(start).first {
+          axString($0, kAXRoleAttribute as String) == "AXScrollArea"
+        }
+      }
+    }
+    if let area = scrollArea,
+      let bar = axAttr(area, "AXVerticalScrollBar"),
+      let current = (axAttr((bar as! AXUIElement), kAXValueAttribute as String) as? NSNumber)?
+        .doubleValue
+    {
+      let next = min(1.0, max(0.0, current + Double(-dy) * 0.05))
+      if AXUIElementSetAttributeValue(
+        (bar as! AXUIElement), kAXValueAttribute as CFString, NSNumber(value: next))
+        == .success
+      {
+        return ["method": "ax_scrollbar", "from": current, "to": next]
+      }
+    }
+  }
+
+  // no scrollbar in the AX tree — real wheel event via micro-activation + HID
+  withActivation(pid) {
+    let savedCursor = CGEvent(source: nil)?.location
+    CGWarpMouseCursorPosition(point)  // wheel events route by real pointer position
+    usleep(60_000)
+    let src = CGEventSource(stateID: .hidSystemState)
+    let ev = CGEvent(
+      scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy),
+      wheel2: Int32(dx), wheel3: 0)
+    ev?.post(tap: .cghidEventTap)
+    usleep(80_000)
+    if let s = savedCursor { CGWarpMouseCursorPosition(s) }
+  }
+  return ["scrolled": [dx, dy], "at": [Int(point.x), Int(point.y)], "method": "hid_activated"]
 }
 
 func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
@@ -800,25 +1003,11 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   }
   let from = try pointFrom("from")
   let to = try pointFrom("to")
-  let src = CGEventSource(stateID: .combinedSessionState)
-  CGEvent(
-    mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: from,
-    mouseButton: .left)?.postToPid(pid)
-  usleep(60_000)
-  let steps = 12
-  for i in 1...steps {
-    let t = Double(i) / Double(steps)
-    let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-    let ev = CGEvent(
-      mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p,
-      mouseButton: .left)
-    ev?.postToPid(pid)
-    usleep(15_000)
-  }
-  CGEvent(
-    mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: to,
-    mouseButton: .left)?.postToPid(pid)
-  return ["from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)]]
+  hidMouse(at: from, pid: pid, dragTo: to)
+  return [
+    "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
+    "method": "hid_activated",
+  ]
 }
 
 func matchesQuery(_ d: [String: Any], _ q: String) -> Bool {
@@ -875,12 +1064,11 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
     throw HelperError("missing x/y")
   }
   let point = CGPoint(x: x, y: y)
-  let clicks = (params["clicks"] as? Int) ?? 1
-  for _ in 0..<max(1, min(clicks, 3)) {
-    postClick(at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right")
-    usleep(80_000)
-  }
-  return ["clicked": [Int(x), Int(y)], "clicks": clicks]
+  let clicks = max(1, min((params["clicks"] as? Int) ?? 1, 3))
+  hidMouse(
+    at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
+    clickCount: clicks)
+  return ["clicked": [Int(x), Int(y)], "clicks": clicks, "method": "hid_activated"]
 }
 
 func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {

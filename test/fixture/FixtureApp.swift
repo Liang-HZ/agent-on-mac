@@ -1,0 +1,218 @@
+// AOM Fixture — a tiny AppKit app carrying one of every control type, used by
+// test/e2e-controls.mjs to prove the driver can operate ANY control ANY way.
+// Every interaction writes to the status field, which tests read back via AX.
+// Runs as an accessory app and never activates, so the user's focus is untouched.
+
+import AppKit
+
+final class DragRecorder: NSView {
+  var onEvent: (String) -> Void = { _ in }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func mouseDown(with e: NSEvent) {
+    let p = convert(e.locationInWindow, from: nil)
+    onEvent("drag-down:\(Int(p.x)),\(Int(p.y))")
+  }
+  override func mouseDragged(with e: NSEvent) {
+    onEvent("drag-move")
+  }
+  override func mouseUp(with e: NSEvent) {
+    let p = convert(e.locationInWindow, from: nil)
+    onEvent(e.clickCount >= 2 ? "double-up:\(Int(p.x)),\(Int(p.y))" : "drag-up:\(Int(p.x)),\(Int(p.y))")
+  }
+  override func rightMouseDown(with e: NSEvent) {
+    let menu = NSMenu()
+    let item = NSMenuItem(
+      title: "Fixture Context Action", action: #selector(AppDelegate.contextAction(_:)),
+      keyEquivalent: "")
+    menu.addItem(item)
+    NSMenu.popUpContextMenu(menu, with: e, for: self)
+  }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
+  NSTableViewDelegate, NSTextViewDelegate
+{
+  var window: NSWindow!
+  var status = NSTextField(labelWithString: "status: ready")
+  var check = NSButton(checkboxWithTitle: "Fixture Checkbox", target: nil, action: nil)
+  var radioA = NSButton(radioButtonWithTitle: "Radio Alpha", target: nil, action: nil)
+  var radioB = NSButton(radioButtonWithTitle: "Radio Beta", target: nil, action: nil)
+  var slider = NSSlider(value: 20, minValue: 0, maxValue: 100, target: nil, action: nil)
+  var popup = NSPopUpButton(frame: .zero, pullsDown: false)
+  var combo = NSComboBox()
+  var field = NSTextField(string: "")
+  var stepper = NSStepper()
+  var table = NSTableView()
+  var textView = NSTextView()
+  var scrollPos = NSTextField(labelWithString: "scroll: 0")
+  var docScroll: NSScrollView!
+
+  func set(_ s: String) {
+    status.stringValue = "status: " + s
+  }
+
+  @objc func plainClick(_ s: Any) { set("clicked:plain") }
+  @objc func disabledClick(_ s: Any) { set("clicked:disabled-SHOULD-NEVER-HAPPEN") }
+  @objc func checkToggled(_ s: NSButton) { set("check:\(s.state == .on ? "on" : "off")") }
+  @objc func radioPicked(_ s: NSButton) { set("radio:\(s.title)") }
+  @objc func sliderMoved(_ s: NSSlider) { set("slider:\(Int(s.doubleValue))") }
+  @objc func popupPicked(_ s: NSPopUpButton) { set("popup:\(s.titleOfSelectedItem ?? "?")") }
+  @objc func stepperTicked(_ s: NSStepper) { set("stepper:\(Int(s.doubleValue))") }
+  @objc func fieldChanged(_ s: Any) { set("field:\(field.stringValue)") }
+  @objc func menuAction(_ s: Any) { set("menu:do-thing") }
+  @objc func contextAction(_ s: Any) { set("context:action") }
+  @objc func openSheet(_ s: Any) {
+    let alert = NSAlert()
+    alert.messageText = "Fixture Sheet"
+    alert.informativeText = "confirm or cancel"
+    alert.addButton(withTitle: "Confirm Fixture")
+    alert.addButton(withTitle: "Cancel Fixture")
+    alert.beginSheetModal(for: window) { resp in
+      self.set(resp == .alertFirstButtonReturn ? "sheet:confirmed" : "sheet:cancelled")
+    }
+  }
+
+  func numberOfRows(in tableView: NSTableView) -> Int { 5 }
+  func tableView(_ t: NSTableView, objectValueFor c: NSTableColumn?, row: Int) -> Any? {
+    "Row-\(["Alpha", "Beta", "Gamma", "Delta", "Epsilon"][row])"
+  }
+  func tableViewSelectionDidChange(_ n: Notification) {
+    set("table:row\(table.selectedRow)")
+  }
+  func textDidChange(_ n: Notification) {
+    set("textview:\(textView.string.count)chars")
+  }
+
+  func applicationDidFinishLaunching(_ n: Notification) {
+    let menubar = NSMenu()
+    let appItem = NSMenuItem()
+    menubar.addItem(appItem)
+    let appMenu = NSMenu()
+    appMenu.addItem(
+      NSMenuItem(title: "Quit AOM Fixture", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q"))
+    appItem.submenu = appMenu
+    let actionsItem = NSMenuItem()
+    menubar.addItem(actionsItem)
+    let actions = NSMenu(title: "FixtureActions")
+    let doThing = NSMenuItem(title: "Do Thing", action: #selector(menuAction(_:)), keyEquivalent: "d")
+    doThing.target = self
+    actions.addItem(doThing)
+    actionsItem.submenu = actions
+    NSApp.mainMenu = menubar
+
+    window = NSWindow(
+      contentRect: NSRect(x: 40, y: 60, width: 560, height: 640),
+      styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+    window.title = "AOM Fixture"
+
+    let content = NSStackView()
+    content.orientation = .vertical
+    content.alignment = .leading
+    content.spacing = 8
+    content.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+
+    status.setAccessibilityIdentifier("fixture-status")
+    content.addArrangedSubview(status)
+
+    let plain = NSButton(title: "Plain Button", target: self, action: #selector(plainClick(_:)))
+    let disabled = NSButton(title: "Disabled Button", target: self, action: #selector(disabledClick(_:)))
+    disabled.isEnabled = false
+    let sheetBtn = NSButton(title: "Open Sheet", target: self, action: #selector(openSheet(_:)))
+    let row1 = NSStackView(views: [plain, disabled, sheetBtn])
+    content.addArrangedSubview(row1)
+
+    check.target = self
+    check.action = #selector(checkToggled(_:))
+    radioA.target = self
+    radioA.action = #selector(radioPicked(_:))
+    radioB.target = self
+    radioB.action = #selector(radioPicked(_:))
+    radioA.state = .on
+    content.addArrangedSubview(NSStackView(views: [check, radioA, radioB]))
+
+    slider.target = self
+    slider.action = #selector(sliderMoved(_:))
+    slider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+    slider.setAccessibilityLabel("Fixture Slider")
+    stepper.minValue = 0
+    stepper.maxValue = 10
+    stepper.target = self
+    stepper.action = #selector(stepperTicked(_:))
+    stepper.setAccessibilityLabel("Fixture Stepper")
+    content.addArrangedSubview(NSStackView(views: [slider, stepper]))
+
+    popup.addItems(withTitles: ["Option Alpha", "Option Beta", "Option Gamma"])
+    popup.target = self
+    popup.action = #selector(popupPicked(_:))
+    combo.addItems(withObjectValues: ["Combo One", "Combo Two", "Combo Three"])
+    combo.setAccessibilityLabel("Fixture Combo")
+    combo.widthAnchor.constraint(equalToConstant: 140).isActive = true
+    content.addArrangedSubview(NSStackView(views: [popup, combo]))
+
+    field.placeholderString = "Fixture Field"
+    field.target = self
+    field.action = #selector(fieldChanged(_:))
+    field.widthAnchor.constraint(equalToConstant: 260).isActive = true
+    content.addArrangedSubview(field)
+
+    table.dataSource = self
+    table.delegate = self
+    let col = NSTableColumn(identifier: .init("c"))
+    col.title = "Fixture Rows"
+    col.width = 200
+    table.addTableColumn(col)
+    table.headerView = nil
+    let tScroll = NSScrollView()
+    tScroll.documentView = table
+    tScroll.heightAnchor.constraint(equalToConstant: 110).isActive = true
+    tScroll.widthAnchor.constraint(equalToConstant: 220).isActive = true
+    content.addArrangedSubview(tScroll)
+
+    textView.minSize = NSSize(width: 300, height: 60)
+    textView.maxSize = NSSize(width: 4000, height: 4000)
+    textView.isVerticallyResizable = true
+    textView.autoresizingMask = [.width]
+    textView.delegate = self
+    textView.setAccessibilityLabel("Fixture TextView")
+    docScroll = NSScrollView()
+    docScroll.documentView = textView
+    docScroll.hasVerticalScroller = true
+    docScroll.heightAnchor.constraint(equalToConstant: 70).isActive = true
+    docScroll.widthAnchor.constraint(equalToConstant: 320).isActive = true
+    content.addArrangedSubview(docScroll)
+    NotificationCenter.default.addObserver(
+      forName: NSView.boundsDidChangeNotification, object: docScroll.contentView, queue: .main
+    ) { _ in
+      self.scrollPos.stringValue = "scroll: \(Int(self.docScroll.contentView.bounds.origin.y))"
+    }
+    docScroll.contentView.postsBoundsChangedNotifications = true
+    content.addArrangedSubview(scrollPos)
+
+    let drag = DragRecorder()
+    drag.onEvent = { [weak self] e in self?.set(e) }
+    drag.wantsLayer = true
+    drag.layer?.backgroundColor = NSColor.systemGray.withAlphaComponent(0.3).cgColor
+    drag.heightAnchor.constraint(equalToConstant: 80).isActive = true
+    drag.widthAnchor.constraint(equalToConstant: 320).isActive = true
+    drag.setAccessibilityElement(true)
+    drag.setAccessibilityRole(.button)
+    drag.setAccessibilityLabel("Fixture DragPad")
+    content.addArrangedSubview(drag)
+
+    window.contentView = content
+    // diagnostic channel: prove whether synthetic events reach the app at all
+    NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .scrollWheel]) { e in
+      let p = e.locationInWindow
+      self.scrollPos.stringValue =
+        "saw: \(e.type == .scrollWheel ? "scroll" : "down")@\(Int(p.x)),\(Int(p.y)) win:\(e.windowNumber)"
+      return e
+    }
+    window.orderFrontRegardless()  // visible, but never key — no focus steal
+  }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

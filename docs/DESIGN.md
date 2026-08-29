@@ -94,7 +94,21 @@ macOS 上的任意原生应用
 9. **AXWebArea 只对浏览器跳过**。Electron 应用的整个 UI 就是 WebArea，
    它们没有 agent-in-chrome 可移交，必须走进去读。一刀切跳过等于放弃半壁
    现代桌面应用（最初版本就是这么错的）。
-10. **测试残留会污染后续轮次**。TextEdit 的状态恢复把历史窗口全带回来，Save 作用到
+10. **`CGEventPostToPid` 的鼠标事件是死路**（键盘没事）。事件能到达应用
+    （NSEvent 监视器可见），但 windowNumber 恒为 0，AppKit 无法路由到窗口，
+    前台后台都一样；私有字段 51 能填上窗口号但坐标通道随之错乱。所以坐标类
+    操作（click_at / drag / 无 AX 路径的点击）走系统真正认可的通道：
+    **微激活 + HID 注入 + 光标复位**（`hidMouse`），结果里如实标
+    `method:hid_activated`。这也意味着 cua-driver 的「后台不抢焦点」宣称
+    只可能对键盘/AX 侧成立。
+11. **`click` 是分层语义，不是单一事件**：显式 action > 表格行/单元格 → 写
+    `AXSelected`（选行而不是进编辑）> 文本控件 → 写 `AXFocused`（聚焦）>
+    `AXPress` > HID 兜底。前四层全部后台安全。
+12. **AX 的 set 会假报成功**。对不支持 AXValue 写入的自定义元素，
+    `AXUIElementSetAttributeValue` 返回 .success 但什么都没发生。
+    `set_value` 一律写后回读校验，不一致就报错引导 click+type——
+    静默假成功比报错危险得多。
+13. **测试残留会污染后续轮次**。TextEdit 的状态恢复把历史窗口全带回来，Save 作用到
    指向已删除文件的旧窗口上。E2E 每轮用独立临时目录并显式关窗。
 
 ## 关键行为
@@ -137,7 +151,19 @@ macOS 上的任意原生应用
 - 后台 `cmd+n` 菜单项路径开出新窗口（应用级命令后台可达的证明）✅
 - `menu` Finder 252 项 / TextEdit 快捷键表（`shortcut` 字段）✅
 - Screen Recording 未授权时 `screenshot` 干净降级 ✅
-- `test/smoke.mjs` 协议 7 项 + `test/e2e.mjs` 真应用 9 项，全绿 ✅
+- 测试体系四层、约 49 项断言，全绿 ✅：
+  - `test/smoke.mjs`（7 项）：MCP 协议层
+  - `test/e2e.mjs`（9 项）：真实应用（TextEdit 文本流 + Calculator 按键等价流）
+  - `test/e2e-controls.mjs`（20 项）：**控件全覆盖**，驱动自带 fixture 应用
+    （test/fixture/FixtureApp.swift，一个装齐所有 AppKit 控件的 accessory 程序，
+    每个操作写状态栏、AX 读回断言）：按钮/禁用件 no-op/复选/单选/滑块(数值
+    set_value)/步进器(AX Increment)/下拉选项/组合框/文本域(点击聚焦+unicode
+    打字+set_value)/表格选行/滚动(AX 滚动条)/拖拽/坐标单击/双击/右键上下文
+    菜单/sheet 确认与取消/wait_for gone/窗口最小化；**末项断言整个套件跑完
+    用户前台应用未变**
+  - `test/resilience.mjs`（13 项）：helper 被 kill -9 自动重生、崩溃前 ref 干净
+    报 stale、双会话并发互不串扰、截断标志、wait_for 超时报文、batch 错停+50 上限、
+    应用中途退出、未知应用/键名、set_value 假成功检出、截图降级
 - **23 应用全谱覆盖扫描**（同日，本机在跑的所有常规应用）：原生（WeChat 53 元素、
   企业微信 191、OrbStack 32、TeXShop 19、Console 14）、Electron（Claude Desktop 231、
   ZCode 171、Notion 51）、Java（WebStorm 64）全部可读可操作；浏览器（Chrome 75 +
