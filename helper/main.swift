@@ -148,8 +148,8 @@ func describeElement(_ el: AXUIElement, pid: pid_t, role: String) -> [String: An
 
 func walk(
   _ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int, maxElements: Int,
-  includeMenubar: Bool, allRoles: Bool = false, elements: inout [[String: Any]],
-  texts: inout [String], stats: inout ReadStats
+  includeMenubar: Bool, allRoles: Bool = false, skipWebAreas: Bool = false,
+  elements: inout [[String: Any]], texts: inout [String], stats: inout ReadStats
 ) {
   if stats.truncated { return }
   stats.visited += 1
@@ -167,15 +167,18 @@ func walk(
     for child in axChildren(el) {
       walk(
         child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
-        includeMenubar: includeMenubar, allRoles: allRoles, elements: &elements,
-        texts: &texts, stats: &stats)
+        includeMenubar: includeMenubar, allRoles: allRoles, skipWebAreas: skipWebAreas,
+        elements: &elements, texts: &texts, stats: &stats)
     }
     return
   }
 
-  if role == "AXWebArea" {
+  if role == "AXWebArea" && skipWebAreas {
+    // browsers only: page content belongs to agent-in-chrome (see handoff note).
+    // Electron/WebView apps are NOT skipped — their whole UI is a web area and
+    // there is no browser extension to hand off to.
     stats.webAreasSkipped += 1
-    return  // web content belongs to agent-in-chrome; see handoff note
+    return
   }
   if CONTAINER_SKIP_ROLES.contains(role) && !includeMenubar { return }
 
@@ -200,7 +203,8 @@ func walk(
   for child in axChildren(el) {
     walk(
       child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
-      includeMenubar: includeMenubar, elements: &elements, texts: &texts, stats: &stats)
+      includeMenubar: includeMenubar, skipWebAreas: skipWebAreas, elements: &elements,
+      texts: &texts, stats: &stats)
   }
 }
 
@@ -238,6 +242,21 @@ func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
 struct HelperError: Error {
   let message: String
   init(_ m: String) { message = m }
+}
+
+// kAXWindowsAttribute is filtered by the user's current Space on modern macOS;
+// the focused/main window attributes are not. Union all three so window
+// enumeration doesn't depend on which Space the USER happens to be looking at.
+func allAXWindows(_ axApp: AXUIElement) -> [AXUIElement] {
+  var out: [AXUIElement] = []
+  func add(_ w: AXUIElement) {
+    if !out.contains(where: { CFEqual($0, w) }) { out.append(w) }
+  }
+  for name in [kAXFocusedWindowAttribute as String, kAXMainWindowAttribute as String] {
+    if let w = axAttr(axApp, name) { add((w as! AXUIElement)) }
+  }
+  for w in (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? [] { add(w) }
+  return out
 }
 
 // MARK: - commands
@@ -285,7 +304,7 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
   if wholeApp {
     roots = [axApp]
   } else {
-    let allWindows = (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+    let allWindows = allAXWindows(axApp)
     if let idx = params["window"] as? Int {
       guard idx >= 0 && idx < allWindows.count else {
         throw HelperError("window index \(idx) out of range (\(allWindows.count) windows)")
@@ -294,10 +313,9 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
     } else if let titleQ = (params["window"] as? String)?.lowercased() {
       // window titles are set asynchronously after creation — retry briefly
       var hit: AXUIElement? = nil
-      for attempt in 0..<5 {
-        if attempt > 0 { usleep(200_000) }
-        let ws =
-          (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? allWindows
+      for attempt in 0..<10 {
+        if attempt > 0 { usleep(300_000) }
+        let ws = allAXWindows(axApp)
         hit = ws.first(where: {
           axString($0, kAXTitleAttribute as String)?.lowercased().contains(titleQ) == true
         })
@@ -322,15 +340,45 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
 
+  let isBrowser = BROWSER_BUNDLES.contains(app.bundleIdentifier ?? "")
+  var isChromiumApp = false
+  if !isBrowser {
+    // Electron/Chromium-embedding apps expose their web-area tree only once an
+    // assistive client asks for it; this attribute is Electron's official switch.
+    // Only such apps accept it (.success) — native apps error out, which doubles
+    // as a cheap Electron detector for the retry policy below.
+    isChromiumApp =
+      AXUIElementSetAttributeValue(
+        axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
+  }
+
   var elements: [[String: Any]] = []
   var texts: [String] = []
   var stats = ReadStats()
   let allRoles = (params["all_roles"] as? Bool) ?? false
-  for root in roots {
-    walk(
-      root, pid: pid, depth: 0, maxDepth: maxDepth, maxElements: maxElements,
-      includeMenubar: includeMenubar, allRoles: allRoles, elements: &elements,
-      texts: &texts, stats: &stats)
+  // Electron/Chromium apps populate their AX tree asynchronously after
+  // AXManualAccessibility is set, and the FIRST enable after app launch can take
+  // 10-15s (measured). Retry an empty walk as long as the app does have windows;
+  // once enabled, Chromium keeps the tree on, so later reads are instant.
+  let hasWindows = !allAXWindows(axApp).isEmpty
+  let maxAttempts = hasWindows && isChromiumApp ? 16 : 1
+  for attempt in 0..<maxAttempts {
+    if attempt > 0 {
+      usleep(700_000)
+      AXUIElementSetAttributeValue(
+        axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+    elements.removeAll()
+    texts.removeAll()
+    stats = ReadStats()
+    refs.reset()
+    for root in roots {
+      walk(
+        root, pid: pid, depth: 0, maxDepth: maxDepth, maxElements: maxElements,
+        includeMenubar: includeMenubar, allRoles: allRoles, skipWebAreas: isBrowser,
+        elements: &elements, texts: &texts, stats: &stats)
+    }
+    if !elements.isEmpty || texts.count > 2 { break }
   }
 
   var out: [String: Any] = [
@@ -343,7 +391,18 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
     ],
   ]
   if let t = windowTitle { out["window"] = t }
-  let isBrowser = BROWSER_BUNDLES.contains(app.bundleIdentifier ?? "")
+  if elements.isEmpty && texts.isEmpty {
+    if allAXWindows(axApp).isEmpty {
+      out["hint"] =
+        "the app is running but exposes no windows (closed, minimized to Dock, or hidden). "
+        + "Reopen its window with `open` + activate:true, then read again."
+    } else {
+      out["hint"] =
+        "the window exposes an empty accessibility tree. Some apps (Electron) take "
+        + "~15s to build their tree on the first read after launch — read again; "
+        + "a few suppress accessibility entirely, where screenshot + click_at is the fallback"
+    }
+  }
   if isBrowser {
     out["handoff"] = [
       "reason": stats.webAreasSkipped > 0
@@ -666,7 +725,7 @@ func cmdWindows(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
   let axApp = AXUIElementCreateApplication(app.processIdentifier)
   AXUIElementSetMessagingTimeout(axApp, 2.0)
-  let ws = (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+  let ws = allAXWindows(axApp)
   let focused = axAttr(axApp, kAXFocusedWindowAttribute as String).map { $0 as! AXUIElement }
   var out: [[String: Any]] = []
   for (i, w) in ws.enumerated() {

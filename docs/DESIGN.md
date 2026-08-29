@@ -81,7 +81,20 @@ macOS 上的任意原生应用
    按 enabled 过滤会漏掉真可用的项。现在不过滤，靠正常菜单派发自己校验。
 6. **窗口标题异步设置**。文档窗口刚创建时 title 短暂为空，按标题找窗口做 5×200ms
    有界重试。
-7. **测试残留会污染后续轮次**。TextEdit 的状态恢复把历史窗口全带回来，Save 作用到
+7. **`kAXWindowsAttribute` 被用户当前 Space 过滤**（现代 macOS），用户切个桌面，
+   窗口列表就变空；`kAXFocusedWindowAttribute` / `kAXMainWindowAttribute` 不受影响。
+   所有窗口枚举统一走 `allAXWindows()`：三个来源取并集。不修这条，"能不能读到
+   某个应用"取决于用户此刻人在哪个桌面——按天气变化的 bug。
+8. **Electron/Chromium 应用的 AX 树默认关闭**，要对 app 元素写
+   `AXManualAccessibility=true` 才开，且**首次启用要 10-15 秒**（实测 ZCode：
+   2s 时 8 节点，~15s 后 263 节点）；启用后常驻，后续读取即时。只有 Chromium 系
+   接受这个属性（原生/Java 应用返回 AXError）——set 的返回值就是免费的 Electron
+   判别器，决定空树时要不要长重试。个别应用（VS Code、Bruno）自己禁掉了无障碍
+   支持，外部无法打开，走 screenshot+click_at 兜底。
+9. **AXWebArea 只对浏览器跳过**。Electron 应用的整个 UI 就是 WebArea，
+   它们没有 agent-in-chrome 可移交，必须走进去读。一刀切跳过等于放弃半壁
+   现代桌面应用（最初版本就是这么错的）。
+10. **测试残留会污染后续轮次**。TextEdit 的状态恢复把历史窗口全带回来，Save 作用到
    指向已删除文件的旧窗口上。E2E 每轮用独立临时目录并显式关窗。
 
 ## 关键行为
@@ -125,3 +138,8 @@ macOS 上的任意原生应用
 - `menu` Finder 252 项 / TextEdit 快捷键表（`shortcut` 字段）✅
 - Screen Recording 未授权时 `screenshot` 干净降级 ✅
 - `test/smoke.mjs` 协议 7 项 + `test/e2e.mjs` 真应用 9 项，全绿 ✅
+- **23 应用全谱覆盖扫描**（同日，本机在跑的所有常规应用）：原生（WeChat 53 元素、
+  企业微信 191、OrbStack 32、TeXShop 19、Console 14）、Electron（Claude Desktop 231、
+  ZCode 171、Notion 51）、Java（WebStorm 64）全部可读可操作；浏览器（Chrome 75 +
+  handoff）按设计移交；无窗口应用返回召回指引；已知读不到的两类——自禁无障碍的
+  Electron（VS Code、Bruno）与 Metal 直渲染（Warp、Ghostty）——返回兜底指引 ✅
