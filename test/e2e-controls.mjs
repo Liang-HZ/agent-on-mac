@@ -37,8 +37,8 @@ if (!health.axTrusted) {
 }
 const frontBefore = (await c.tool("desktop_apps")).apps.find((a) => a.frontmost)?.name;
 
-async function refOf(query) {
-  const r = await c.tool("desktop_find", { ...APP, query });
+async function refOf(query, verbose = false) {
+  const r = await c.tool("desktop_find", { ...APP, query, verbose });
   if (!r.elements.length) throw new Error(`no element matching "${query}"`);
   return r.elements[0];
 }
@@ -139,7 +139,7 @@ const scrollLine = (await c.tool("desktop_read", APP)).texts.find((t) => t.start
 check("scroll: viewport moved", scrollLine && scrollLine !== "scroll: 0", scrollLine);
 
 // 13. drag — recorded by the drag pad
-const pad = await refOf("Fixture DragPad");
+const pad = await refOf("Fixture DragPad", true); // frames are opt-in (verbose)
 const [px, py, pw, ph] = pad.frame;
 await c.tool("desktop_drag", {
   ...APP,
@@ -185,6 +185,7 @@ const wins = await c.tool("desktop_windows", APP);
 check("windows: fixture listed", wins.windows.some((w) => w.title === "AOM Fixture"));
 const all = await c.tool("desktop_read", { ...APP, max_elements: 100 });
 const minBtn = all.elements.find((e) => e.subrole === "AXMinimizeButton");
+if (!minBtn) throw new Error("no minimize button in tree");
 await c.tool("desktop_click", { ref: minBtn.ref });
 await sleep(800);
 const winsAfter = await c.tool("desktop_windows", APP);

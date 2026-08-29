@@ -10,21 +10,30 @@ agent 在后台干它的活**。
 
 ## 它能做什么
 
-```
-desktop_open  { app: "Numbers" }                 # 后台拉起，不打扰你
-desktop_wait_for { app: "Numbers", query: "..." }# 等 UI 就绪
-desktop_find  { app: "Numbers", query: "新建" }   # 找到元素，拿 ref
-desktop_click { ref: "ref_3" }                    # AX 动作优先，零鼠标
-desktop_type  { app: "Numbers", text: "第三季度" } # unicode 直投，含 emoji
-desktop_read  { app: "Numbers" }                  # 结构化读回结果
+```jsonc
+// 整个「找到输入框 → 点它 → 打字 → 回车」是一次调用，不是四次往返
+desktop_batch { actions: [
+  { tool: "desktop_find",  params: { app: "Numbers", query: "新建" } },
+  { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },   // ← 取上一步的结果
+  { tool: "desktop_type",  params: { app: "Numbers", text: "第三季度" } },
+  { tool: "desktop_key",   params: { app: "Numbers", key: "return" } },
+]}
+
+desktop_read { app: "Numbers", roles: ["TextField"] }  // 只读你要的角色
+desktop_read { app: "Numbers", diff: true }            // 只回报「刚才那下改变了什么」
+desktop_wait_stable { app: "Numbers" }                 // 等界面不再变，别猜 sleep 多久
 ```
 
-19 个工具：观察（read / find / wait_for / windows / menu / screenshot / apps /
-health）、动作（click / click_at / set_value / type / key / scroll / drag）、
-生命周期（open / quit / activate）、组合（batch）。
+20 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
+screenshot / apps / health）、动作（click / click_at / set_value / type / key /
+scroll / drag）、生命周期（open / quit / activate）、组合（batch）。
 
 设计取向（详见 [docs/DESIGN.md](docs/DESIGN.md)）：
 
+- **为 agent 的成本而设计**：一次读取默认 ~1.3k tokens，按角色过滤降到 ~0.2k，
+  `diff` 模式在界面没变时只要 ~66 tokens；`batch` 能在步骤间取值，
+  把 find→click→type 从三轮往返压成一次调用。这是实测驱动的——
+  最初版本读一个真实应用要 3.5k tokens，其中 89% 是调用方不关心的内容
 - **读得省**：默认只读焦点窗口的可交互元素；菜单栏独立成 `menu`；浏览器窗口
   自动给出移交提示而不是硬啃
 - **动得稳**：优先 AX 动作（`Press`），退而求其次才是投递给目标 pid 的合成事件；
@@ -56,9 +65,14 @@ Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`d
 ## 测试
 
 ```bash
-node test/smoke.mjs   # MCP 协议层（无权限也能跑大半）
-node test/e2e.mjs     # 真应用端到端（TextEdit + 计算器，需要 Accessibility）
+npm test              # 五个套件、67 项断言，含套件间清理
 ```
+
+单跑：`test/smoke.mjs`（协议层）、`test/e2e.mjs`（TextEdit + 计算器）、
+`test/e2e-controls.mjs`（自带 fixture 应用，每类控件每种操作）、
+`test/resilience.mjs`（崩溃恢复、并发、错误语义）、
+`test/efficiency.mjs`（payload 成本预算、batch 取值、wait_stable）。
+除 smoke 外都需要 Accessibility 授权。
 
 ## 安全边界
 

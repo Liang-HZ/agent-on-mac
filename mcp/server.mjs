@@ -116,6 +116,26 @@ const TOOLS = [
         window: {
           description: "Window index (from desktop_windows) or title substring; default focused.",
         },
+        roles: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Only return these roles, e.g. [\"TextArea\",\"PopUpButton\"]. The cheapest way" +
+            " to read a busy app when you know what you are after (skips static text too).",
+        },
+        diff: {
+          type: "boolean",
+          description:
+            "Return only what changed since the previous read of this app instead of the" +
+            " full tree — the cheap way to check whether a click did anything.",
+        },
+        verbose: {
+          type: "boolean",
+          description:
+            "Include frames and full action lists. Needed before coordinate ops" +
+            " (click_at/drag); omitted by default because it doubles the payload.",
+        },
+        max_texts: { type: "number", description: "Static-text cap (default 40)." },
         include_menubar: { type: "boolean", description: "Also walk the menu bar (noisy)." },
         all_windows: { type: "boolean", description: "Walk every window, not just the focused one." },
         max_elements: { type: "number", description: "Element cap (default 400)." },
@@ -269,6 +289,22 @@ const TOOLS = [
     },
   },
   {
+    name: "desktop_wait_stable",
+    description:
+      "Poll until the app's UI stops changing (nothing added or removed for quiet_ms)," +
+      " then return the settled read. Use this instead of guessing sleep durations while" +
+      " an app is loading, rendering, or running a long operation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        timeout_ms: { type: "number", description: "Give up after this long (default 15000)." },
+        quiet_ms: { type: "number", description: "Required quiet period (default 1200)." },
+        roles: { type: "array", items: { type: "string" } },
+      },
+    },
+  },
+  {
     name: "desktop_scroll",
     description:
       "Scroll inside an app: at a ref, at x/y, or at the focused window's center." +
@@ -342,8 +378,13 @@ const TOOLS = [
     name: "desktop_batch",
     description:
       "Run several desktop_* calls in one round trip, sequentially, stopping on the first" +
-      " error. Example: read, click a ref, type, key return. Mirrors agent-in-chrome's" +
-      " browser_batch. Items: {tool, params}.",
+      " error. A param whose value is the string \"$N.path\" is replaced by that value from" +
+      " step N's result — so a whole find→click→type→key sequence is ONE call:\n" +
+      '  [{tool:"desktop_find",params:{app:"X",query:"Send"}},\n' +
+      '   {tool:"desktop_click",params:{ref:"$0.elements[0].ref"}},\n' +
+      '   {tool:"desktop_type",params:{app:"X",text:"hello"}}]\n' +
+      "Prefer this over separate calls: each extra round trip costs far more than the" +
+      " operation itself. Items: {tool, params}.",
     inputSchema: {
       type: "object",
       properties: {
@@ -379,11 +420,58 @@ const TOOL_TO_CMD = {
   desktop_windows: "windows",
   desktop_find: "find",
   desktop_wait_for: "wait_for",
+  desktop_wait_stable: "wait_stable",
   desktop_scroll: "scroll",
   desktop_drag: "drag",
   desktop_click_at: "click_at",
   desktop_screenshot: "screenshot",
 };
+
+// `$0.elements[0].ref` in a batch step's params is replaced with that value from
+// step 0's result. Without this every find→click is two round trips through the
+// model, which is where the wall-clock cost of a desktop task actually lives.
+const REF_TEMPLATE = /^\$(\d+)\.(.+)$/;
+
+function pluck(obj, path) {
+  let cur = obj;
+  for (const seg of path.split(".")) {
+    const m = /^([^[\]]*)((\[\d+\])*)$/.exec(seg);
+    if (!m) throw new Error(`bad path segment "${seg}"`);
+    if (m[1]) {
+      if (cur == null || !(m[1] in cur)) throw new Error(`no "${m[1]}" in step result`);
+      cur = cur[m[1]];
+    }
+    for (const idx of (m[2] || "").match(/\d+/g) || []) {
+      if (!Array.isArray(cur)) throw new Error(`"${seg}" is not an array`);
+      if (cur.length <= +idx) {
+        throw new Error(`index ${idx} out of range (${cur.length} items) at "${seg}"`);
+      }
+      cur = cur[+idx];
+    }
+  }
+  return cur;
+}
+
+function resolveRefs(params, results) {
+  if (typeof params === "string") {
+    const m = REF_TEMPLATE.exec(params);
+    if (!m) return params;
+    const step = +m[1];
+    if (step >= results.length) {
+      throw new Error(`$${step} refers to a step that has not run yet`);
+    }
+    const value = pluck(results[step], m[2]);
+    if (value === undefined) throw new Error(`$${step}.${m[2]} resolved to undefined`);
+    return value;
+  }
+  if (Array.isArray(params)) return params.map((v) => resolveRefs(v, results));
+  if (params && typeof params === "object") {
+    return Object.fromEntries(
+      Object.entries(params).map(([k, v]) => [k, resolveRefs(v, results)])
+    );
+  }
+  return params;
+}
 
 const TRACE = process.env.AGENT_ON_MAC_TRACE === "1";
 
@@ -407,8 +495,15 @@ async function callToolInner(name, args) {
     const results = [];
     for (const [i, step] of (args.actions || []).entries()) {
       if (step.tool === "desktop_batch") throw new Error("desktop_batch cannot nest");
+      let params;
       try {
-        results.push(await callTool(step.tool, step.params || {}));
+        params = resolveRefs(step.params || {}, results);
+      } catch (e) {
+        results.push({ error: String(e.message || e), step: i });
+        return { steps: results, stoppedAt: i };
+      }
+      try {
+        results.push(await callTool(step.tool, params));
       } catch (e) {
         results.push({ error: String(e.message || e), step: i });
         return { steps: results, stoppedAt: i };

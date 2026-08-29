@@ -118,15 +118,28 @@ struct ReadStats {
   var visited = 0
   var emitted = 0
   var webAreasSkipped = 0
+  var textsDropped = 0
   var truncated = false
 }
 
-func describeElement(_ el: AXUIElement, pid: pid_t, role: String) -> [String: Any] {
+// Last successful read per pid, for `diff:true` and for wait_stable.
+var lastReadSignatures: [pid_t: (elements: Set<String>, texts: Set<String>)] = [:]
+// Apps whose AX tree we have successfully read at least once in this process —
+// they don't need the slow Electron cold-start retry any more.
+var warmApps: Set<pid_t> = []
+
+// Actions every ordinary control advertises — listing them per element is pure
+// noise (they were 20% of a real ZCode read). Only unusual ones are worth naming.
+let BORING_ACTIONS: Set<String> = ["AXPress", "AXShowMenu", "AXScrollToVisible", "AXShowDefaultUI"]
+
+func describeElement(_ el: AXUIElement, pid: pid_t, role: String, verbose: Bool = false)
+  -> [String: Any]
+{
   var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role]
   if let sub = axString(el, kAXSubroleAttribute as String) { d["subrole"] = sub }
   if let t = axString(el, kAXTitleAttribute as String), !t.isEmpty { d["title"] = t }
   if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
-    d["value"] = String(v.prefix(200))
+    d["value"] = String(v.prefix(verbose ? 400 : 120))
   }
   if let desc = axString(el, kAXDescriptionAttribute as String), !desc.isEmpty {
     d["desc"] = desc
@@ -134,21 +147,33 @@ func describeElement(_ el: AXUIElement, pid: pid_t, role: String) -> [String: An
   if let ph = axString(el, "AXPlaceholderValue"), !ph.isEmpty { d["placeholder"] = ph }
   if axBool(el, kAXEnabledAttribute as String) == false { d["disabled"] = true }
   if axBool(el, kAXFocusedAttribute as String) == true { d["focused"] = true }
-  if let p = axPoint(el, kAXPositionAttribute as String),
+  // frames only matter for coordinate ops (click_at/drag/scroll) — opt in
+  if verbose, let p = axPoint(el, kAXPositionAttribute as String),
     let s = axSize(el, kAXSizeAttribute as String)
   {
     d["frame"] = [Int(p.x), Int(p.y), Int(s.width), Int(s.height)]
   }
   let actions = axActions(el)
-  if !actions.isEmpty {
-    d["actions"] = actions.map { $0.replacingOccurrences(of: "AX", with: "") }
+  let notable = verbose ? actions : actions.filter { !BORING_ACTIONS.contains($0) }
+  if !notable.isEmpty {
+    d["actions"] = notable.map { $0.replacingOccurrences(of: "AX", with: "") }
   }
   return d
+}
+
+// A stable identity for an element across reads, used for diffing.
+func signature(_ d: [String: Any]) -> String {
+  let parts = ["role", "subrole", "title", "desc", "placeholder", "value"].map {
+    (d[$0] as? String) ?? ""
+  }
+  return parts.joined(separator: "\u{1}")
+    + ((d["disabled"] as? Bool) == true ? "\u{1}d" : "")
 }
 
 func walk(
   _ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int, maxElements: Int,
   includeMenubar: Bool, allRoles: Bool = false, skipWebAreas: Bool = false,
+  verbose: Bool = false, roleFilter: Set<String>? = nil, maxTexts: Int = 40,
   elements: inout [[String: Any]], texts: inout [String], stats: inout ReadStats
 ) {
   if stats.truncated { return }
@@ -162,12 +187,13 @@ func walk(
   guard let role = axString(el, kAXRoleAttribute as String) else { return }
 
   if allRoles {
-    elements.append(describeElement(el, pid: pid, role: role))
+    elements.append(describeElement(el, pid: pid, role: role, verbose: verbose))
     stats.emitted += 1
     for child in axChildren(el) {
       walk(
         child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
         includeMenubar: includeMenubar, allRoles: allRoles, skipWebAreas: skipWebAreas,
+        verbose: verbose, roleFilter: roleFilter, maxTexts: maxTexts,
         elements: &elements, texts: &texts, stats: &stats)
     }
     return
@@ -182,28 +208,40 @@ func walk(
   }
   if CONTAINER_SKIP_ROLES.contains(role) && !includeMenubar { return }
 
+  let wanted = roleFilter.map { $0.contains(role) } ?? true
+
   if INTERACTIVE_ROLES.contains(role) {
-    elements.append(describeElement(el, pid: pid, role: role))
-    stats.emitted += 1
+    if wanted {
+      elements.append(describeElement(el, pid: pid, role: role, verbose: verbose))
+      stats.emitted += 1
+    }
     // menu items and popup buttons can nest further interactive children
   } else if role == "AXStaticText" {
-    if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
-      texts.append(String(v.prefix(400)))
+    // texts are capped: a sidebar's full history list is not what the caller asked for
+    if roleFilter == nil, texts.count < maxTexts,
+      let v = axString(el, kAXValueAttribute as String), !v.isEmpty
+    {
+      texts.append(String(v.prefix(verbose ? 400 : 120)))
+    } else if texts.count >= maxTexts {
+      stats.textsDropped += 1
     }
     return
   } else if role == "AXTable" || role == "AXOutline" {
     // tables get a single entry; rows are usually too many to enumerate blindly
-    var d = describeElement(el, pid: pid, role: role)
-    d["rows"] = axChildren(el).count
-    elements.append(d)
-    stats.emitted += 1
+    if wanted {
+      var d = describeElement(el, pid: pid, role: role, verbose: verbose)
+      d["rows"] = axChildren(el).count
+      elements.append(d)
+      stats.emitted += 1
+    }
     if depth + 2 > maxDepth { return }
   }
 
   for child in axChildren(el) {
     walk(
       child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
-      includeMenubar: includeMenubar, skipWebAreas: skipWebAreas, elements: &elements,
+      includeMenubar: includeMenubar, skipWebAreas: skipWebAreas, verbose: verbose,
+      roleFilter: roleFilter, maxTexts: maxTexts, elements: &elements,
       texts: &texts, stats: &stats)
   }
 }
@@ -358,15 +396,23 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
   var texts: [String] = []
   var stats = ReadStats()
   let allRoles = (params["all_roles"] as? Bool) ?? false
+  let verbose = (params["verbose"] as? Bool) ?? false
+  let maxTexts = (params["max_texts"] as? Int) ?? 40
+  var roleFilter: Set<String>? = nil
+  if let roles = params["roles"] as? [String], !roles.isEmpty {
+    roleFilter = Set(roles.map { $0.hasPrefix("AX") ? $0 : "AX" + $0 })
+  }
   // Electron/Chromium apps populate their AX tree asynchronously after
-  // AXManualAccessibility is set, and the FIRST enable after app launch can take
-  // 10-15s (measured). Retry an empty walk as long as the app does have windows;
-  // once enabled, Chromium keeps the tree on, so later reads are instant.
+  // AXManualAccessibility is set; the FIRST enable after app LAUNCH takes 10-15s
+  // (measured). But once we've read this pid successfully, a later empty read is a
+  // transient render state, not a cold start — retrying 16x there cost 10.7s for
+  // nothing. So: long retry only while the app is still cold, short retry after.
   let hasWindows = !allAXWindows(axApp).isEmpty
-  let maxAttempts = hasWindows && isChromiumApp ? 16 : 1
+  let cold = isChromiumApp && !warmApps.contains(pid)
+  let maxAttempts = hasWindows && isChromiumApp ? (cold ? 16 : 2) : 1
   for attempt in 0..<maxAttempts {
     if attempt > 0 {
-      usleep(700_000)
+      usleep(cold ? 700_000 : 250_000)
       AXUIElementSetAttributeValue(
         axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
@@ -378,10 +424,19 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
       walk(
         root, pid: pid, depth: 0, maxDepth: maxDepth, maxElements: maxElements,
         includeMenubar: includeMenubar, allRoles: allRoles, skipWebAreas: isBrowser,
+        verbose: verbose, roleFilter: roleFilter, maxTexts: maxTexts,
         elements: &elements, texts: &texts, stats: &stats)
     }
     if !elements.isEmpty || texts.count > 2 { break }
   }
+  if !elements.isEmpty { warmApps.insert(pid) }
+
+  // diff mode: report only what changed since this process's last read of the app
+  let wantDiff = (params["diff"] as? Bool) ?? false
+  let elemSigs = Set(elements.map(signature))
+  let textSigs = Set(texts)
+  let previous = lastReadSignatures[pid]
+  if roleFilter == nil { lastReadSignatures[pid] = (elemSigs, textSigs) }
 
   var out: [String: Any] = [
     "app": appInfo(app),
@@ -389,9 +444,33 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
     "texts": texts,
     "stats": [
       "visited": stats.visited, "emitted": elements.count,
-      "truncated": stats.truncated,
+      "truncated": stats.truncated, "textsDropped": stats.textsDropped,
     ],
   ]
+  if wantDiff {
+    guard let prev = previous else {
+      out["diff"] = ["baseline": true, "note": "no earlier read of this app; full result returned"]
+      return out
+    }
+    let addedEls = elements.filter { !prev.elements.contains(signature($0)) }
+    let removedEls = prev.elements.subtracting(elemSigs).map {
+      $0.split(separator: "\u{1}", omittingEmptySubsequences: false).joined(separator: " ")
+        .trimmingCharacters(in: .whitespaces)
+    }
+    let addedTexts = texts.filter { !prev.texts.contains($0) }
+    let removedTexts = Array(prev.texts.subtracting(textSigs))
+    out.removeValue(forKey: "elements")
+    out.removeValue(forKey: "texts")
+    out["diff"] = [
+      "addedElements": addedEls,
+      "removedElements": Array(removedEls.prefix(40)),
+      "addedTexts": addedTexts,
+      "removedTexts": Array(removedTexts.prefix(40)),
+      "unchanged": addedEls.isEmpty && removedEls.isEmpty && addedTexts.isEmpty
+        && removedTexts.isEmpty,
+    ]
+    return out
+  }
   if let t = windowTitle { out["window"] = t }
   if elements.isEmpty && texts.isEmpty {
     if allAXWindows(axApp).isEmpty {
@@ -575,8 +654,16 @@ func windowNumber(pid: pid_t, containing point: CGPoint) -> Int? {
 
 func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
   let prev = NSWorkspace.shared.frontmostApplication
-  NSRunningApplication(processIdentifier: pid)?.activate()
-  usleep(300_000)
+  let target = NSRunningApplication(processIdentifier: pid)
+  target?.activate()
+  // Wait for the app to ACTUALLY be frontmost — a fixed sleep is a race, and
+  // losing it means the synthetic events land in whatever app is still in front.
+  // (Measured: this was the cause of intermittent drag/click_at failures.)
+  for _ in 0..<40 {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+    usleep(25_000)
+  }
+  usleep(80_000)  // let the app finish becoming key before events arrive
   defer {
     if let prev = prev, prev.processIdentifier != pid {
       usleep(120_000)
@@ -1057,6 +1144,38 @@ func cmdWaitFor(_ params: [String: Any]) throws -> [String: Any] {
   }
 }
 
+func cmdWaitStable(_ params: [String: Any]) throws -> [String: Any] {
+  let timeoutMs = min((params["timeout_ms"] as? Int) ?? 15000, 120_000)
+  let quietMs = (params["quiet_ms"] as? Int) ?? 1200
+  let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+  var readParams = params
+  readParams["diff"] = false
+  var lastSig = ""
+  var stableSince = Date()
+  var polls = 0
+  var result: [String: Any] = [:]
+  while true {
+    result = try cmdRead(readParams)
+    polls += 1
+    let els = (result["elements"] as? [[String: Any]]) ?? []
+    let txt = (result["texts"] as? [String]) ?? []
+    let sig = els.map(signature).sorted().joined(separator: "|") + "##"
+      + txt.sorted().joined(separator: "|")
+    if sig != lastSig {
+      lastSig = sig
+      stableSince = Date()
+    } else if Date().timeIntervalSince(stableSince) * 1000 >= Double(quietMs) {
+      result["stable"] = ["polls": polls, "quietMs": quietMs]
+      return result
+    }
+    if Date() > deadline {
+      result["stable"] = ["polls": polls, "timedOut": true]
+      return result
+    }
+    usleep(400_000)
+  }
+}
+
 func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   let app = try resolveApp(params)
@@ -1126,6 +1245,7 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "drag": return try cmdDrag(params)
   case "find": return try cmdFind(params)
   case "wait_for": return try cmdWaitFor(params)
+  case "wait_stable": return try cmdWaitStable(params)
   case "click_at": return try cmdClickAt(params)
   case "screenshot": return try cmdScreenshot(params)
   default: throw HelperError("unknown command \"\(cmd)\"")

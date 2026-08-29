@@ -108,8 +108,41 @@ macOS 上的任意原生应用
     `AXUIElementSetAttributeValue` 返回 .success 但什么都没发生。
     `set_value` 一律写后回读校验，不一致就报错引导 click+type——
     静默假成功比报错危险得多。
-13. **测试残留会污染后续轮次**。TextEdit 的状态恢复把历史窗口全带回来，Save 作用到
+13. **微激活必须等到真的激活**。`activate()` 后固定 `sleep(300ms)` 是竞态：
+    没赶上的那次，合成事件打进了仍在前台的别的应用。表现是 drag/click_at
+    间歇性失败（三轮里挂一轮）。现在轮询 `frontmostApplication` 直到确认是目标
+    进程（上限 1s）再发事件。**任何"等一会儿应该就好了"的固定 sleep 都是这种 bug 的温床。**
+14. **Electron 空树重试要区分冷启动和瞬时状态**。首启确实要 10-15 秒，但**已经
+    成功读过一次**的应用再读空，那是渲染中间态，重试 16 轮 = 白等 10.7 秒。
+    现在按 pid 记「warm」标记：冷的重试 16 轮，热的只重试 2 轮（250ms 间隔）。
+15. **测试残留会污染后续轮次**。TextEdit 的状态恢复把历史窗口全带回来，Save 作用到
    指向已删除文件的旧窗口上。E2E 每轮用独立临时目录并显式关窗。
+
+## 为「被 agent 使用」而设计（不只是「功能可用」）
+
+一次真实的桌面任务（驱动 ZCode 更新 + 建会话 + 选模型 + 发指令）暴露了一件事：
+**工具单次调用只要 41–150ms，但整件事很慢**。慢在两处，都不是延迟问题：
+
+- **每看一眼界面要 3,532 tokens**。读 ZCode 返回 15KB，其中侧边栏的历史任务列表
+  （247 条静态文本）占大头，而调用方要的只是底部那 12 个控件——**89% 是浪费**。
+  模型处理这 3.5k tokens 的时间，远超工具本身。
+- **每个交互至少两轮往返**：`find` 拿 ref、`click` 用 ref，中间夹一次模型推理。
+  真正的墙钟成本在往返次数上，不在工具里。
+
+四条对策，都有 `test/efficiency.mjs` 的断言守着：
+
+1. **默认精简，细节 opt-in**。`frame` 和 `Press/ShowMenu/ScrollToVisible` 这类
+   人人都有的动作从默认输出里去掉（`verbose:true` 要回来，坐标操作前才需要），
+   静态文本默认封顶 40 条并报告丢了多少。实测 3,532 → **1,301 tokens**。
+2. **`roles` 过滤**：知道自己要找什么时按角色读，实测降到 **211 tokens（-94%）**。
+3. **`diff:true`**：只回报比上次读多了/少了什么。界面没变时 **66 tokens**，
+   「刚才那下点中了没有」从此是廉价问题。
+4. **`batch` 支持步骤间取值**：参数写成 `"$0.elements[0].ref"` 就会被替换成第 0 步
+   结果里的那个值，于是 find→click→type→key 是**一次调用**。
+   这条直接把往返次数压掉一个数量级。
+
+配套的 **`wait_stable`**（等界面不再变化）取代盲等 `sleep`——之前监控一个长任务
+只能 `sleep(6)` 轮询六次共 36 秒。
 
 ## 关键行为
 
@@ -133,12 +166,12 @@ macOS 上的任意原生应用
   不要求 Screen Recording（缺了只有 `screenshot` 失败，报错会引导用 `read`）。
 - 无网络、无遥测、无落盘状态（截图临时文件除外）。
 
-## 工具面（19 个 desktop_* 工具）
+## 工具面（20 个 desktop_* 工具）
 
-观察：health / apps / read / find / wait_for / windows / menu / screenshot
+观察：health / apps / read / find / wait_for / wait_stable / windows / menu / screenshot
 动作：click / click_at / set_value / type / key / scroll / drag
 生命周期：open / quit / activate
-组合：batch（顺序执行、错停）
+组合：batch（顺序执行、错停、步骤间取值）
 
 ## 实测记录（2026-08-29，本机）
 
@@ -151,7 +184,11 @@ macOS 上的任意原生应用
 - 后台 `cmd+n` 菜单项路径开出新窗口（应用级命令后台可达的证明）✅
 - `menu` Finder 252 项 / TextEdit 快捷键表（`shortcut` 字段）✅
 - Screen Recording 未授权时 `screenshot` 干净降级 ✅
-- 测试体系四层、约 49 项断言，全绿 ✅：
+- 测试体系五层、约 67 项断言，`npm test` 一键全跑（`scripts/test.sh` 负责套件间
+  清理——共用真实应用，上一轮的残留窗口足以让下一轮失败），全绿 ✅：
+  - `test/efficiency.mjs`（18 项）：默认精简/verbose/roles 过滤/max_texts/diff/
+    batch 取值模板（含越界与前向引用的报错）/warm 读取速度/wait_stable，
+    **带成本预算断言**——payload 涨回去就报警
   - `test/smoke.mjs`（7 项）：MCP 协议层
   - `test/e2e.mjs`（9 项）：真实应用（TextEdit 文本流 + Calculator 按键等价流）
   - `test/e2e-controls.mjs`（20 项）：**控件全覆盖**，驱动自带 fixture 应用

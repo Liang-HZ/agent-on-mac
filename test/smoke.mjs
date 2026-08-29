@@ -40,7 +40,7 @@ check("initialize", init.result?.serverInfo?.name === "agent-on-mac");
 
 const list = await rpc("tools/list", {});
 const names = (list.result?.tools || []).map((t) => t.name);
-check("tools/list has 19 tools", names.length === 19, names.join(","));
+check("tools/list has 20 tools", names.length === 20, names.join(","));
 
 const health = await rpc("tools/call", { name: "desktop_health", arguments: {} });
 const h = JSON.parse(health.result.content[0].text);

@@ -9,10 +9,20 @@
     "url": "git+https://github.com/Liang-HZ/agent-on-mac.git"
   },
   "author": "liangai.org",
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "build": "./scripts/build.sh",
-    "test": "node test/smoke.mjs && node test/e2e.mjs && node test/e2e-controls.mjs && node test/resilience.mjs"
+    "test": "./scripts/test.sh"
   },
-  "files": ["mcp/", "helper/", "scripts/", "docs/", "test/", "README.md", "LICENSE"]
+  "files": [
+    "mcp/",
+    "helper/",
+    "scripts/",
+    "docs/",
+    "test/",
+    "README.md",
+    "LICENSE"
+  ]
 }
