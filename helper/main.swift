@@ -1,0 +1,922 @@
+// agent-on-mac helper (axd) — AX tree reading + targeted event injection for macOS.
+//
+// Protocol: JSON lines over stdio. Request {id, cmd, params}, response {id, ok, data|error}.
+// The MCP server (mcp/server.mjs) keeps one long-lived instance of this process.
+//
+// Design constraints (from the cua-driver field test, docs/DESIGN.md):
+//   - reads default to the frontmost app's focused window; the menu bar is opt-in
+//   - AXWebArea subtrees are skipped with a handoff note pointing at agent-in-chrome
+//   - input goes to a specific pid (AXPress / CGEventPostToPid), never the global queue
+//   - Accessibility is the only required permission; screenshots degrade cleanly
+
+import AppKit
+import ApplicationServices
+import Foundation
+
+let VERSION = "0.1.0"
+
+let BROWSER_BUNDLES: Set<String> = [
+  "com.google.Chrome", "com.google.Chrome.canary", "com.google.Chrome.beta",
+  "org.chromium.Chromium", "com.apple.Safari", "org.mozilla.firefox",
+  "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser",
+  "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "com.duckduckgo.macos.browser",
+]
+
+let INTERACTIVE_ROLES: Set<String> = [
+  "AXButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXTextField",
+  "AXTextArea", "AXComboBox", "AXSlider", "AXLink", "AXMenuItem", "AXMenuBarItem",
+  "AXMenuButton", "AXIncrementor", "AXDisclosureTriangle", "AXSegmentedControl",
+  "AXColorWell", "AXDateField", "AXTimeField", "AXStepper", "AXSwitch",
+]
+
+let CONTAINER_SKIP_ROLES: Set<String> = ["AXMenuBar"]  // skipped unless include_menubar
+
+// MARK: - AX helpers
+
+func axAttr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+  var value: CFTypeRef?
+  let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+  return err == .success ? value : nil
+}
+
+func axString(_ el: AXUIElement, _ name: String) -> String? {
+  guard let v = axAttr(el, name) else { return nil }
+  if let s = v as? String { return s }
+  if let a = v as? NSAttributedString { return a.string }  // SwiftUI apps use these
+  if let n = v as? NSNumber { return n.stringValue }
+  return nil
+}
+
+func axBool(_ el: AXUIElement, _ name: String) -> Bool? {
+  guard let v = axAttr(el, name) else { return nil }
+  return (v as? NSNumber)?.boolValue
+}
+
+func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+  guard let v = axAttr(el, kAXChildrenAttribute as String) else { return [] }
+  return (v as? [AXUIElement]) ?? []
+}
+
+func axPoint(_ el: AXUIElement, _ name: String) -> CGPoint? {
+  guard let v = axAttr(el, name) else { return nil }
+  var pt = CGPoint.zero
+  guard CFGetTypeID(v) == AXValueGetTypeID(),
+    AXValueGetValue((v as! AXValue), .cgPoint, &pt)
+  else { return nil }
+  return pt
+}
+
+func axSize(_ el: AXUIElement, _ name: String) -> CGSize? {
+  guard let v = axAttr(el, name) else { return nil }
+  var sz = CGSize.zero
+  guard CFGetTypeID(v) == AXValueGetTypeID(),
+    AXValueGetValue((v as! AXValue), .cgSize, &sz)
+  else { return nil }
+  return sz
+}
+
+func axActions(_ el: AXUIElement) -> [String] {
+  var names: CFArray?
+  guard AXUIElementCopyActionNames(el, &names) == .success else { return [] }
+  return (names as? [String]) ?? []
+}
+
+// MARK: - ref registry (invalidated on every read)
+
+final class RefRegistry {
+  private var map: [String: AXUIElement] = [:]
+  private var pidOf: [String: pid_t] = [:]
+  private var counter = 0
+  private var generation = 0
+
+  func reset() {
+    map.removeAll()
+    pidOf.removeAll()
+    counter = 0
+    generation += 1
+  }
+
+  func register(_ el: AXUIElement, pid: pid_t) -> String {
+    counter += 1
+    let ref = "ref_\(counter)"
+    map[ref] = el
+    pidOf[ref] = pid
+    return ref
+  }
+
+  func lookup(_ ref: String) -> (AXUIElement, pid_t)? {
+    guard let el = map[ref], let pid = pidOf[ref] else { return nil }
+    return (el, pid)
+  }
+}
+
+let refs = RefRegistry()
+
+// MARK: - tree reading
+
+struct ReadStats {
+  var visited = 0
+  var emitted = 0
+  var webAreasSkipped = 0
+  var truncated = false
+}
+
+func describeElement(_ el: AXUIElement, pid: pid_t, role: String) -> [String: Any] {
+  var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role]
+  if let sub = axString(el, kAXSubroleAttribute as String) { d["subrole"] = sub }
+  if let t = axString(el, kAXTitleAttribute as String), !t.isEmpty { d["title"] = t }
+  if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
+    d["value"] = String(v.prefix(200))
+  }
+  if let desc = axString(el, kAXDescriptionAttribute as String), !desc.isEmpty {
+    d["desc"] = desc
+  }
+  if let ph = axString(el, "AXPlaceholderValue"), !ph.isEmpty { d["placeholder"] = ph }
+  if axBool(el, kAXEnabledAttribute as String) == false { d["disabled"] = true }
+  if axBool(el, kAXFocusedAttribute as String) == true { d["focused"] = true }
+  if let p = axPoint(el, kAXPositionAttribute as String),
+    let s = axSize(el, kAXSizeAttribute as String)
+  {
+    d["frame"] = [Int(p.x), Int(p.y), Int(s.width), Int(s.height)]
+  }
+  let actions = axActions(el)
+  if !actions.isEmpty {
+    d["actions"] = actions.map { $0.replacingOccurrences(of: "AX", with: "") }
+  }
+  return d
+}
+
+func walk(
+  _ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int, maxElements: Int,
+  includeMenubar: Bool, allRoles: Bool = false, elements: inout [[String: Any]],
+  texts: inout [String], stats: inout ReadStats
+) {
+  if stats.truncated { return }
+  stats.visited += 1
+  if elements.count >= maxElements || texts.count >= maxElements * 2
+    || stats.visited > maxElements * 20 || depth > maxDepth
+  {
+    stats.truncated = true
+    return
+  }
+  guard let role = axString(el, kAXRoleAttribute as String) else { return }
+
+  if allRoles {
+    elements.append(describeElement(el, pid: pid, role: role))
+    stats.emitted += 1
+    for child in axChildren(el) {
+      walk(
+        child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
+        includeMenubar: includeMenubar, allRoles: allRoles, elements: &elements,
+        texts: &texts, stats: &stats)
+    }
+    return
+  }
+
+  if role == "AXWebArea" {
+    stats.webAreasSkipped += 1
+    return  // web content belongs to agent-in-chrome; see handoff note
+  }
+  if CONTAINER_SKIP_ROLES.contains(role) && !includeMenubar { return }
+
+  if INTERACTIVE_ROLES.contains(role) {
+    elements.append(describeElement(el, pid: pid, role: role))
+    stats.emitted += 1
+    // menu items and popup buttons can nest further interactive children
+  } else if role == "AXStaticText" {
+    if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
+      texts.append(String(v.prefix(400)))
+    }
+    return
+  } else if role == "AXTable" || role == "AXOutline" {
+    // tables get a single entry; rows are usually too many to enumerate blindly
+    var d = describeElement(el, pid: pid, role: role)
+    d["rows"] = axChildren(el).count
+    elements.append(d)
+    stats.emitted += 1
+    if depth + 2 > maxDepth { return }
+  }
+
+  for child in axChildren(el) {
+    walk(
+      child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
+      includeMenubar: includeMenubar, elements: &elements, texts: &texts, stats: &stats)
+  }
+}
+
+func appInfo(_ app: NSRunningApplication) -> [String: Any] {
+  var d: [String: Any] = ["pid": app.processIdentifier]
+  if let n = app.localizedName { d["name"] = n }
+  if let b = app.bundleIdentifier { d["bundleId"] = b }
+  if app.isActive { d["frontmost"] = true }
+  return d
+}
+
+func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
+  if let pid = params["pid"] as? Int {
+    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+      throw HelperError("no running application with pid \(pid)")
+    }
+    return app
+  }
+  if let name = params["app"] as? String {
+    let lower = name.lowercased()
+    let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+    if let hit = apps.first(where: {
+      $0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower
+    }) ?? apps.first(where: { $0.localizedName?.lowercased().contains(lower) == true }) {
+      return hit
+    }
+    throw HelperError("no running application matching \"\(name)\"; use `apps` to list")
+  }
+  guard let front = NSWorkspace.shared.frontmostApplication else {
+    throw HelperError("no frontmost application")
+  }
+  return front
+}
+
+struct HelperError: Error {
+  let message: String
+  init(_ m: String) { message = m }
+}
+
+// MARK: - commands
+
+func cmdHealth(_ params: [String: Any]) -> [String: Any] {
+  return [
+    "version": VERSION,
+    "axTrusted": AXIsProcessTrusted(),
+    "screenCapture": CGPreflightScreenCaptureAccess(),
+    "pid": ProcessInfo.processInfo.processIdentifier,
+  ]
+}
+
+func cmdApps(_ params: [String: Any]) -> [String: Any] {
+  let apps = NSWorkspace.shared.runningApplications
+    .filter { $0.activationPolicy == .regular }
+    .map(appInfo)
+  return ["apps": apps]
+}
+
+func requireTrust() throws {
+  if !AXIsProcessTrusted() {
+    throw HelperError(
+      "accessibility_not_granted: this process is not trusted for Accessibility. "
+        + "Grant it in System Settings > Privacy & Security > Accessibility "
+        + "(the grant attaches to the host app that launched the MCP server).")
+  }
+}
+
+func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  refs.reset()
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let axApp = AXUIElementCreateApplication(pid)
+  // a busy/hung app must not stall us for the default 6s per attribute
+  AXUIElementSetMessagingTimeout(axApp, 2.0)
+  let includeMenubar = (params["include_menubar"] as? Bool) ?? false
+  let maxElements = (params["max_elements"] as? Int) ?? 400
+  let maxDepth = (params["max_depth"] as? Int) ?? 40
+  let wholeApp = (params["all_windows"] as? Bool) ?? false
+
+  var roots: [AXUIElement] = []
+  var windowTitle: String? = nil
+  if wholeApp {
+    roots = [axApp]
+  } else {
+    let allWindows = (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+    if let idx = params["window"] as? Int {
+      guard idx >= 0 && idx < allWindows.count else {
+        throw HelperError("window index \(idx) out of range (\(allWindows.count) windows)")
+      }
+      roots = [allWindows[idx]]
+    } else if let titleQ = (params["window"] as? String)?.lowercased() {
+      // window titles are set asynchronously after creation — retry briefly
+      var hit: AXUIElement? = nil
+      for attempt in 0..<5 {
+        if attempt > 0 { usleep(200_000) }
+        let ws =
+          (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? allWindows
+        hit = ws.first(where: {
+          axString($0, kAXTitleAttribute as String)?.lowercased().contains(titleQ) == true
+        })
+        if hit != nil { break }
+      }
+      guard let found = hit else {
+        throw HelperError("no window with title containing \"\(titleQ)\"; use `windows`")
+      }
+      roots = [found]
+    } else if let w = axAttr(axApp, kAXFocusedWindowAttribute as String) {
+      roots = [(w as! AXUIElement)]
+    } else if let first = allWindows.first {
+      roots = [first]
+    } else {
+      roots = [axApp]  // apps with no window (menu-bar apps) — read what exists
+    }
+    if let w = roots.first, let t = axString(w, kAXTitleAttribute as String) {
+      windowTitle = t
+    }
+    if includeMenubar, let mb = axAttr(axApp, kAXMenuBarAttribute as String) {
+      roots.append((mb as! AXUIElement))
+    }
+  }
+
+  var elements: [[String: Any]] = []
+  var texts: [String] = []
+  var stats = ReadStats()
+  let allRoles = (params["all_roles"] as? Bool) ?? false
+  for root in roots {
+    walk(
+      root, pid: pid, depth: 0, maxDepth: maxDepth, maxElements: maxElements,
+      includeMenubar: includeMenubar, allRoles: allRoles, elements: &elements,
+      texts: &texts, stats: &stats)
+  }
+
+  var out: [String: Any] = [
+    "app": appInfo(app),
+    "elements": elements,
+    "texts": texts,
+    "stats": [
+      "visited": stats.visited, "emitted": elements.count,
+      "truncated": stats.truncated,
+    ],
+  ]
+  if let t = windowTitle { out["window"] = t }
+  let isBrowser = BROWSER_BUNDLES.contains(app.bundleIdentifier ?? "")
+  if isBrowser {
+    out["handoff"] = [
+      "reason": stats.webAreasSkipped > 0
+        ? "web content areas were skipped (\(stats.webAreasSkipped))"
+        : "this is a browser window; page content is not in the AX tree",
+      "use": "agent-in-chrome browser_* tools for anything inside the page",
+      "note":
+        "native chrome around the page (dialogs, sheets, permission prompts, file pickers) IS in this tree and can be driven here",
+    ]
+  }
+  return out
+}
+
+func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  refs.reset()
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 2.0)
+  guard let mb = axAttr(axApp, kAXMenuBarAttribute as String) else {
+    throw HelperError("application has no menu bar")
+  }
+  let maxElements = (params["max_elements"] as? Int) ?? 600
+
+  func walkMenu(_ el: AXUIElement, path: [String], out: inout [[String: Any]]) {
+    if out.count >= maxElements { return }
+    for child in axChildren(el) {
+      guard let role = axString(child, kAXRoleAttribute as String) else { continue }
+      if role == "AXMenuBarItem" || role == "AXMenuItem" {
+        let title = axString(child, kAXTitleAttribute as String) ?? ""
+        let sub = axChildren(child)
+        if title.isEmpty && sub.isEmpty { continue }
+        var d: [String: Any] = [
+          "ref": refs.register(child, pid: pid),
+          "path": (path + [title]).joined(separator: " > "),
+        ]
+        if axBool(child, kAXEnabledAttribute as String) == false { d["disabled"] = true }
+        if let mark = axString(child, "AXMenuItemMarkChar"), !mark.isEmpty {
+          d["checked"] = true
+        }
+        if let cmdChar = axString(child, "AXMenuItemCmdChar"), !cmdChar.isEmpty {
+          var combo = "cmd"
+          let mods = (axAttr(child, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue ?? 0
+          if mods & 4 != 0 { combo = "ctrl+" + combo }
+          if mods & 2 != 0 { combo += "+opt" }
+          if mods & 1 != 0 { combo += "+shift" }
+          if mods & 8 != 0 { combo = combo.replacingOccurrences(of: "cmd", with: "") }
+          d["shortcut"] = combo + "+" + cmdChar.lowercased()
+        }
+        out.append(d)
+        for menu in sub { walkMenu(menu, path: path + [title], out: &out) }
+      } else {
+        walkMenu(child, path: path, out: &out)
+      }
+    }
+  }
+
+  var items: [[String: Any]] = []
+  walkMenu((mb as! AXUIElement), path: [], out: &items)
+  return ["app": appInfo(app), "items": items]
+}
+
+func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  guard let ref = params["ref"] as? String else { throw HelperError("missing ref") }
+  guard let (el, pid) = refs.lookup(ref) else {
+    throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
+  }
+  let actions = axActions(el)
+  let wanted = (params["action"] as? String).map { "AX" + $0 } ?? kAXPressAction as String
+  if actions.contains(wanted) {
+    let err = AXUIElementPerformAction(el, wanted as CFString)
+    if err == .success { return ["method": "ax_action", "action": wanted] }
+  }
+  // fall back to a targeted mouse event at the element's center, delivered to the pid
+  guard let p = axPoint(el, kAXPositionAttribute as String),
+    let s = axSize(el, kAXSizeAttribute as String)
+  else {
+    throw HelperError("element has no frame and no press action")
+  }
+  let center = CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
+  postClick(at: center, pid: pid, right: (params["button"] as? String) == "right")
+  return ["method": "cgevent", "at": [Int(center.x), Int(center.y)]]
+}
+
+func postClick(at point: CGPoint, pid: pid_t, right: Bool) {
+  let src = CGEventSource(stateID: .combinedSessionState)
+  let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
+  let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
+  let button: CGMouseButton = right ? .right : .left
+  let down = CGEvent(
+    mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: button)
+  let up = CGEvent(
+    mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: button)
+  down?.postToPid(pid)
+  usleep(30_000)
+  up?.postToPid(pid)
+}
+
+func cmdSetValue(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  guard let ref = params["ref"] as? String, let value = params["value"] as? String else {
+    throw HelperError("missing ref or value")
+  }
+  guard let (el, _) = refs.lookup(ref) else {
+    throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
+  }
+  let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value as CFTypeRef)
+  guard err == .success else {
+    throw HelperError("set_value failed (AXError \(err.rawValue)); try click + type instead")
+  }
+  return ["set": true]
+}
+
+func cmdType(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  guard let text = params["text"] as? String else { throw HelperError("missing text") }
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let src = CGEventSource(stateID: .combinedSessionState)
+  // one event pair per grapheme cluster: text views take the whole string either way,
+  // but key-equivalent-driven apps (Calculator-style) only honor one char per event
+  for ch in text {
+    let units = Array(String(ch).utf16)
+    for phase in [true, false] {
+      let ev = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: phase)
+      ev?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+      ev?.postToPid(pid)
+    }
+    usleep(12_000)
+  }
+  return ["typed": text.count]
+}
+
+func findMenuItem(pid: pid_t, char: String, flags: CGEventFlags) -> AXUIElement? {
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 2.0)
+  guard let mb = axAttr(axApp, kAXMenuBarAttribute as String) else { return nil }
+  // AXMenuItemCmdModifiers: bit0 shift, bit1 option, bit2 control, bit3 = cmd NOT held
+  var want = 0
+  if flags.contains(.maskShift) { want |= 1 }
+  if flags.contains(.maskAlternate) { want |= 2 }
+  if flags.contains(.maskControl) { want |= 4 }
+  let target = char.uppercased()
+  var found: AXUIElement?
+  func search(_ el: AXUIElement, depth: Int) {
+    if found != nil || depth > 6 { return }
+    for child in axChildren(el) {
+      if found != nil { return }
+      // NOTE: no enabled-check here — menu validation is lazy, so background apps
+      // report stale enabled states; AXPress dispatches through normal menu
+      // validation anyway, and a genuinely disabled item is a no-op.
+      if let cmdChar = axString(child, "AXMenuItemCmdChar"), cmdChar.uppercased() == target,
+        ((axAttr(child, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue ?? 8) == want
+      {
+        found = child
+        return
+      }
+      search(child, depth: depth + 1)
+    }
+  }
+  search((mb as! AXUIElement), depth: 0)
+  return found
+}
+
+let KEYCODES: [String: CGKeyCode] = [
+  "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51,
+  "escape": 53, "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126,
+  "home": 115, "end": 119, "pageup": 116, "pagedown": 121, "forwarddelete": 117,
+  "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+  "a": 0, "b": 11, "c": 8, "d": 2, "e": 14, "f": 3, "g": 5, "h": 4, "i": 34,
+  "j": 38, "k": 40, "l": 37, "m": 46, "n": 45, "o": 31, "p": 35, "q": 12,
+  "r": 15, "s": 1, "t": 17, "u": 32, "v": 9, "w": 13, "x": 7, "y": 16, "z": 6,
+  "0": 29, "1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26,
+  "8": 28, "9": 25, ",": 43, ".": 47, "/": 44, ";": 41, "'": 39, "[": 33,
+  "]": 30, "\\": 42, "-": 27, "=": 24, "`": 50,
+]
+
+func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  guard let combo = params["key"] as? String else { throw HelperError("missing key") }
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  var flags: CGEventFlags = []
+  var keyName = ""
+  for part in combo.lowercased().split(separator: "+").map(String.init) {
+    switch part {
+    case "cmd", "command", "meta": flags.insert(.maskCommand)
+    case "shift": flags.insert(.maskShift)
+    case "alt", "option", "opt": flags.insert(.maskAlternate)
+    case "ctrl", "control": flags.insert(.maskControl)
+    default: keyName = part
+    }
+  }
+  guard let code = KEYCODES[keyName] else {
+    throw HelperError("unknown key \"\(keyName)\"; known: \(KEYCODES.keys.sorted().joined(separator: ","))")
+  }
+  // Command shortcuts are menu key equivalents. On a background app, injected
+  // events never dispatch them, and even AX-pressing the menu item no-ops when the
+  // command validates against the key window (Save, Close, Print — a background app
+  // has none). Explicit activate:true does the honest thing: micro-activation —
+  // activate the target, inject for real, hand focus back to whoever had it.
+  if (params["activate"] as? Bool) == true {
+    let previous = NSWorkspace.shared.frontmostApplication
+    app.activate()
+    usleep(250_000)
+    defer {
+      if let prev = previous, prev.processIdentifier != pid {
+        usleep(150_000)
+        prev.activate()
+      }
+    }
+    return try injectKey(code: code, flags: flags, pid: pid, combo: combo)
+  }
+  if flags.contains(.maskCommand), keyName.count == 1,
+    let item = findMenuItem(pid: pid, char: keyName, flags: flags)
+  {
+    // works for app-level commands (New, Quit); document-level ones need activate:true
+    if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+      return ["pressed": combo, "method": "menu_item"]
+    }
+  }
+  return try injectKey(code: code, flags: flags, pid: pid, combo: combo)
+}
+
+func injectKey(code: CGKeyCode, flags: CGEventFlags, pid: pid_t, combo: String) throws
+  -> [String: Any]
+{
+  let src = CGEventSource(stateID: .combinedSessionState)
+  // menu key equivalents need the real modifier key events, not just flags on the key
+  let modKeys: [(CGEventFlags, CGKeyCode)] = [
+    (.maskCommand, 55), (.maskShift, 56), (.maskAlternate, 58), (.maskControl, 59),
+  ]
+  var held: [CGKeyCode] = []
+  var acc: CGEventFlags = []
+  for (flag, keyCode) in modKeys where flags.contains(flag) {
+    acc.insert(flag)
+    let ev = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true)
+    ev?.flags = acc
+    ev?.postToPid(pid)
+    held.append(keyCode)
+    usleep(10_000)
+  }
+  let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
+  let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
+  down?.flags = flags
+  up?.flags = flags
+  down?.postToPid(pid)
+  usleep(20_000)
+  up?.postToPid(pid)
+  for keyCode in held.reversed() {
+    usleep(10_000)
+    let ev = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false)
+    acc.remove(modKeys.first(where: { $0.1 == keyCode })!.0)
+    ev?.flags = acc
+    ev?.postToPid(pid)
+  }
+  return ["pressed": combo]
+}
+
+func cmdActivate(_ params: [String: Any]) throws -> [String: Any] {
+  let app = try resolveApp(params)
+  app.activate()
+  return ["activated": app.localizedName ?? "?"]
+}
+
+func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
+  guard let name = params["app"] as? String else { throw HelperError("missing app") }
+  // already running? just report it (activate only on request)
+  if let existing = try? resolveApp(["app": name]) {
+    if (params["activate"] as? Bool) == true { existing.activate() }
+    return ["app": appInfo(existing), "alreadyRunning": true]
+  }
+  let ws = NSWorkspace.shared
+  var appURL: URL? = nil
+  if name.contains(".") , let u = ws.urlForApplication(withBundleIdentifier: name) {
+    appURL = u
+  } else {
+    // resolve by display name via Launch Services (system's own app database)
+    for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities",
+                NSHomeDirectory() + "/Applications"] {
+      let candidate = URL(fileURLWithPath: dir).appendingPathComponent(name + ".app")
+      if FileManager.default.fileExists(atPath: candidate.path) {
+        appURL = candidate
+        break
+      }
+    }
+  }
+  guard let url = appURL else {
+    throw HelperError("application \"\(name)\" not found; pass a bundle id or exact app name")
+  }
+  let cfg = NSWorkspace.OpenConfiguration()
+  cfg.activates = (params["activate"] as? Bool) ?? false
+  var opened: NSRunningApplication?
+  var openErr: Error?
+  let sem = DispatchSemaphore(value: 0)
+  ws.openApplication(at: url, configuration: cfg) { app, err in
+    opened = app
+    openErr = err
+    sem.signal()
+  }
+  _ = sem.wait(timeout: .now() + 15)
+  if let err = openErr { throw HelperError("launch failed: \(err.localizedDescription)") }
+  guard let app = opened else { throw HelperError("launch timed out") }
+  return ["app": appInfo(app), "alreadyRunning": false]
+}
+
+func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
+  let app = try resolveApp(params)
+  guard params["pid"] != nil || params["app"] != nil else {
+    throw HelperError("refusing to quit the frontmost app implicitly; name it explicitly")
+  }
+  let ok = app.terminate()  // graceful terminate only — apps may prompt to save; never force
+  return ["requested": ok, "app": appInfo(app)]
+}
+
+func cmdWindows(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  let app = try resolveApp(params)
+  let axApp = AXUIElementCreateApplication(app.processIdentifier)
+  AXUIElementSetMessagingTimeout(axApp, 2.0)
+  let ws = (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+  let focused = axAttr(axApp, kAXFocusedWindowAttribute as String).map { $0 as! AXUIElement }
+  var out: [[String: Any]] = []
+  for (i, w) in ws.enumerated() {
+    var d: [String: Any] = ["index": i]
+    if let t = axString(w, kAXTitleAttribute as String) { d["title"] = t }
+    if axBool(w, kAXMinimizedAttribute as String) == true { d["minimized"] = true }
+    if let f = focused, CFEqual(f, w) { d["focused"] = true }
+    if let p = axPoint(w, kAXPositionAttribute as String),
+      let s = axSize(w, kAXSizeAttribute as String)
+    {
+      d["frame"] = [Int(p.x), Int(p.y), Int(s.width), Int(s.height)]
+    }
+    out.append(d)
+  }
+  return ["app": appInfo(app), "windows": out]
+}
+
+func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  var pid: pid_t
+  var point: CGPoint
+  if let ref = params["ref"] as? String {
+    guard let (el, p) = refs.lookup(ref) else {
+      throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
+    }
+    pid = p
+    guard let pos = axPoint(el, kAXPositionAttribute as String),
+      let sz = axSize(el, kAXSizeAttribute as String)
+    else { throw HelperError("element has no frame") }
+    point = CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+  } else {
+    let app = try resolveApp(params)
+    pid = app.processIdentifier
+    if let x = params["x"] as? Double, let y = params["y"] as? Double {
+      point = CGPoint(x: x, y: y)
+    } else {
+      // center of the focused window
+      let axApp = AXUIElementCreateApplication(pid)
+      AXUIElementSetMessagingTimeout(axApp, 2.0)
+      guard let w = axAttr(axApp, kAXFocusedWindowAttribute as String),
+        let pos = axPoint((w as! AXUIElement), kAXPositionAttribute as String),
+        let sz = axSize((w as! AXUIElement), kAXSizeAttribute as String)
+      else { throw HelperError("no focused window to scroll; pass x/y or ref") }
+      point = CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+    }
+  }
+  let dy = Int32((params["dy"] as? Int) ?? -5)  // negative = scroll down (content up)
+  let dx = Int32((params["dx"] as? Int) ?? 0)
+  let src = CGEventSource(stateID: .combinedSessionState)
+  let ev = CGEvent(
+    scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0)
+  ev?.location = point
+  ev?.postToPid(pid)
+  return ["scrolled": [dx, dy], "at": [Int(point.x), Int(point.y)]]
+}
+
+func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  func pointFrom(_ prefix: String) throws -> CGPoint {
+    if let ref = params[prefix + "_ref"] as? String {
+      guard let (el, _) = refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
+      guard let pos = axPoint(el, kAXPositionAttribute as String),
+        let sz = axSize(el, kAXSizeAttribute as String)
+      else { throw HelperError("element has no frame") }
+      return CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+    }
+    guard let x = params[prefix + "_x"] as? Double, let y = params[prefix + "_y"] as? Double
+    else { throw HelperError("missing \(prefix)_x/\(prefix)_y or \(prefix)_ref") }
+    return CGPoint(x: x, y: y)
+  }
+  let from = try pointFrom("from")
+  let to = try pointFrom("to")
+  let src = CGEventSource(stateID: .combinedSessionState)
+  CGEvent(
+    mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: from,
+    mouseButton: .left)?.postToPid(pid)
+  usleep(60_000)
+  let steps = 12
+  for i in 1...steps {
+    let t = Double(i) / Double(steps)
+    let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+    let ev = CGEvent(
+      mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p,
+      mouseButton: .left)
+    ev?.postToPid(pid)
+    usleep(15_000)
+  }
+  CGEvent(
+    mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: to,
+    mouseButton: .left)?.postToPid(pid)
+  return ["from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)]]
+}
+
+func matchesQuery(_ d: [String: Any], _ q: String) -> Bool {
+  for key in ["title", "value", "desc", "placeholder", "role", "subrole", "path"] {
+    if let s = d[key] as? String, s.lowercased().contains(q) { return true }
+  }
+  return false
+}
+
+func cmdFind(_ params: [String: Any]) throws -> [String: Any] {
+  guard let query = (params["query"] as? String)?.lowercased(), !query.isEmpty else {
+    throw HelperError("missing query")
+  }
+  var readParams = params
+  readParams["max_elements"] = params["max_elements"] ?? 1500
+  let result = try cmdRead(readParams)
+  var out = result
+  let elements = (result["elements"] as? [[String: Any]]) ?? []
+  out["elements"] = elements.filter { matchesQuery($0, query) }
+  out["texts"] = ((result["texts"] as? [String]) ?? []).filter {
+    $0.lowercased().contains(query)
+  }
+  out["matched"] = (out["elements"] as? [[String: Any]])?.count ?? 0
+  return out
+}
+
+func cmdWaitFor(_ params: [String: Any]) throws -> [String: Any] {
+  guard let query = (params["query"] as? String)?.lowercased(), !query.isEmpty else {
+    throw HelperError("missing query")
+  }
+  let timeoutMs = min((params["timeout_ms"] as? Int) ?? 5000, 20000)
+  let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+  let gone = (params["gone"] as? Bool) ?? false
+  while true {
+    let result = try cmdFind(params)
+    let matched = (result["matched"] as? Int) ?? 0
+    let textHits = ((result["texts"] as? [String]) ?? []).count
+    let present = matched > 0 || textHits > 0
+    if present != gone { return result }
+    if Date() > deadline {
+      throw HelperError(
+        gone
+          ? "wait_for timeout: \"\(query)\" still present after \(timeoutMs)ms"
+          : "wait_for timeout: \"\(query)\" not found after \(timeoutMs)ms")
+    }
+    usleep(250_000)
+  }
+}
+
+func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  let app = try resolveApp(params)
+  guard let x = params["x"] as? Double, let y = params["y"] as? Double else {
+    throw HelperError("missing x/y")
+  }
+  let point = CGPoint(x: x, y: y)
+  let clicks = (params["clicks"] as? Int) ?? 1
+  for _ in 0..<max(1, min(clicks, 3)) {
+    postClick(at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right")
+    usleep(80_000)
+  }
+  return ["clicked": [Int(x), Int(y)], "clicks": clicks]
+}
+
+func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {
+  guard CGPreflightScreenCaptureAccess() else {
+    throw HelperError(
+      "screen_recording_not_granted: screenshots need Screen Recording permission. "
+        + "Everything else (read/click/type) works without it — prefer `read`.")
+  }
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  guard
+    let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+      as? [[String: Any]]
+  else { throw HelperError("could not list windows") }
+  guard
+    let win = infos.first(where: {
+      ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
+        && (($0[kCGWindowLayer as String] as? Int) ?? 1) == 0
+    }), let winId = win[kCGWindowNumber as String] as? Int
+  else { throw HelperError("no on-screen window for pid \(pid)") }
+  // capture via the system's own screencapture tool (it picks the right backend per OS)
+  let path = NSTemporaryDirectory() + "agent-on-mac-\(Int(Date().timeIntervalSince1970)).png"
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+  proc.arguments = ["-x", "-o", "-l", String(winId), path]
+  try proc.run()
+  proc.waitUntilExit()
+  guard proc.terminationStatus == 0, FileManager.default.fileExists(atPath: path) else {
+    throw HelperError("screencapture failed (exit \(proc.terminationStatus))")
+  }
+  var size: [Int] = []
+  if let img = NSImage(contentsOfFile: path), let rep = img.representations.first {
+    size = [rep.pixelsWide, rep.pixelsHigh]
+  }
+  return ["path": path, "width": size.first ?? 0, "height": size.count > 1 ? size[1] : 0]
+}
+
+// MARK: - main loop
+
+func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
+  switch cmd {
+  case "health": return cmdHealth(params)
+  case "apps": return cmdApps(params)
+  case "read": return try cmdRead(params)
+  case "menu": return try cmdMenu(params)
+  case "click": return try cmdClick(params)
+  case "set_value": return try cmdSetValue(params)
+  case "type": return try cmdType(params)
+  case "key": return try cmdKey(params)
+  case "activate": return try cmdActivate(params)
+  case "open": return try cmdOpen(params)
+  case "quit": return try cmdQuit(params)
+  case "windows": return try cmdWindows(params)
+  case "scroll": return try cmdScroll(params)
+  case "drag": return try cmdDrag(params)
+  case "find": return try cmdFind(params)
+  case "wait_for": return try cmdWaitFor(params)
+  case "click_at": return try cmdClickAt(params)
+  case "screenshot": return try cmdScreenshot(params)
+  default: throw HelperError("unknown command \"\(cmd)\"")
+  }
+}
+
+func emit(_ obj: [String: Any]) {
+  guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+  FileHandle.standardOutput.write(data)
+  FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+}
+
+setbuf(stdout, nil)
+// AppKit APIs (NSWorkspace's live app list, openApplication callbacks) assume a
+// serviced run loop. Keep the main thread on the run loop; read stdin on a thread.
+let stdinThread = Thread {
+  while let line = readLine(strippingNewline: true) {
+    guard !line.isEmpty else { continue }
+    guard let data = line.data(using: .utf8),
+      let req = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let cmd = req["cmd"] as? String
+    else {
+      emit(["ok": false, "error": "bad request line"])
+      continue
+    }
+    let id = req["id"] ?? NSNull()
+    let params = (req["params"] as? [String: Any]) ?? [:]
+    do {
+      let result = try handle(cmd, params)
+      emit(["id": id, "ok": true, "data": result])
+    } catch let e as HelperError {
+      emit(["id": id, "ok": false, "error": e.message])
+    } catch {
+      emit(["id": id, "ok": false, "error": "\(error)"])
+    }
+  }
+  exit(0)  // stdin closed — parent is gone
+}
+stdinThread.stackSize = 4 << 20  // AX tree walks recurse; default thread stack is 512KB
+stdinThread.start()
+RunLoop.main.run()

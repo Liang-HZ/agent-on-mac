@@ -1,0 +1,127 @@
+# 设计与实现笔记
+
+面向贡献者的设计决策记录。安装和使用看根目录 README。
+
+## 蓝本与出发点
+
+本项目以 CUA 架构（cua-driver 0.12.6，2026-07-27 本机实测，报告见
+agent-in-chrome 仓库 `docs/internal/对比-cua-driver.md`）为蓝本：
+
+**蓝本里被实测证明有效、我们保留的：**
+
+- **AX 树**作为桌面结构的读取通道（macOS 原生 Accessibility API，这是系统给
+  辅助工具留的正门，不是逆向）
+- **定向事件注入**：`CGEventPostToPid` 把键鼠事件投进指定进程的事件队列，
+  不经过全局输入 → agent 在后台操作应用时，用户的焦点、光标、正在打的字都不受影响
+- **权限分层**：Accessibility 是唯一必需权限；Screen Recording 只影响截图，
+  缺了它其余全部照常（蓝本实测已证明这条降级成立）
+
+**蓝本实测暴露的问题、我们针对性改掉的（四处架构优化）：**
+
+1. **读取范围反转**。cua-driver 的 `get_window_state` 读 Chrome 返回 61,809 字符，
+   其中 99.7% 是 macOS 菜单栏（638/639 个元素），网页内容为零。我们默认只走
+   **前台应用的焦点窗口**，菜单栏彻底移出 `read`，独立成 `menu` 命令（扁平
+   `File > Export as PDF…` 路径表，要用才调）。同一目标实测：**10,627 字符，
+   75 个全部可操作的元素**（约 1/6 的 token，信息量从零到全）。
+2. **浏览器不硬啃，移交**。网页内容本来就不在 macOS AX 树里。`read` 遇到浏览器
+   （bundle id 白名单）会跳过 AXWebArea 子树并返回 `handoff` 字段，指向
+   agent-in-chrome 的 `browser_*` 工具；同时明确告知：页面**外面**的原生部分
+   （文件选择器、打印弹窗、系统权限弹窗、sheet）在树里，归这边管。见 ECOSYSTEM.md。
+3. **交互优先走 AX 动作，不走鼠标**。`click` 先尝试 `AXPress`（零鼠标事件、
+   零焦点变化、坐标无关），拿不到才退回投递给目标 pid 的 CGEvent 点击。
+   `set_value` 直接写 AXValue，长文本免打字。
+4. **可审计性**。cua-driver 是 47MB 的 Rust 二进制；我们是一个 ~600 行的
+   Swift 源文件（本地 `swiftc` 编译出 136KB 的 `bin/axd`）+ 一个 ~400 行的
+   零依赖 Node MCP server。一顿饭的时间能通读。无遥测。
+
+## 架构
+
+```
+agent 客户端（Claude Code / Claude Desktop / …）
+  ↕ MCP over stdio
+mcp/server.mjs        ← 零依赖 JSON-RPC，工具定义 + batch + 图片封装
+  ↕ JSON lines over stdio（长驻子进程，崩溃自动重拉）
+bin/axd               ← helper/main.swift 编译产物：AX 读树 + CGEvent 注入
+  ↕ Accessibility API / CGEventPostToPid / screencapture
+macOS 上的任意原生应用
+```
+
+- **MCP 协议层手写而非用 SDK**：与姊妹项目 agent-in-chrome 的既定模式一致
+  （它同样零依赖手写），两个仓库合起来 `npm ls` 是空的，这是刻意的。
+- **helper 用 Swift 而非在 Node 里桥 AX**：AX / CGEvent 是 C API，Swift 是
+  苹果给这些接口的第一等语言；Node 侧桥接要么上 ffi 依赖要么写 native addon，
+  都违反"能用系统原生能力就不自己造"的原则。
+- **能力实现全部借系统的手**：读结构 = Accessibility API；点按 = `AXPress`
+  （应用自己实现的动作）；输入 = `CGEventPostToPid` + `keyboardSetUnicodeString`
+  （系统的注入通道，unicode 直投，免键位翻译）；截图 = 系统自带
+  `/usr/sbin/screencapture -l`（它内部自己选 ScreenCaptureKit 还是旧后端，
+  我们不碰已废弃的 `CGWindowListCreateImage`）；拉起/激活应用 = `NSWorkspace`。
+  自己写的只有：树的过滤裁剪、ref 注册表、协议管道——这三样没有系统对应物。
+- **已知的必要例外**：`key` 命令里的键名→虚拟键码表是硬编码的 ANSI 布局
+  （macOS 没有键名→键码的公开 API）。非 US 物理布局下字母快捷键可能落错键位；
+  `type` 不受影响（unicode 直投）。
+
+## 踩过并钉死的坑（都有对应实测）
+
+1. **AppKit 需要 RunLoop**。helper 最初是 stdin 同步循环，`NSWorkspace.runningApplications`
+   在进程内永不刷新——刚 `open` 出来的应用下一条命令就找不到。现在主线程跑
+   `RunLoop.main.run()`，stdin 在子线程（栈调大到 4MB，AX 树递归会爆默认 512KB）。
+2. **`type` 必须逐字素簇注入**。16 字符成块对 NSTextView 有效，但按键等价物驱动的
+   应用（计算器）每个事件只认一个字符——"7+35" 只进了 "7"。逐簇注入两类应用都对，
+   emoji 的代理对保持在同一事件里。
+3. **SwiftUI 应用的 AXValue 是 NSAttributedString**。`as? String` 转换静默失败，
+   计算器显示区读出来是空。`axString` 现在兼容两种。
+4. **菜单快捷键对后台应用有一条硬边界**。应用级命令（cmd+n/cmd+q）后台可达：
+   注入事件不行，但 AX 直接按菜单项（`AXMenuItemCmdChar` 匹配）可以。
+   **文档级命令（cmd+s/cmd+w/cmd+p）后台必然 no-op**——它们校验 key window，
+   后台应用没有 key window，连 AXPress 菜单项都是空按。这不是实现问题，是 macOS
+   焦点模型。解法是显式 `activate:true` 微激活：记住用户前台应用 → 激活目标 →
+   注入 → 还焦点，全程 ~0.4s。默认仍是零抢焦点，微激活永远显式。
+5. **菜单项的 enabled 是惰性校验的**。后台应用菜单从未展开过，AX 报的是陈旧值；
+   按 enabled 过滤会漏掉真可用的项。现在不过滤，靠正常菜单派发自己校验。
+6. **窗口标题异步设置**。文档窗口刚创建时 title 短暂为空，按标题找窗口做 5×200ms
+   有界重试。
+7. **测试残留会污染后续轮次**。TextEdit 的状态恢复把历史窗口全带回来，Save 作用到
+   指向已删除文件的旧窗口上。E2E 每轮用独立临时目录并显式关窗。
+
+## 关键行为
+
+- **ref 的生命周期**：每次 `read`/`menu` 清空注册表重新编号。跨 read 使用旧 ref
+  返回 `stale_ref` 错误——AXUIElement 引用本来就会随 UI 变化失效，与其静默指错
+  元素（参考 OOPIF 跨会话指错的教训），不如强制拿新的。
+- **AXUIElementSetMessagingTimeout(2s)**：默认 6s/属性，卡住的应用会把一次
+  读树拖进分钟级。2s 超时让忙死的应用快速失败。
+- **树走查上限**：默认 400 元素 / 40 层 / visited 20×上限，防病态树（Electron
+  应用的 AX 树可以非常深）。截断时 `stats.truncated=true` 明示。
+- **表格只报行数不展开**：AXTable/AXOutline 一条元素 + `rows` 计数，要看内容
+  再定向读（盲展开一个千行表格就是又一次 61KB 事故）。
+- **不抢焦点是默认，抢焦点是显式动作**：所有读写默认后台完成；`activate`
+  单独存在且描述里写明"极少需要"。
+
+## 权限与安全
+
+- helper 的 TCC 归属跟随拉起 MCP server 的宿主应用（终端 / Claude 等）。
+  宿主已有 Accessibility 授权则直接继承——`health` 报 `axTrusted`。
+- Accessibility 权限等于全局键鼠注入能力，这是本项目权限面的**全部**；
+  不要求 Screen Recording（缺了只有 `screenshot` 失败，报错会引导用 `read`）。
+- 无网络、无遥测、无落盘状态（截图临时文件除外）。
+
+## 工具面（19 个 desktop_* 工具）
+
+观察：health / apps / read / find / wait_for / windows / menu / screenshot
+动作：click / click_at / set_value / type / key / scroll / drag
+生命周期：open / quit / activate
+组合：batch（顺序执行、错停）
+
+## 实测记录（2026-08-29，本机）
+
+- 读 Chrome 焦点窗口：10,627 字符 / 75 元素（全部可操作）/ 0 菜单噪音 + handoff 字段
+  ——对照 cua-driver 同目标 61,809 字符、99.7% 菜单噪音、0 网页内容 ✅
+- 后台 TextEdit 端到端：`open -g` → wait_for → read（AXTextArea ref）→ type
+  （unicode+emoji）→ `cmd+s activate:true` → 文件内容逐字节吻合，用户焦点归还 ✅
+- 后台计算器端到端：`open`（后台拉起）→ wait_for → find "seven" → click（AXPress）
+  → type "+35" → key return → read 显示 **42** ✅
+- 后台 `cmd+n` 菜单项路径开出新窗口（应用级命令后台可达的证明）✅
+- `menu` Finder 252 项 / TextEdit 快捷键表（`shortcut` 字段）✅
+- Screen Recording 未授权时 `screenshot` 干净降级 ✅
+- `test/smoke.mjs` 协议 7 项 + `test/e2e.mjs` 真应用 9 项，全绿 ✅

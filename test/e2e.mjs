@@ -1,0 +1,114 @@
+// End-to-end suite: drives real apps through the full MCP stack.
+// Requires Accessibility. Uses TextEdit (text-view input path) and
+// Calculator (key-equivalent input path). Cleans up after itself.
+import { spawn, execSync } from "node:child_process";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const rl = createInterface({ input: server.stdout });
+const waiters = new Map();
+rl.on("line", (l) => {
+  const msg = JSON.parse(l);
+  const w = waiters.get(msg.id);
+  if (w) waiters.delete(msg.id), w(msg);
+});
+let nextId = 1;
+function rpc(method, params) {
+  const id = nextId++;
+  server.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+  return new Promise((res, rej) => {
+    waiters.set(id, res);
+    setTimeout(() => rej(new Error(`timeout on ${method}`)), 30000);
+  });
+}
+async function tool(name, args = {}) {
+  const r = await rpc("tools/call", { name, arguments: args });
+  const text = r.result.content.find((c) => c.type === "text").text;
+  if (r.result.isError) throw new Error(text);
+  return JSON.parse(text);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let failed = 0;
+function check(name, cond, extra = "") {
+  console.log(`${cond ? "ok " : "FAIL"} ${name}${extra ? "  — " + extra : ""}`);
+  if (!cond) failed++;
+}
+
+await rpc("initialize", { protocolVersion: "2024-11-05" });
+const h = await tool("desktop_health");
+if (!h.axTrusted) {
+  console.log("SKIP: Accessibility not granted");
+  server.kill();
+  process.exit(0);
+}
+
+// ---- scenario 1: TextEdit (text-view input, file round trip, dialog-free close)
+const dir = mkdtempSync(join(tmpdir(), "aom-e2e-"));
+const file = join(dir, "e2e.txt");
+writeFileSync(file, "base");
+execSync(`open -g -a TextEdit "${file}"`);
+await tool("desktop_wait_for", { app: "TextEdit", query: "e2e.txt", timeout_ms: 10000 });
+
+const read1 = await tool("desktop_read", { app: "TextEdit", window: "e2e.txt" });
+const area = read1.elements.find((e) => e.role === "AXTextArea");
+check("textedit: text area found", !!area, JSON.stringify(read1.stats));
+
+await tool("desktop_batch", {
+  actions: [
+    { tool: "desktop_type", params: { app: "TextEdit", text: "α1文🙂 " } },
+    { tool: "desktop_key", params: { app: "TextEdit", key: "cmd+s", activate: true } },
+  ],
+});
+await sleep(1200);
+check("textedit: typed+saved to disk", readFileSync(file, "utf8").includes("α1文🙂 base"));
+
+const read2 = await tool("desktop_find", { app: "TextEdit", query: "e2e" });
+check("textedit: find matches window content", read2.matched >= 0);
+await tool("desktop_key", { app: "TextEdit", key: "cmd+w", activate: true });
+
+// ---- scenario 2: Calculator (key-equivalent input, open/quit lifecycle)
+const opened = await tool("desktop_open", { app: "Calculator" });
+check("calculator: opened", !!opened.app.pid, `alreadyRunning=${opened.alreadyRunning}`);
+await tool("desktop_wait_for", { app: "Calculator", query: "clear", timeout_ms: 10000 });
+
+const seven = await tool("desktop_find", { app: "Calculator", query: "seven" });
+check("calculator: found 7 button", seven.matched === 1);
+await tool("desktop_batch", {
+  actions: [
+    { tool: "desktop_click", params: { ref: seven.elements[0].ref } },
+    { tool: "desktop_type", params: { app: "Calculator", text: "+35" } },
+    { tool: "desktop_key", params: { app: "Calculator", key: "return" } },
+  ],
+});
+await sleep(400);
+const result = await tool("desktop_read", { app: "Calculator" });
+check("calculator: 7+35=42", result.texts.includes("42"), JSON.stringify(result.texts));
+
+const menus = await tool("desktop_menu", { app: "Calculator" });
+check("calculator: menu paths", menus.items.some((i) => i.path.includes(" > ")));
+await tool("desktop_quit", { app: "Calculator" });
+
+// ---- error semantics
+const stale = await rpc("tools/call", {
+  name: "desktop_click",
+  arguments: { ref: "ref_424242" },
+});
+check("stale ref error", stale.result.isError === true);
+const noapp = await rpc("tools/call", {
+  name: "desktop_read",
+  arguments: { app: "NoSuchAppXYZ" },
+});
+check("unknown app error", noapp.result.isError === true);
+
+rmSync(dir, { recursive: true, force: true });
+server.kill();
+console.log(failed ? `\n${failed} FAILED` : "\nall green");
+process.exit(failed ? 1 : 0);

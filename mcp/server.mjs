@@ -1,0 +1,498 @@
+#!/usr/bin/env node
+// agent-on-mac MCP server — desktop-side driver, sibling of agent-in-chrome.
+//
+// MCP over stdio (JSON-RPC 2.0, line-delimited is NOT used — standard LSP-less
+// newline-delimited JSON per MCP stdio transport). Zero dependencies by design:
+// the whole surface (this file + helper/main.swift) stays readable in one sitting.
+//
+// Division of labor, stated once here and repeated in tool descriptions:
+//   inside a web page            -> agent-in-chrome (browser_* tools, real login state)
+//   native apps, dialogs, menus  -> agent-on-mac (desktop_* tools, AX tree)
+
+import { spawn } from "node:child_process";
+import { readFileSync, existsSync, unlinkSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const HELPER = process.env.AGENT_ON_MAC_HELPER || join(ROOT, "bin", "axd");
+const HELPER_TIMEOUT_MS = 30_000;
+
+// ---------------------------------------------------------------- helper child
+
+let child = null;
+let helperReader = null;
+let nextHelperId = 1;
+const pending = new Map(); // id -> {resolve, reject, timer}
+
+function ensureHelper() {
+  if (child && child.exitCode === null) return;
+  if (!existsSync(HELPER)) {
+    throw new Error(
+      `helper binary not found at ${HELPER}; run scripts/build.sh first`
+    );
+  }
+  child = spawn(HELPER, [], { stdio: ["pipe", "pipe", "inherit"] });
+  helperReader = createInterface({ input: child.stdout });
+  helperReader.on("line", (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const p = pending.get(msg.id);
+    if (!p) return;
+    pending.delete(msg.id);
+    clearTimeout(p.timer);
+    if (msg.ok) p.resolve(msg.data);
+    else p.reject(new Error(msg.error || "helper error"));
+  });
+  child.on("exit", (code) => {
+    for (const [id, p] of pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`helper exited (code ${code}) mid-request`));
+    }
+    pending.clear();
+    child = null;
+  });
+}
+
+function helperCall(cmd, params = {}) {
+  ensureHelper();
+  const id = nextHelperId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`helper timeout after ${HELPER_TIMEOUT_MS}ms on "${cmd}"`));
+    }, HELPER_TIMEOUT_MS);
+    pending.set(id, { resolve, reject, timer });
+    child.stdin.write(JSON.stringify({ id, cmd, params }) + "\n");
+  });
+}
+
+// -------------------------------------------------------------------- tooling
+
+const TARGET_PROPS = {
+  app: {
+    type: "string",
+    description:
+      "Application name or bundle id (e.g. \"TextEdit\"). Defaults to the frontmost app.",
+  },
+  pid: { type: "number", description: "Process id; overrides `app`." },
+};
+
+const ECOSYSTEM_NOTE =
+  " For anything INSIDE a web page use agent-in-chrome's browser_* tools instead" +
+  " (they see the DOM and carry the user's login state); desktop_* tools are for" +
+  " native apps and the native chrome around pages (dialogs, sheets, pickers, menus).";
+
+const TOOLS = [
+  {
+    name: "desktop_health",
+    description:
+      "Report helper status and macOS permissions (Accessibility, Screen Recording)." +
+      " Accessibility is the only required grant; screenshots are optional extras.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "desktop_apps",
+    description: "List running applications (name, bundle id, pid, frontmost).",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
+    name: "desktop_read",
+    description:
+      "Read the accessibility tree of an app's focused window as a compact table of" +
+      " interactive elements with ref_N handles (same ref convention as agent-in-chrome)." +
+      " The menu bar is excluded by default (use desktop_menu or include_menubar)." +
+      " On browser windows, web content is skipped and a handoff note is returned." +
+      ECOSYSTEM_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        window: {
+          description: "Window index (from desktop_windows) or title substring; default focused.",
+        },
+        include_menubar: { type: "boolean", description: "Also walk the menu bar (noisy)." },
+        all_windows: { type: "boolean", description: "Walk every window, not just the focused one." },
+        max_elements: { type: "number", description: "Element cap (default 400)." },
+      },
+    },
+  },
+  {
+    name: "desktop_menu",
+    description:
+      "Enumerate an app's menu bar as flat `path` strings (e.g. \"File > Export as PDF…\")" +
+      " with ref_N handles you can pass to desktop_click. Menus never pollute desktop_read.",
+    inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
+  },
+  {
+    name: "desktop_click",
+    description:
+      "Click an element by ref from the most recent desktop_read/desktop_menu." +
+      " Prefers the AX Press action (no mouse, no focus steal); falls back to a mouse event" +
+      " delivered only to that app's event queue. Refs go stale after the next read.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "ref_N from the last read/menu call." },
+        button: { type: "string", enum: ["left", "right"], description: "Default left." },
+        action: {
+          type: "string",
+          description: "Specific AX action to perform instead of Press (e.g. ShowMenu).",
+        },
+      },
+      required: ["ref"],
+    },
+  },
+  {
+    name: "desktop_set_value",
+    description:
+      "Set a text field's value directly via AX (instant, no keystrokes)." +
+      " Falls back error tells you when to use desktop_click + desktop_type instead.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref: { type: "string" },
+        value: { type: "string" },
+      },
+      required: ["ref", "value"],
+    },
+  },
+  {
+    name: "desktop_type",
+    description:
+      "Type text into an app by injecting keyboard events into ITS event queue only" +
+      " (the user's focus elsewhere is untouched). Full unicode incl. emoji. The app's own" +
+      " focused field receives the text — click the field first if needed." + ECOSYSTEM_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: { ...TARGET_PROPS, text: { type: "string" } },
+      required: ["text"],
+    },
+  },
+  {
+    name: "desktop_key",
+    description:
+      "Press a key or shortcut (e.g. \"return\", \"cmd+s\", \"cmd+shift+p\") delivered" +
+      " only to the target app's event queue. Plain keys and app-level shortcuts (cmd+n," +
+      " cmd+q) work on background apps; DOCUMENT-level shortcuts (cmd+s, cmd+w, cmd+p)" +
+      " validate against the key window, which background apps lack — pass activate:true" +
+      " for those (micro-activation: focus flips to the app for ~0.4s, then returns).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        key: { type: "string" },
+        activate: {
+          type: "boolean",
+          description: "Briefly activate the app to deliver the shortcut, then restore focus.",
+        },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "desktop_open",
+    description:
+      "Launch an application by name or bundle id (no-op if already running)." +
+      " Launches in the background by default; pass activate:true to bring it forward." +
+      " Follow with desktop_wait_for to know when its UI is ready.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "string", description: "App name (e.g. \"Numbers\") or bundle id." },
+        activate: { type: "boolean", description: "Bring it to the foreground (default false)." },
+      },
+      required: ["app"],
+    },
+  },
+  {
+    name: "desktop_quit",
+    description:
+      "Ask an app to quit gracefully (never force-kills; the app may show a save dialog —" +
+      " desktop_read will see it). The app must be named explicitly.",
+    inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
+  },
+  {
+    name: "desktop_windows",
+    description:
+      "List an app's windows (index, title, frame, minimized, focused). Pass a window" +
+      " index or title substring to desktop_read's `window` param to read a specific one.",
+    inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
+  },
+  {
+    name: "desktop_find",
+    description:
+      "Fresh read filtered to elements whose title/value/desc/role match the query" +
+      " (case-insensitive substring). Returns matching ref_N handles ready to click.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        query: { type: "string" },
+        max_elements: { type: "number" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "desktop_wait_for",
+    description:
+      "Poll until an element matching the query appears (or disappears with gone:true)," +
+      " e.g. waiting for a dialog, a save sheet, or an app to finish launching." +
+      " Timeout default 5000ms, max 20000ms.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        query: { type: "string" },
+        timeout_ms: { type: "number" },
+        gone: { type: "boolean", description: "Wait for the match to disappear instead." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "desktop_scroll",
+    description:
+      "Scroll inside an app: at a ref, at x/y, or at the focused window's center." +
+      " dy negative scrolls content down-page (default -5 lines).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        ref: { type: "string" },
+        x: { type: "number" },
+        y: { type: "number" },
+        dy: { type: "number" },
+        dx: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "desktop_drag",
+    description:
+      "Drag from one point/element to another inside one app (from_ref or from_x/from_y" +
+      " to to_ref or to_x/to_y), delivered to that app's event queue only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        from_ref: { type: "string" },
+        from_x: { type: "number" },
+        from_y: { type: "number" },
+        to_ref: { type: "string" },
+        to_x: { type: "number" },
+        to_y: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "desktop_click_at",
+    description:
+      "Click at screen coordinates, delivered only to the target app's event queue." +
+      " Fallback for when the AX tree lacks the element (canvas UIs); prefer desktop_click" +
+      " with a ref. clicks:2 double-clicks.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        x: { type: "number" },
+        y: { type: "number" },
+        clicks: { type: "number" },
+        button: { type: "string", enum: ["left", "right"] },
+      },
+      required: ["x", "y"],
+    },
+  },
+  {
+    name: "desktop_activate",
+    description:
+      "Bring an app to the foreground. Rarely needed — read/click/type all work on" +
+      " background apps. Use only when the user should see the app.",
+    inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
+  },
+  {
+    name: "desktop_screenshot",
+    description:
+      "Screenshot one app window (PNG). Requires the optional Screen Recording permission;" +
+      " without it this fails cleanly while read/click/type keep working — prefer desktop_read.",
+    inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
+  },
+  {
+    name: "desktop_batch",
+    description:
+      "Run several desktop_* calls in one round trip, sequentially, stopping on the first" +
+      " error. Example: read, click a ref, type, key return. Mirrors agent-in-chrome's" +
+      " browser_batch. Items: {tool, params}.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        actions: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              tool: { type: "string" },
+              params: { type: "object" },
+            },
+            required: ["tool"],
+          },
+        },
+      },
+      required: ["actions"],
+    },
+  },
+];
+
+const TOOL_TO_CMD = {
+  desktop_health: "health",
+  desktop_apps: "apps",
+  desktop_read: "read",
+  desktop_menu: "menu",
+  desktop_click: "click",
+  desktop_set_value: "set_value",
+  desktop_type: "type",
+  desktop_key: "key",
+  desktop_activate: "activate",
+  desktop_open: "open",
+  desktop_quit: "quit",
+  desktop_windows: "windows",
+  desktop_find: "find",
+  desktop_wait_for: "wait_for",
+  desktop_scroll: "scroll",
+  desktop_drag: "drag",
+  desktop_click_at: "click_at",
+  desktop_screenshot: "screenshot",
+};
+
+const TRACE = process.env.AGENT_ON_MAC_TRACE === "1";
+
+async function callTool(name, args) {
+  const t0 = TRACE ? Date.now() : 0;
+  try {
+    const r = await callToolInner(name, args);
+    if (TRACE) console.error(`[aom] ${name} ok ${Date.now() - t0}ms`);
+    return r;
+  } catch (e) {
+    if (TRACE) console.error(`[aom] ${name} ERR ${Date.now() - t0}ms ${e.message}`);
+    throw e;
+  }
+}
+
+async function callToolInner(name, args) {
+  if (name === "desktop_batch") {
+    if ((args.actions || []).length > 50) {
+      throw new Error("desktop_batch is capped at 50 actions per call");
+    }
+    const results = [];
+    for (const [i, step] of (args.actions || []).entries()) {
+      if (step.tool === "desktop_batch") throw new Error("desktop_batch cannot nest");
+      try {
+        results.push(await callTool(step.tool, step.params || {}));
+      } catch (e) {
+        results.push({ error: String(e.message || e), step: i });
+        return { steps: results, stoppedAt: i };
+      }
+    }
+    return { steps: results };
+  }
+  const cmd = TOOL_TO_CMD[name];
+  if (!cmd) throw new Error(`unknown tool ${name}`);
+  const data = await helperCall(cmd, args || {});
+  if (name === "desktop_screenshot" && data.path) {
+    const png = readFileSync(data.path);
+    try {
+      unlinkSync(data.path); // consumed — don't let temp captures accumulate
+    } catch {}
+    return {
+      _image: { data: png.toString("base64"), mimeType: "image/png" },
+      width: data.width,
+      height: data.height,
+    };
+  }
+  return data;
+}
+
+// ----------------------------------------------------------------- MCP plumbing
+
+const SERVER_INFO = { name: "agent-on-mac", version: "0.1.0" };
+
+function toContent(result) {
+  if (result && result._image) {
+    const { _image, ...rest } = result;
+    return [
+      { type: "image", data: _image.data, mimeType: _image.mimeType },
+      { type: "text", text: JSON.stringify(rest) },
+    ];
+  }
+  return [{ type: "text", text: JSON.stringify(result) }];
+}
+
+async function handleRequest(msg) {
+  switch (msg.method) {
+    case "initialize":
+      return {
+        protocolVersion: msg.params?.protocolVersion || "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: SERVER_INFO,
+        instructions:
+          "Desktop-side driver for macOS native apps via the accessibility tree." +
+          " Sibling of agent-in-chrome: use browser_* for anything inside web pages" +
+          " (DOM access, user's login state), desktop_* for native apps and the native" +
+          " chrome around pages. Typical flow: desktop_read -> desktop_click(ref) ->" +
+          " desktop_type. Input is injected per-app and does not steal the user's focus.",
+      };
+    case "tools/list":
+      return { tools: TOOLS };
+    case "tools/call": {
+      try {
+        const result = await callTool(msg.params.name, msg.params.arguments || {});
+        return { content: toContent(result) };
+      } catch (e) {
+        return {
+          content: [{ type: "text", text: String(e.message || e) }],
+          isError: true,
+        };
+      }
+    }
+    case "ping":
+      return {};
+    default:
+      throw { code: -32601, message: `method not found: ${msg.method}` };
+  }
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.id === undefined || msg.id === null) return; // notification — nothing to do
+  let payload;
+  try {
+    payload = { jsonrpc: "2.0", id: msg.id, result: await handleRequest(msg) };
+  } catch (e) {
+    payload = {
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: e.code ? e : { code: -32000, message: String(e.message || e) },
+    };
+  }
+  process.stdout.write(JSON.stringify(payload) + "\n");
+});
+function shutdown() {
+  if (child) child.kill();
+  process.exit(0);
+}
+rl.on("close", shutdown);
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
