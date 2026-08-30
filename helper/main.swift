@@ -630,6 +630,7 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
   try guardNotUserControlled(pid)
+  try guardNotOtherAgentsApp(pid)
   let forceMouse = (params["mouse"] as? Bool) == true || (params["button"] as? String) == "right"
   if !forceMouse {
     // an explicitly requested AX action is performed as-is (some elements handle
@@ -921,6 +922,7 @@ func hidMouse(
         usleep(40_000)
         up?.post(tap: .cghidEventTap)
         pointerStillAt(point, "while the click was being delivered")
+        pointerStillAt(point, "just after the click")
         if n < clickCount { usleep(90_000) }
       }
     }
@@ -936,6 +938,7 @@ func cmdSetValue(_ params: [String: Any]) throws -> [String: Any] {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
   try guardNotUserControlled(refPid)
+  try guardNotOtherAgentsApp(refPid)
   // strings for text controls, numbers for sliders/steppers — pass through as-is
   let value: CFTypeRef
   if let s = params["value"] as? String {
@@ -974,6 +977,7 @@ func cmdType(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
   let pid = app.processIdentifier
   try guardNotUserControlled(pid)
+  try guardNotOtherAgentsApp(pid)
   let src = CGEventSource(stateID: .combinedSessionState)
   // one event pair per grapheme cluster: text views take the whole string either way,
   // but key-equivalent-driven apps (Calculator-style) only honor one char per event
@@ -1039,6 +1043,7 @@ func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
   let pid = app.processIdentifier
   try guardNotUserControlled(pid)
+  try guardNotOtherAgentsApp(pid)
   var flags: CGEventFlags = []
   var keyName = ""
   for part in combo.lowercased().split(separator: "+").map(String.init) {
@@ -1120,6 +1125,7 @@ func cmdActivate(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
   // stealing focus back is exactly what a takeover is meant to prevent
   try guardNotUserControlled(app.processIdentifier)
+  try guardNotOtherAgentsApp(app.processIdentifier)
   app.activate()
   return ["activated": app.localizedName ?? "?"]
 }
@@ -1131,6 +1137,7 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
     if (params["activate"] as? Bool) == true {
       // same focus steal cmdActivate refuses during a takeover — refuse it here too
       try guardNotUserControlled(existing.processIdentifier)
+      try guardNotOtherAgentsApp(existing.processIdentifier)
       existing.activate()
     }
     return ["app": appInfo(existing), "alreadyRunning": true]
@@ -1180,6 +1187,7 @@ func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
   // the user took manual control precisely to stop the agent — quitting the app
   // out from under them is the worst thing that could still get through
   try guardNotUserControlled(app.processIdentifier)
+  try guardNotOtherAgentsApp(app.processIdentifier)
   let ok = app.terminate()  // graceful terminate only — apps may prompt to save; never force
   return ["requested": ok, "app": appInfo(app)]
 }
@@ -1240,6 +1248,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
   try guardNotUserControlled(pid)
+  try guardNotOtherAgentsApp(pid)
   let dy = (params["dy"] as? Int) ?? -5  // negative = scroll down (content up)
   let dx = (params["dx"] as? Int) ?? 0
 
@@ -1329,6 +1338,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   let to = try pointFrom("to")
   if params["app"] == nil, params["pid"] == nil, let p = refPid { pid = p }
   try guardNotUserControlled(pid)
+  try guardNotOtherAgentsApp(pid)
   withOverlaySuppressed(pid) { hidMouse(at: from, pid: pid, dragTo: to) }
   try throwIfInterfered()
   return [
@@ -1439,6 +1449,7 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   let point = CGPoint(x: x, y: y)
   let clicks = max(1, min((params["clicks"] as? Int) ?? 1, 3))
   try guardNotUserControlled(app.processIdentifier)
+  try guardNotOtherAgentsApp(app.processIdentifier)
   withOverlaySuppressed(app.processIdentifier) {
     hidMouse(
       at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
@@ -1718,6 +1729,7 @@ final class OverlayManager: NSObject {
   }
 
   func unlock(_ pid: pid_t) {
+    shared.releaseApp(pid)  // give up custody so another agent can take the app
     guard let l = locks.removeValue(forKey: pid) else { return }
     if let obs = l.observer {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
@@ -2162,6 +2174,21 @@ func keyTapCallback(
 }
 
 /// Refuse an agent action when the user has taken manual control of that app.
+/// Refuse to touch an app another agent has taken custody of.
+///
+/// Reads stay free — looking at a window harms nothing, and refusing them would
+/// make it impossible to even find out what is going on. Only changes are refused.
+func guardNotOtherAgentsApp(_ pid: pid_t) throws {
+  guard let other = onMain({ shared.custodian(of: pid) }) else { return }
+  throw HelperError(
+    "custody_conflict: \(other.name) is under another agent's custody — "
+      + "\(other.origin), conversation \"\(other.conversation)\" "
+      + "(it is \(other.state == "user" ? "paused by the user there" : "being driven there now")). "
+      + "Two agents driving one window fight over focus and undo each other. "
+      + "Wait for it to finish, pick a different app, or ask the user to release it "
+      + "from the menu bar panel.")
+}
+
 func guardNotUserControlled(_ pid: pid_t) throws {
   if onMain({ overlays.isUserControlled(pid) }) {
     throw HelperError(
@@ -2255,6 +2282,13 @@ struct SharedEntry {
 
 final class SharedState {
   private var lastPayload = ""
+  /// The file we last wrote. The name is derived from the session id, which
+  /// arrives LATE — `identify` lands after the helper has already been publishing
+  /// under a pid-based fallback name. Without remembering the old name, that first
+  /// file is orphaned: it is still owned by a live process, so the staleness sweep
+  /// keeps it, and the helper appears TWICE in the panel with its windows counted
+  /// twice. (Measured with six helpers: every identified one produced a duplicate.)
+  private var lastFile: URL?
 
   private var selfFile: URL {
     agentsDir().appendingPathComponent("\(safeSession).json")
@@ -2303,11 +2337,17 @@ final class SharedState {
     guard let data = try? JSONSerialization.data(withJSONObject: payload),
       let text = String(data: data, encoding: .utf8)
     else { return }
+    let target = selfFile
+    if let old = lastFile, old != target {
+      try? FileManager.default.removeItem(at: old)  // renamed by identify — see lastFile
+      lastPayload = ""
+    }
     if text == lastPayload { return }  // only touch the disk when something changed
     lastPayload = text
-    let tmp = selfFile.appendingPathExtension("tmp")
+    lastFile = target
+    let tmp = target.appendingPathExtension("tmp")
     try? data.write(to: tmp)
-    _ = try? FileManager.default.replaceItemAt(selfFile, withItemAt: tmp)  // atomic
+    _ = try? FileManager.default.replaceItemAt(target, withItemAt: tmp)  // atomic
   }
 
   private func entryDict(pid: pid_t, name: String, state: String, keyboard: Bool) -> [String: Any] {
@@ -2322,6 +2362,8 @@ final class SharedState {
   }
 
   func retire() {
+    releaseAllClaims()
+    if let old = lastFile { try? FileManager.default.removeItem(at: old) }
     try? FileManager.default.removeItem(at: selfFile)
     try? FileManager.default.removeItem(at: inboxFile)
     if isOwner { try? FileManager.default.removeItem(at: ownerFile) }
@@ -2331,6 +2373,78 @@ final class SharedState {
 
   private var cache: [(identity: AgentIdentity, entries: [SharedEntry])] = []
   private var cachedAt = Date.distantPast
+
+  /// Who — if anyone else — has custody of this app right now. Two agents driving
+  /// one window is not a rare edge: the user has several conversations open and
+  /// nothing stops two of them picking the same app. Measured before this existed:
+  /// both locks succeeded, FOUR overlays stacked on one window, and pressing
+  /// 接管 paused only whichever agent owned the top chip while the other kept
+  /// typing — the user believing they had taken control is the worst outcome here.
+  // ---- atomic custody claims ----
+  //
+  // The state files are eventually consistent (published on a timer), so a check
+  // against them cannot decide custody: measured, two helpers locking the same app
+  // at the same moment BOTH succeeded and stacked four overlays on one window.
+  // Custody needs a primitive that cannot be raced, so it is an exclusive file
+  // create — the filesystem arbitrates, not our polling.
+  private var claimed: Set<pid_t> = []
+
+  private func claimFile(_ pid: pid_t) -> URL {
+    agentsDir().appendingPathComponent("app-\(pid).claim")
+  }
+
+  /// Take custody of an app. Returns nil on success, or the session id that got
+  /// there first. Idempotent for an app we already hold.
+  func claimApp(_ pid: pid_t) -> String? {
+    if claimed.contains(pid) { return nil }
+    let path = claimFile(pid).path
+    for _ in 0..<2 {
+      let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+      if fd >= 0 {
+        let line = "\(identity.session.isEmpty ? "?" : identity.session)\n\(ProcessInfo.processInfo.processIdentifier)\n"
+        _ = line.withCString { write(fd, $0, strlen($0)) }
+        close(fd)
+        claimed.insert(pid)
+        return nil
+      }
+      // Someone holds it — unless they are gone, in which case take it over. A
+      // crashed agent must not lock an app out of reach forever.
+      guard let text = try? String(contentsOf: claimFile(pid), encoding: .utf8) else {
+        try? FileManager.default.removeItem(at: claimFile(pid))
+        continue
+      }
+      let parts = text.split(separator: "\n")
+      let ownerSession = parts.first.map(String.init) ?? "?"
+      let ownerPid = parts.count > 1 ? pid_t(parts[1]) ?? -1 : -1
+      if ownerPid > 0,
+        !(NSRunningApplication(processIdentifier: ownerPid)?.isTerminated ?? true)
+      {
+        return ownerSession
+      }
+      try? FileManager.default.removeItem(at: claimFile(pid))  // stale, retry
+    }
+    return nil
+  }
+
+  func releaseApp(_ pid: pid_t) {
+    guard claimed.contains(pid) else { return }
+    try? FileManager.default.removeItem(at: claimFile(pid))
+    claimed.remove(pid)
+  }
+
+  private func releaseAllClaims() {
+    for pid in claimed { try? FileManager.default.removeItem(at: claimFile(pid)) }
+    claimed.removeAll()
+  }
+
+  func custodian(of pid: pid_t) -> SharedEntry? {
+    for (id, entries) in cachedEverything() where id.session != identity.session {
+      if let hit = entries.first(where: { $0.pid == pid && $0.state != "opened" }) {
+        return hit
+      }
+    }
+    return nil
+  }
 
   /// For the badge, which is refreshed on a timer. Re-scanning the directory at
   /// that rate would put disk I/O on the run loop the keyboard tap lives on —
@@ -2820,6 +2934,21 @@ func cmdLock(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   let app = try resolveApp(params)
   let pid = app.processIdentifier
+  // One custodian per app. Re-locking our own is idempotent; taking an app a
+  // different agent already holds is refused, because the alternative is two sets
+  // of overlays on one window and a 接管 button that pauses only one of the two
+  // agents. The claim is an exclusive file create rather than a check against the
+  // published state, which is a timer behind and loses the simultaneous race.
+  if let owner = onMain({ shared.claimApp(pid) }) {
+    let who = onMain { shared.custodian(of: pid) }
+    throw HelperError(
+      "custody_conflict: \(app.localizedName ?? "that app") is already under another agent's custody"
+        + (who.map { " — \($0.origin), conversation \"\($0.conversation)\"" }
+          ?? " (session \(owner))")
+        + ". Two agents driving one window fight over focus and undo each other. "
+        + "Wait for it to finish, pick a different app, or ask the user to release "
+        + "it from the menu bar panel.")
+  }
   let kb = (params["keyboard"] as? Bool) ?? true
   let name = app.localizedName ?? "app"
   let mode = onMain { overlays.lock(pid: pid, name: name, blockKeyboard: kb) }

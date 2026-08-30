@@ -124,7 +124,7 @@ Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`d
 ## 测试
 
 ```bash
-npm test              # 九个套件、178 项断言，含套件间清理
+npm test              # 十个套件、192 项断言，含套件间清理
 ```
 
 单跑：`test/smoke.mjs`（协议层）、`test/e2e.mjs`（TextEdit + 计算器）、
@@ -133,7 +133,8 @@ npm test              # 九个套件、178 项断言，含套件间清理
 `test/efficiency.mjs`（payload 成本预算、batch 取值、wait_stable）、
 `test/trace.mjs`（留痕、脱敏、跨会话读取）、
 `test/takeover.mjs`（托管遮罩、拦用户放 agent、接管/交还状态机、菜单栏面板、
-身份标注）、`test/tapstall.mjs`（主线程被拖住/卡死时，拦截该守住的守住、该松开的松开）。
+身份标注）、`test/tapstall.mjs`（主线程被拖住/卡死时，拦截该守住的守住、该松开的松开）、
+`test/contention.mjs`（多 agent 抢同一台机器：面板唯一性、托管互斥、崩溃回收）。
 除 smoke 外都需要 Accessibility 授权。
 
 `takeover` 套件里最要紧的一组断言是**受控对照**：同一个键、同一次点击、同一个
@@ -155,6 +156,10 @@ Cmd 快捷键，锁上时不该落，解锁后必须落——单看任何一半�
   进程」才有的权力（`test/tapstall.mjs` 有实测：改动前卡死 4.5 秒期间键盘一直被吞）
 - `Esc`、`Cmd-Tab`、`` Cmd-` ``、`Cmd-Space` 在托管期间始终放行
 - 用户接管期间，agent 的 `quit`/`activate`/输入类调用一律拒绝执行
+- **一个应用同时只有一个 agent 托管**：抢同一个应用会被 `custody_conflict` 拒绝，
+  并告诉你是谁、哪段对话占着；别家托管中的应用**能读不能改**。互斥用的是文件的
+  原子独占创建，不是查一眼共享状态——后者慢一个心跳，实测会让两边都拿到托管、
+  一个窗口上叠四层遮罩，而「接管」只暂停其中一个 agent
 - 无网络访问、无遥测、无持久化状态
 
 ## License

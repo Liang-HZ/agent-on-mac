@@ -1,0 +1,285 @@
+// Multi-agent contention.
+//
+// Every agent client runs its own MCP server and its own helper, and a person
+// with several conversations open will sooner or later point two of them at the
+// same app. Nothing in the single-agent suites can see that: it only appears when
+// N helpers race over one machine's worth of shared state. Each risk below was
+// found by probing, and three were real defects.
+//
+// Runs helpers directly over the JSON-lines protocol — the point is contention
+// BETWEEN helpers, so the suite has to be the thing that starts them.
+import { execSync, spawn } from "node:child_process";
+import { existsSync, statSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { check, failures, sleep, ROOT } from "./lib/client.mjs";
+
+let skipped = 0;
+const skip = (why) => {
+  skipped++;
+  console.log(`SKIP ${why}`);
+};
+
+function ensureBuilt(binName, srcRel) {
+  const bin = join(ROOT, "bin", binName);
+  const src = join(ROOT, srcRel);
+  if (!(existsSync(bin) && statSync(bin).mtimeMs >= statSync(src).mtimeMs)) {
+    execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${bin}" "${src}"`, {
+      stdio: "inherit",
+    });
+  }
+  return bin;
+}
+const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
+const MENUBAR = ensureBuilt("aom-menubar", "test/fixture/menubar.swift");
+const ZORDER = ensureBuilt("aom-zorder", "test/fixture/zorder.swift");
+
+// A state directory of our own: this suite must not disturb — or be disturbed by —
+// whatever agents the developer actually has running.
+const STATE = join(
+  process.env.TMPDIR || "/tmp",
+  `aom-contention-${process.pid}`
+);
+execSync(`rm -rf "${STATE}" && mkdir -p "${STATE}"`);
+
+const helpers = [];
+function startHelper(session, { identify = true, agent = "Claude Code", label = null } = {}) {
+  const h = spawn(join(ROOT, "bin", "axd"), [], {
+    stdio: ["pipe", "pipe", "ignore"],
+    env: { ...process.env, AGENT_ON_MAC_STATE_DIR: STATE, AGENT_ON_MAC_SESSION: session },
+  });
+  let id = 1;
+  const waiting = new Map();
+  h.stdout.on("data", (b) => {
+    for (const l of b.toString().split("\n").filter(Boolean)) {
+      try {
+        const m = JSON.parse(l);
+        const f = waiting.get(m.id);
+        if (f) {
+          waiting.delete(m.id);
+          f(m);
+        }
+      } catch {}
+    }
+  });
+  const call = (cmd, params = {}) =>
+    new Promise((res) => {
+      const i = id++;
+      waiting.set(i, res);
+      h.stdin.write(JSON.stringify({ id: i, cmd, params }) + "\n");
+      setTimeout(() => res({ ok: false, error: "timeout" }), 9000);
+    });
+  const rec = { h, call, session, agent, label };
+  helpers.push(rec);
+  rec.ready = (async () => {
+    if (!identify) return;
+    await call("identify", { agent, session, startedAt: new Date().toISOString() });
+    if (label) await call("set_label", { label });
+  })();
+  return rec;
+}
+const killAll = () => {
+  for (const x of helpers) {
+    try {
+      x.h.kill("SIGKILL");
+    } catch {}
+  }
+  helpers.length = 0;
+};
+const stateFiles = () =>
+  readdirSync(join(STATE, "agents")).filter((f) => f.endsWith(".json"));
+const panelOwners = () =>
+  helpers
+    .filter((x) => {
+      const out = execSync(`"${MENUBAR}" badge ${x.h.pid} 2>&1 || true`).toString();
+      return !/NO_STATUS_ITEM/.test(out);
+    })
+    .map((x) => x.h.pid);
+
+try {
+  execSync("pkill -f aom-fixture");
+} catch {}
+const fixture = spawn(FIXTURE, [], {
+  stdio: "ignore",
+  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+});
+await sleep(1600);
+
+// ------------------------------------------ one panel, however many agents
+// Six helpers started in the same instant. Each would happily draw its own menu
+// bar icon, and six icons each answering only for itself is precisely the
+// scattered picture the panel exists to replace.
+for (let i = 0; i < 6; i++) startHelper(`race${i}`, { agent: `Agent${i}` });
+await Promise.all(helpers.map((x) => x.ready));
+await sleep(3200);
+let owners = panelOwners();
+check(
+  "six helpers starting at once produce exactly one panel",
+  owners.length === 1,
+  `owners: ${owners.join(",") || "none"}`
+);
+
+// The owner is not special — it just got there first. When it dies the panel has
+// to come back somewhere else, or the user loses the only place that answers.
+const dying = helpers.find((x) => x.h.pid === owners[0]);
+dying.h.kill("SIGKILL");
+helpers.splice(helpers.indexOf(dying), 1);
+await sleep(4200);
+owners = panelOwners();
+check(
+  "the panel comes back elsewhere when its owner is killed",
+  owners.length === 1 && owners[0] !== dying.h.pid,
+  `owners: ${owners.join(",") || "none"} (was ${dying.h.pid})`
+);
+check(
+  "a dead helper's windows stop being listed",
+  !stateFiles().some((f) => {
+    try {
+      return JSON.parse(readFileSync(join(STATE, "agents", f), "utf8")).pid === dying.h.pid;
+    } catch {
+      return false;
+    }
+  }),
+  stateFiles().join(" ")
+);
+killAll();
+await sleep(800);
+execSync(`rm -rf "${STATE}" && mkdir -p "${STATE}"`);
+
+// --------------------------------------------- one state file per helper
+// The file is named after the session id, which arrives LATE — `identify` lands
+// after the helper has already published under a pid-based fallback name. Before
+// this was fixed the old file was orphaned, still owned by a live process, so the
+// helper appeared TWICE in the panel with its windows counted twice.
+const solo = startHelper("late-identify", { identify: false });
+await sleep(2400);
+const beforeIdentify = stateFiles().length;
+await solo.call("identify", {
+  agent: "Claude Code",
+  session: "late-identify",
+  startedAt: new Date().toISOString(),
+});
+await sleep(2600);
+check(
+  "renaming a session leaves exactly one state file behind",
+  stateFiles().length === 1 && beforeIdentify === 1,
+  `before=${beforeIdentify} after=${stateFiles().length}: ${stateFiles().join(" ")}`
+);
+killAll();
+await sleep(600);
+execSync(`rm -rf "${STATE}" && mkdir -p "${STATE}"`);
+
+// ------------------------------------------------ two agents, one app
+const A = startHelper("sessA", { agent: "Claude Code", label: "整理报表" });
+const B = startHelper("sessB", { agent: "Claude Desktop", label: "改构建" });
+await Promise.all([A.ready, B.ready]);
+await sleep(600);
+
+// Both lock in the same instant, so the published state (a timer behind) cannot
+// arbitrate. Before custody became an exclusive file create, BOTH succeeded and
+// stacked four overlay windows on one window — and the 接管 button then paused
+// only whichever agent owned the top chip while the other kept typing, which is
+// the user believing they had taken control when they had not.
+const [la, lb] = await Promise.all([
+  A.call("lock", { app: "aom-fixture", keyboard: true }),
+  B.call("lock", { app: "aom-fixture", keyboard: true }),
+]);
+const won = [la, lb].filter((r) => r.ok).length;
+check("exactly one agent wins custody of an app", won === 1, `A=${la.ok} B=${lb.ok}`);
+const loser = la.ok ? lb : la;
+check(
+  "the loser is told who holds it, not just that it failed",
+  /custody_conflict/.test(loser.error || ""),
+  (loser.error || "").slice(0, 120)
+);
+const winner = la.ok ? A : B;
+const other = la.ok ? B : A;
+await sleep(1200);
+const overlays = execSync(`"${ZORDER}"`)
+  .toString()
+  .split("\n")
+  .filter((l) => /^axd /.test(l));
+check(
+  "only one set of overlays ends up on the window",
+  overlays.length === 2,
+  `${overlays.length} overlay windows: ${overlays.join(" | ")}`
+);
+
+// Custody has to mean something for ordinary actions too, or the other agent
+// simply types into the window anyway.
+await sleep(1800); // let the winner's custody reach the other helper's view
+const typed = await other.call("type", { app: "aom-fixture", text: "X" });
+check(
+  "another agent cannot type into an app under custody",
+  !typed.ok && /custody_conflict/.test(typed.error || ""),
+  JSON.stringify(typed).slice(0, 140)
+);
+// ...but looking is always allowed: refusing reads would make it impossible to
+// find out what is going on.
+const read = await other.call("read", { app: "aom-fixture", roles: ["TextField"] });
+check("another agent can still READ an app under custody", read.ok === true,
+  JSON.stringify(read).slice(0, 120));
+
+// Releasing must actually release, or the first agent to touch an app owns it
+// for the rest of the session.
+await winner.call("unlock", { app: "aom-fixture" });
+await sleep(1500);
+const relock = await other.call("lock", { app: "aom-fixture", keyboard: true });
+check("custody can be taken once the holder releases it", relock.ok === true,
+  JSON.stringify(relock).slice(0, 140));
+
+// A crashed agent must not lock an app away forever. SIGKILL skips every cleanup
+// path on purpose — this is the case the claim file cannot tidy up after itself.
+other.h.kill("SIGKILL");
+helpers.splice(helpers.indexOf(other), 1);
+await sleep(1500);
+const C = startHelper("sessC", { agent: "Codex", label: "第三个" });
+await C.ready;
+const afterCrash = await C.call("lock", { app: "aom-fixture", keyboard: true });
+check(
+  "a crashed agent's custody is reclaimable",
+  afterCrash.ok === true,
+  JSON.stringify(afterCrash).slice(0, 140)
+);
+await C.call("unlock", { app: "aom-fixture" });
+killAll();
+await sleep(800);
+execSync(`rm -rf "${STATE}" && mkdir -p "${STATE}"`);
+
+// ------------------------------- several windows of the SAME client
+// Two conversations in one app look identical from the outside — same brand, same
+// repo — so the panel has to separate them by what they are FOR, or the user
+// cannot tell which one to stop.
+const one = startHelper("inst-1", { agent: "Claude Code", label: "整理报表" });
+const two = startHelper("inst-2", { agent: "Claude Code", label: "改构建脚本" });
+await Promise.all([one.ready, two.ready]);
+await one.call("lock", { app: "aom-fixture", keyboard: false });
+await sleep(600);
+await two.call("open", { app: "TextEdit", activate: false });
+await sleep(3000);
+owners = panelOwners();
+check("two instances of one client still share a single panel", owners.length === 1,
+  `owners: ${owners.join(",") || "none"}`);
+if (owners.length === 1) {
+  const lines = execSync(`"${MENUBAR}" list ${owners[0]}`).toString();
+  check(
+    "the panel separates two conversations of the same client",
+    /整理报表/.test(lines) && /改构建脚本/.test(lines),
+    lines.replace(/\n/g, " | ").slice(0, 220)
+  );
+  check(
+    "each conversation is still attributed to its client",
+    (lines.match(/Claude Code/g) || []).length >= 2,
+    lines.replace(/\n/g, " | ").slice(0, 220)
+  );
+}
+await one.call("unlock", { app: "aom-fixture" });
+try {
+  execSync(`osascript -e 'tell application "TextEdit" to quit'`);
+} catch {}
+
+killAll();
+fixture.kill();
+execSync(`rm -rf "${STATE}"`);
+await sleep(400);
+console.log(`\n${failures()} failure(s), ${skipped} skipped`);
+process.exit(failures() > 0 ? 1 : 0);
