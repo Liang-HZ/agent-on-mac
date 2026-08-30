@@ -14,6 +14,7 @@ import { readFileSync, existsSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import { probeLocal, readSessionIdentity, composeAgent } from "./agent-identity.mjs";
 import {
   createTrace,
   defaultTraceDir,
@@ -384,6 +385,65 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
   },
   {
+    name: "desktop_lock",
+    description:
+      "Mark an app as under agent control: a marching-ants overlay appears over its window" +
+      " so the user can SEE it is being driven, the user's clicks on that window are" +
+      " intercepted, and (by default) their keystrokes into it are suppressed. The user can" +
+      " press the corner chip to take manual control at any time — after that every desktop_*" +
+      " action on that app fails with \"takeover_by_user\" until they press it again (or you" +
+      " call desktop_lock to reclaim). Your own actions are never blocked by this: agent input" +
+      " is delivered straight to the process and bypasses the block. The user is never trapped:" +
+      " Esc, Cmd-Tab, Cmd-` and Cmd-Space always pass through, and the keyboard block only" +
+      " applies while the take-over button is actually visible. Lock before a long unattended" +
+      " task, unlock when done. Check the reply: \"keyboard\" reports whether the block is" +
+      " really in force, and \"overlayHidden\" says the app currently shows no window to cover.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        keyboard: {
+          type: "boolean",
+          description: "Also suppress the user's keystrokes into the app (default true).",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_unlock",
+    description:
+      "Remove the agent-control overlay from an app and stop intercepting the user's input." +
+      " Always call this when the task is finished (or abandoned). With no app given it" +
+      " unlocks the single locked app, and refuses if several are locked — it will not" +
+      " guess from whatever is frontmost.",
+    inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
+  },
+  {
+    name: "desktop_set_label",
+    description:
+      "Name the task you are working on, in a few words the USER would recognise" +
+      " (\"整理三季度报表\", \"fixing the build\"). It is shown next to every window you" +
+      " drive or open, in the menu bar panel where the user sees everything agents are" +
+      " doing on this machine. Without it your windows are labelled only by which agent" +
+      " and which conversation, which does not tell them what it is FOR. Set it once when" +
+      " a task starts, and again when you move on to something clearly different.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        label: { type: "string", description: "Short human-readable task name." },
+      },
+      required: ["label"],
+    },
+  },
+  {
+    name: "desktop_lock_status",
+    description:
+      "List apps currently locked, each with mode \"agent\" (you are driving) or \"user\"" +
+      " (the user took manual control and your actions are paused). Poll this after a" +
+      " \"takeover_by_user\" error to see when control comes back.",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "desktop_trace",
     description:
       "Read this session's action trace: what was called, with what, whether it worked," +
@@ -457,6 +517,10 @@ const TOOL_TO_CMD = {
   desktop_drag: "drag",
   desktop_click_at: "click_at",
   desktop_screenshot: "screenshot",
+  desktop_lock: "lock",
+  desktop_unlock: "unlock",
+  desktop_lock_status: "lock_status",
+  desktop_set_label: "set_label",
 };
 
 // `$0.elements[0].ref` in a batch step's params is replaced with that value from
@@ -618,6 +682,7 @@ async function traceTool(args = {}) {
 }
 
 async function callTool(name, args, rpcMeta) {
+  refreshIdentityIfUnnamed();  // the conversation gets its title after it starts
   if (name === "desktop_trace") return traceTool(args || {});
   const step = safeBegin(name, args, rpcMeta);
   const t0 = Date.now();
@@ -697,9 +762,71 @@ function toContent(result) {
   return [{ type: "text", text: JSON.stringify(result) }];
 }
 
+// Who is driving, and in which conversation.
+//
+// `clientInfo` alone does NOT answer this, and the sibling project learned that
+// the expensive way — see the file header of agent-identity.mjs for real samples:
+// plenty of clients report the middleware that speaks the protocol ("mcphost",
+// "connector:custom-mcp:…") rather than themselves, and even a well-behaved
+// clientInfo cannot say whether this is the CLI or the desktop app, which repo
+// the work is in, or what this conversation is about. That module answers all
+// four from local evidence (parent process chain, cwd's git repo, the client's
+// own session records), so it is ported here rather than re-derived.
+let CLIENT_INFO = null;
+let LOCAL_ID = null;
+
+function announceIdentity() {
+  try {
+    LOCAL_ID = LOCAL_ID || probeLocal();
+  } catch {
+    LOCAL_ID = null;
+  }
+  let agent = null;
+  try {
+    const ident = readSessionIdentity(LOCAL_ID);
+    // the session log knows which project the CONVERSATION is about, which beats
+    // the cwd we happened to be spawned in
+    const view =
+      ident?.workspace && LOCAL_ID
+        ? { ...LOCAL_ID, workspace: ident.workspace, workspaceKind: ident.workspaceKind }
+        : LOCAL_ID;
+    agent = composeAgent(CLIENT_INFO, view, ident?.title);
+  } catch {
+    agent = null;
+  }
+  helperCall("identify", {
+    agent: agent?.brand || CLIENT_INFO?.name || "unknown agent",
+    agentVersion: agent?.version || "",
+    surface: agent?.surface || "",
+    workspace: agent?.workspace || "",
+    conversationTitle: agent?.session || "",
+    session: SESSION_ID,
+    startedAt: new Date().toISOString(),
+  }).catch(() => {}); // labelling is a nicety; never fail a session over it
+}
+
+// Reading session titles walks a few directories, and the handshake is on every
+// client's startup path — so probe just after replying, not during. The first
+// tool call is still a model round-trip away.
+function announceIdentityLater() {
+  setTimeout(() => announceIdentity(), 0);
+}
+
+// A conversation's title is written by the client only once the exchange has a
+// name, which is usually AFTER the first tool call — so re-announce for a while
+// instead of settling for "会话 …abcde" for the rest of the session.
+let identityRefreshes = 0;
+function refreshIdentityIfUnnamed() {
+  if (identityRefreshes >= 6) return;
+  identityRefreshes++;
+  setTimeout(() => announceIdentity(), 0);
+}
+
 async function handleRequest(msg) {
   switch (msg.method) {
     case "initialize":
+      CLIENT_INFO = msg.params?.clientInfo || null;
+      announceIdentityLater();
       return {
         protocolVersion: msg.params?.protocolVersion || "2024-11-05",
         capabilities: { tools: {} },

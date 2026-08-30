@@ -1,0 +1,200 @@
+// The keyboard block under a busy or wedged main thread.
+//
+// Written after a real incident, and worth reading for what it did NOT turn out
+// to be. Moving the cross-agent bookkeeping onto the 0.4s timer that shared a run
+// loop with the CGEvent tap made three assertions in the takeover suite go red.
+// The natural reading — macOS disables a tap whose callback is too slow, so the
+// user's keys quietly start landing while the panel still says "blocked" — was
+// then TESTED, and it is not what happens: on a build with the tap back on the
+// main run loop, both stall assertions below still pass and tapIsEnabled never
+// goes false. One of the original three failures was a control case (a key that
+// should have landed did not), i.e. test timing knocked sideways by a slow main
+// thread, not a hole in the block.
+//
+// So the assertions here split into two kinds, and the difference matters:
+//
+//   INVARIANTS (1, 1b) — the block must hold while main is stalled or churning.
+//   These pass on both the old and new designs. They are not regression tests for
+//   the tap-thread change; they are the property that must never start failing.
+//
+//   REGRESSION (2) — a helper wedged past the staleness window must hand the
+//   keyboard BACK. This one genuinely discriminates: on a pre-change build it
+//   fails, because a wedged helper went on swallowing keys for the whole 4.5s
+//   stall. Holding a person's keyboard hostage while unable to show them why is
+//   the actual defect these changes fixed.
+//
+// Runs against its own helper over the JSON-lines protocol, because the stall
+// hook is deliberately absent from the MCP tool surface: nothing an agent can say
+// should be able to wedge this process.
+import { execSync, spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { check, failures, sleep, ROOT } from "./lib/client.mjs";
+
+let skipped = 0;
+const skip = (why) => {
+  skipped++;
+  console.log(`SKIP ${why}`);
+};
+
+function ensureBuilt(binName, srcRel) {
+  const bin = join(ROOT, "bin", binName);
+  const src = join(ROOT, srcRel);
+  if (!(existsSync(bin) && statSync(bin).mtimeMs >= statSync(src).mtimeMs)) {
+    execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${bin}" "${src}"`, {
+      stdio: "inherit",
+    });
+  }
+  return bin;
+}
+const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
+const POSTER = ensureBuilt("aom-hidkey", "test/fixture/hidkey.swift");
+
+try {
+  execSync("pkill -f aom-fixture");
+} catch {}
+const fixture = spawn(FIXTURE, [], {
+  stdio: "ignore",
+  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+});
+await sleep(1600);
+
+// ---- a direct line to one helper of our own ----
+const helper = spawn(join(ROOT, "bin", "axd"), [], {
+  stdio: ["pipe", "pipe", "inherit"],
+  env: { ...process.env, AGENT_ON_MAC_TEST_HOOKS: "1" },
+});
+let nextId = 1;
+const waiting = new Map();
+helper.stdout.on("data", (buf) => {
+  for (const line of buf.toString().split("\n").filter(Boolean)) {
+    try {
+      const m = JSON.parse(line);
+      const w = waiting.get(m.id);
+      if (w) {
+        waiting.delete(m.id);
+        w(m);
+      }
+    } catch {}
+  }
+});
+const call = (cmd, params = {}) =>
+  new Promise((res) => {
+    const id = nextId++;
+    waiting.set(id, res);
+    helper.stdin.write(JSON.stringify({ id, cmd, params }) + "\n");
+    setTimeout(() => res({ ok: false, error: "timeout" }), 9000);
+  });
+
+/// The text field's current value, or null if the field could not be read at all.
+/// Distinguishing those two is the whole point: "no field came back" must never
+/// be mistaken for "the keystroke did not land", or the assertion passes on an
+/// empty read and proves nothing.
+async function fieldState() {
+  for (let i = 0; i < 12; i++) {
+    const r = await call("read", { app: "aom-fixture", roles: ["TextField"] });
+    const f = (r.data?.elements || []).find((e) => e.placeholder === "Fixture Field");
+    if (f) return { value: f.value ?? "" };
+    await sleep(400); // main may still be catching up from a stall
+  }
+  return null;
+}
+async function focusField() {
+  const r = await call("read", { app: "aom-fixture", roles: ["TextField"] });
+  const ref = (r.data?.elements || []).find((e) => e.placeholder === "Fixture Field")?.ref;
+  if (!ref) return false;
+  await call("set_value", { ref, value: "" });
+  await call("click", { ref });
+  await sleep(250);
+  return true;
+}
+
+const locked = await call("lock", { app: "aom-fixture", keyboard: true });
+// Activation is asynchronous and can lose a race with whatever the person at the
+// keyboard is doing, so wait for it rather than assuming one sleep is enough.
+let front = null;
+for (let i = 0; i < 16; i++) {
+  await call("activate", { app: "aom-fixture" });
+  await sleep(400);
+  front = (await call("apps")).data?.apps?.find((a) => a.frontmost);
+  if (/fixture/i.test(front?.name || "")) break;
+}
+const ready = locked.ok && /fixture/i.test(front?.name || "");
+
+if (!ready) {
+  skip(
+    `stall assertions — lock ok=${locked.ok}${locked.error ? " (" + locked.error + ")" : ""}, ` +
+      `frontmost=${front?.name || "none"}`
+  );
+} else {
+  // 1) INVARIANT: a short stall must not let the user's keystroke through.
+  if (await focusField()) {
+    await call("test_stall_main", { ms: 1200 });
+    await sleep(150); // let the stall actually begin
+    execSync(`"${POSTER}" key W`);
+    await sleep(1700); // outlast the stall before reading back
+    const after = await fieldState();
+    check("the field is readable after the stall (precondition)", after !== null);
+    check(
+      "the block holds while the main thread is stalled",
+      after !== null && !after.value.includes("W"),
+      JSON.stringify(after)
+    );
+  } else {
+    skip("short-stall assertion — could not focus the fixture's text field");
+  }
+
+  // 1b) INVARIANT, under the load shape the incident actually had: a stream of
+  // small pieces of work several times a second, rather than one long freeze.
+  // (This was written expecting it to reproduce a key leak on the old design. It
+  // does not — see the header. It stays as an invariant, not as evidence.)
+  if (await focusField()) {
+    const churn = (async () => {
+      for (let i = 0; i < 14; i++) {
+        await call("test_stall_main", { ms: 180 });
+        await sleep(200);
+      }
+    })();
+    await sleep(300);
+    for (let i = 0; i < 6; i++) {
+      execSync(`"${POSTER}" key R`);
+      await sleep(320);
+    }
+    await churn;
+    await sleep(900);
+    const churned = await fieldState();
+    check("the field is readable after sustained churn (precondition)", churned !== null);
+    check(
+      "the block survives sustained main-thread churn",
+      churned !== null && !churned.value.includes("R"),
+      JSON.stringify(churned)
+    );
+  } else {
+    skip("churn assertion — could not focus the fixture's text field");
+  }
+
+  // 2) REGRESSION: past the staleness deadline the block must release itself.
+  // This is the assertion that fails on a pre-change build.
+  if (await focusField()) {
+    await call("test_stall_main", { ms: 4500 });
+    await sleep(2800); // past the 2s freshness window, still inside the stall
+    execSync(`"${POSTER}" key E`);
+    await sleep(2500);
+    const after2 = await fieldState();
+    check("the field is readable after the long stall (precondition)", after2 !== null);
+    check(
+      "a wedged helper releases the keyboard instead of holding it",
+      after2 !== null && after2.value.includes("E"),
+      JSON.stringify(after2)
+    );
+  } else {
+    skip("long-stall assertion — could not focus the fixture's text field");
+  }
+}
+
+await call("unlock", { app: "aom-fixture" });
+helper.kill();
+fixture.kill();
+await sleep(400);
+console.log(`\n${failures()} failure(s), ${skipped} skipped`);
+process.exit(failures() > 0 ? 1 : 0);

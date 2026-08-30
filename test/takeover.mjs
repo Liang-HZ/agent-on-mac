@@ -1,0 +1,785 @@
+// Takeover suite — the agent-control overlay, the user-input block, and the
+// hand-over / hand-back state machine, driven through the full MCP stack against
+// the bundled fixture app.
+//
+// What matters here and cannot be faked: the block must stop the USER's input
+// while leaving the AGENT's input working. Those two travel different channels
+// (HID event tap vs. CGEventPostToPid), so the suite drives both:
+//   - "user" input  = a real HID event posted to the session (what a keyboard does)
+//   - "agent" input = desktop_type / desktop_click (what this project does)
+// A block that stopped both would be useless, and so would one that stopped
+// neither — only the asymmetry is worth asserting.
+import { execSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { startClient, check, failures, sleep, ROOT } from "./lib/client.mjs";
+
+// Almost every assertion here needs the fixture to be frontmost, which cannot be
+// forced while a human is using the machine. Skipping then is right — but a run
+// that quietly skipped its way to green would be worse than a red one, so count
+// the skips and say so in the footer.
+let skipped = 0;
+function skip(why) {
+  skipped++;
+  console.log(`SKIP ${why}`);
+}
+
+/// Build a test binary if it is missing OR older than its source. Rebuilding only
+/// when missing silently keeps a stale binary after any edit to the fixture — an
+/// hour was lost to exactly that: the fixture kept running in its old activation
+/// policy, so every assertion needing it frontmost skipped itself and the suite
+/// still reported green.
+function ensureBuilt(binName, srcRel) {
+  const bin = join(ROOT, "bin", binName);
+  const src = join(ROOT, srcRel);
+  const fresh =
+    existsSync(bin) && statSync(bin).mtimeMs >= statSync(src).mtimeMs;
+  if (!fresh) {
+    execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${bin}" "${src}"`, {
+      stdio: "inherit",
+    });
+  }
+  return bin;
+}
+
+const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
+// A "user keystroke" needs a real HID event: the test cannot use desktop_type for
+// this, because that IS the agent channel.
+const POSTER = ensureBuilt("aom-hidkey", "test/fixture/hidkey.swift");
+// Window stacking is invisible to the MCP surface but is exactly what separates
+// "marks the driven window" from "paints over your work", so ask the window server.
+const ZORDER = ensureBuilt("aom-zorder", "test/fixture/zorder.swift");
+// The menu bar panel is only reachable through the accessibility API — status
+// items are invisible to the window list — so reading or pressing it needs a helper.
+const MENUBAR = ensureBuilt("aom-menubar", "test/fixture/menubar.swift");
+const helperPid = () =>
+  execSync("pgrep -f 'bin/axd' || true").toString().trim().split("\n").filter(Boolean)[0];
+const menuLines = () =>
+  execSync(`"${MENUBAR}" list ${helperPid()}`).toString().trim().split("\n");
+/// Press an item in the panel. Returns the outcome instead of throwing: a failed
+/// press is a finding to report, not a reason to abandon the rest of the suite.
+function pressMenu(row, item) {
+  try {
+    return execSync(`"${MENUBAR}" press ${helperPid()} "${row}" "${item}"`).toString().trim();
+  } catch (e) {
+    return `PRESS_FAILED ${String(e.stdout || e.message).trim()}`;
+  }
+}
+const frontToBack = () =>
+  execSync(`"${ZORDER}"`).toString().trim().split("\n").filter(Boolean);
+
+try {
+  execSync("pkill -f aom-fixture");
+} catch {}
+// regular (not accessory) so it can actually be frontmost — the input block is
+// scoped to the locked app being in front, so that is the only real scenario
+const fixture = spawn(FIXTURE, [], {
+  stdio: "ignore",
+  detached: false,
+  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+});
+await sleep(1500);
+
+const c = startClient();
+await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+const APP = { app: "aom-fixture" };
+
+// The fixture is an accessory app: it never becomes frontmost on its own, and the
+// block is deliberately scoped to "the locked app is frontmost". Activate it so the
+// scenario under test is the real one. If activation does not stick (the machine is
+// in use), the input-block assertions are skipped rather than reported as failures.
+async function fixtureIsFront() {
+  const apps = await c.tool("desktop_apps", {});
+  const f = (apps.apps || []).find((a) => a.frontmost);
+  return f && /fixture/i.test(f.name || "");
+}
+
+/// Wait until the fixture is really frontmost. Activation is asynchronous, and
+/// posting a "user" keystroke before it lands sends it to whatever is still in
+/// front — which shows up as a phantom failure of the control case.
+async function waitFront(ms = 3000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (await fixtureIsFront()) return true;
+    await sleep(150);
+  }
+  return false;
+}
+
+/// Poll for a text-field value to appear (used for "the keystroke DID land").
+/// Absence assertions must not use this — they wait a fixed, generous period.
+async function waitFieldValue(needle, ms = 2500) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const r = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+    if ((r.elements || []).some((e) => (e.value || "").includes(needle))) return true;
+    await sleep(200);
+  }
+  return false;
+}
+
+/// Which keys actually reached the app (the fixture logs every keyDown it gets).
+/// Side effects only reveal keys that type a character, which would leave the
+/// escape hatches — the keys that matter most here — impossible to assert on.
+async function keyLog() {
+  const r = await c.tool("desktop_find", { ...APP, query: "keys:" });
+  const hit = (r.elements || []).find((e) => /^keys:/.test(e.value || ""));
+  return hit?.value ?? (r.texts || []).find((t) => /^keys:/.test(t)) ?? "";
+}
+
+async function statusText() {
+  const r = await c.tool("desktop_find", { ...APP, query: "status:" });
+  const hit = (r.elements || []).find((e) => /^status:/.test(e.value || ""));
+  return hit?.value ?? (r.texts || []).find((t) => /^status:/.test(t)) ?? "";
+}
+
+// ---------------------------------------------------------------- lock/unlock
+let r = await c.tool("desktop_lock", { ...APP, keyboard: true });
+check("lock: reports agent mode", r.mode === "agent", JSON.stringify(r));
+check("lock: keyboard blocking on", r.keyboard === true);
+
+r = await c.tool("desktop_lock_status", {});
+const entry = (r.locks || []).find((l) => /fixture/i.test(l.name));
+check("lock_status: fixture listed", !!entry, JSON.stringify(r.locks));
+check("lock_status: mode agent", entry?.mode === "agent");
+
+// The overlay must sit directly above the window it covers — not floated above
+// the whole screen. A floating overlay would paint over whatever the user is
+// doing whenever the agent drives something in the background, which is the
+// difference between marking a window and hijacking the screen.
+const stack = frontToBack();
+const scrimIdx = stack.findIndex((l) => l.startsWith("axd ") && !l.includes(",132,34"));
+const targetIdx = stack.findIndex((l) => l.startsWith("aom-fixture "));
+const chipIdx = stack.findIndex((l) => l.startsWith("axd ") && l.includes(",132,34"));
+check(
+  "chip is above the scrim, which is directly above the covered window",
+  chipIdx >= 0 && scrimIdx > chipIdx && targetIdx === scrimIdx + 1,
+  `chip=${chipIdx} scrim=${scrimIdx} target=${targetIdx} :: ${stack.slice(0, 4).join(" | ")}`
+);
+
+// the scrim only blocks what it actually covers — assert the geometry rather
+// than trusting that the overlay landed on the right window
+const win = (await c.tool("desktop_windows", APP)).windows?.[0];
+check(
+  "scrim covers the target window exactly",
+  entry?.scrim && win?.frame && entry.scrim.join(",") === win.frame.join(","),
+  `scrim=${JSON.stringify(entry?.scrim)} window=${JSON.stringify(win?.frame)}`
+);
+check(
+  "chip sits inside the target window",
+  entry?.chip &&
+    win?.frame &&
+    entry.chip[0] >= win.frame[0] &&
+    entry.chip[1] >= win.frame[1] &&
+    entry.chip[0] + entry.chip[2] <= win.frame[0] + win.frame[2],
+  `chip=${JSON.stringify(entry?.chip)} window=${JSON.stringify(win?.frame)}`
+);
+
+// ------------------------------------------- agent keeps working while locked
+r = await c.tool("desktop_find", { ...APP, query: "Plain Button" });
+const plain = r.elements?.[0]?.ref;
+check("locked app is still readable by the agent", !!plain);
+await c.tool("desktop_click", { ref: plain });
+await sleep(300);
+check(
+  "agent click works through the lock",
+  (await statusText()).includes("clicked:plain"),
+  await statusText()
+);
+
+// the asymmetry that makes the whole feature worth having: the SAME keyboard
+// block that swallows the user's keys must leave the agent's typing untouched
+await c.tool("desktop_activate", APP);
+await sleep(600);
+const field = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
+  .elements?.[0]?.ref;
+if (field) {
+  await c.tool("desktop_set_value", { ref: field, value: "" });
+  await c.tool("desktop_click", { ref: field });
+  await c.tool("desktop_type", { ...APP, text: "agenttext" });
+  await sleep(400);
+  const fields = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+  const typed = (fields.elements || []).some((e) => e.value === "agenttext");
+  check("agent type lands through the keyboard block", typed, JSON.stringify(fields.elements));
+} else {
+  skip("agent-typing assertion — Fixture Field not found");
+}
+
+// ------------------------------------------------- the user's keys are blocked
+await c.tool("desktop_activate", APP);
+if (await waitFront()) {
+  // clear the field, then fire a REAL hid keystroke as the user would
+  const f2 = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
+    .elements?.[0]?.ref;
+  await c.tool("desktop_set_value", { ref: f2, value: "" });
+  await c.tool("desktop_click", { ref: f2 });
+  await sleep(250);
+  execSync(`"${POSTER}" key Z`);
+  await sleep(900); // generous: an unblocked keystroke lands well inside this
+  const afterBlocked = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+  const blockedText = JSON.stringify(afterBlocked.elements || []);
+  check(
+    "user HID keystroke is suppressed while locked",
+    !blockedText.includes('"Z"'),
+    blockedText.slice(0, 200)
+  );
+
+  // The escape hatches must survive the block, or the fence is a cage. Escape is
+  // the one that matters most: Cmd-Option-Esc is the OS's own Force Quit, and
+  // losing it means the user's last resort is gone exactly when they want it.
+  // Asserted against the fixture's key log because Escape types no character.
+  execSync(`"${POSTER}" code 53`); // Escape
+  await sleep(700);
+  check(
+    "Escape passes through the keyboard block",
+    /53/.test(await keyLog()),
+    await keyLog()
+  );
+  execSync(`"${POSTER}" code 6`); // z — an ordinary key, must NOT get through
+  await sleep(700);
+  check(
+    "an ordinary key is still blocked right after Escape passed",
+    !/\b6\b/.test(await keyLog()),
+    await keyLog()
+  );
+
+  // Menu shortcuts must be blocked too, not just characters: a stray Cmd-W or
+  // Cmd-Q from the user would close or quit the window the agent is working in.
+  // Cmd-D is the fixture's own "Do Thing" menu item, so its arrival is visible.
+  const beforeCmdD = await statusText();
+  execSync(`"${POSTER}" code 2 cmd`);
+  await sleep(800);
+  check(
+    "a Cmd- menu shortcut is blocked as well",
+    (await statusText()) === beforeCmdD && !/menu:do-thing/.test(await statusText()),
+    `before=${beforeCmdD} after=${await statusText()}`
+  );
+
+  // unlock, same keystroke must now land — proves the block, not a broken poster
+  await c.tool("desktop_unlock", APP);
+  await c.tool("desktop_activate", APP);
+  if (await waitFront()) {
+    // every read invalidates refs, and the assertion above did one — re-find
+    const f3 = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
+      .elements?.[0]?.ref;
+    await c.tool("desktop_click", { ref: f3 });
+    await sleep(250);
+    execSync(`"${POSTER}" key Z`);
+    check("same keystroke lands once unlocked (control)", await waitFieldValue("Z"));
+    // and the same for the menu shortcut, so "blocked" above means blocked and
+    // not merely "this fixture ignores Cmd-D"
+    execSync(`"${POSTER}" code 2 cmd`);
+    await sleep(800);
+    check(
+      "same Cmd- shortcut lands once unlocked (control)",
+      /menu:do-thing/.test(await statusText()),
+      await statusText()
+    );
+  } else {
+    skip("control keystroke — fixture lost frontmost");
+  }
+} else {
+  skip("user-keystroke assertions — fixture never became frontmost");
+}
+
+// ------------------------------------------------ the user's clicks are blocked
+// Same controlled pair as the keyboard: one HID click at the same button, locked
+// then unlocked. Locked, the scrim is in the way and the fixture sees nothing.
+async function plainButtonPoint() {
+  const f = await c.tool("desktop_find", {
+    ...APP,
+    query: "Plain Button",
+    verbose: true, // frames are opt-in
+  });
+  const fr = f.elements?.[0]?.frame;
+  return fr ? [fr[0] + Math.floor(fr[2] / 2), fr[1] + Math.floor(fr[3] / 2)] : null;
+}
+await c.tool("desktop_lock", { ...APP, keyboard: true });
+await c.tool("desktop_activate", APP);
+if (await waitFront()) {
+  // put the status label in a known state that a click would change
+  const sheetRef = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }))
+    .elements?.[0]?.ref;
+  if (sheetRef) await c.tool("desktop_click", { ref: sheetRef });
+  await sleep(300);
+  const before = await statusText();
+  const pt = await plainButtonPoint();
+  if (!pt) {
+    skip("user-click assertion — could not locate Plain Button's frame");
+  } else {
+    execSync(`"${POSTER}" click ${pt[0]} ${pt[1]}`);
+    await sleep(700);
+    check(
+      "user HID click is blocked by the scrim while locked",
+      (await statusText()) === before,
+      `before=${before} after=${await statusText()}`
+    );
+    // The control the negative assertion needs: unlocked, that same click at that
+    // same point must land. Without it a click that simply MISSED (stale frame,
+    // moved window) would satisfy "nothing happened" and the test would pass
+    // while the scrim blocked nothing at all.
+    await c.tool("desktop_unlock", APP);
+    await sleep(400);
+    await c.tool("desktop_activate", APP);
+    if (await waitFront()) {
+      const pt2 = await plainButtonPoint();
+      execSync(`"${POSTER}" click ${pt2[0]} ${pt2[1]}`);
+      await sleep(800);
+      check(
+        "same click lands once unlocked (control)",
+        /clicked:plain/.test(await statusText()),
+        `after=${await statusText()}`
+      );
+    } else {
+      skip("click control — fixture lost frontmost");
+    }
+    await c.tool("desktop_lock", { ...APP, keyboard: true });
+    await sleep(400);
+  }
+} else {
+  skip("user-click assertion — fixture never became frontmost");
+}
+
+// ------------------------------------------------------ takeover state machine
+// The real path: the user presses the corner chip. It is a real window, so the
+// only honest way to press it is a real HID click at its reported position.
+//
+// ORDER MATTERS: this runs immediately after the scrim has absorbed a click,
+// which is the sequence a real user performs (click the blocked window, then
+// reach for 接管). Clicking the scrim makes AppKit raise it, and a chip that is
+// not a child window ends up buried — so the button silently stopped working at
+// exactly the moment it is needed. Keep this after the scrim-click assertion.
+r = await c.tool("desktop_lock_status", {});
+let lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
+const chip = lockEntry?.chip;
+check("lock_status reports the chip position", Array.isArray(chip), JSON.stringify(lockEntry));
+if (chip && (await fixtureIsFront())) {
+  execSync(`"${POSTER}" click ${chip[0] + Math.floor(chip[2] / 2)} ${chip[1] + Math.floor(chip[3] / 2)}`);
+  await sleep(600);
+  r = await c.tool("desktop_lock_status", {});
+  lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
+  check(
+    "pressing the chip hands control to the user",
+    lockEntry?.mode === "user",
+    JSON.stringify(lockEntry)
+  );
+
+  // while the user holds control, agent actions must refuse rather than act
+  const refused = await c.toolErr("desktop_type", { ...APP, text: "should-not-land" });
+  check(
+    "agent actions refuse during user takeover",
+    /takeover_by_user/.test(refused.error || ""),
+    JSON.stringify(refused).slice(0, 160)
+  );
+  const refusedClick = await c.toolErr("desktop_click_at", { ...APP, x: 10, y: 10 });
+  check(
+    "coordinate actions refuse too",
+    /takeover_by_user/.test(refusedClick.error || ""),
+    JSON.stringify(refusedClick).slice(0, 160)
+  );
+
+  // Quitting the app is the most damaging thing that could still get through:
+  // the user pressed 接管 precisely to stop the agent.
+  const refusedQuit = await c.toolErr("desktop_quit", APP);
+  check(
+    "quit refuses during user takeover",
+    /takeover_by_user/.test(refusedQuit.error || ""),
+    JSON.stringify(refusedQuit).slice(0, 120)
+  );
+  const refusedAct = await c.toolErr("desktop_activate", APP);
+  check(
+    "activate refuses during user takeover",
+    /takeover_by_user/.test(refusedAct.error || ""),
+    JSON.stringify(refusedAct).slice(0, 120)
+  );
+  // a drag addressed only by ref must be attributed to the ref's app, not to
+  // whatever happens to be frontmost — otherwise it slips past the guard
+  const padRef = (await c.tool("desktop_find", { ...APP, query: "Fixture DragPad" }))
+    .elements?.[0]?.ref;
+  if (padRef) {
+    const refusedDrag = await c.toolErr("desktop_drag", {
+      from_ref: padRef,
+      to_x: 300,
+      to_y: 300,
+    });
+    check(
+      "a ref-addressed drag is judged by the ref's app",
+      /takeover_by_user/.test(refusedDrag.error || ""),
+      JSON.stringify(refusedDrag).slice(0, 120)
+    );
+  } else {
+    skip("ref-addressed drag assertion — Fixture DragPad not found");
+  }
+
+  // The user actually USES the app while holding control — which is the point of
+  // taking over. Their clicks now pass through the scrim, and a click raises the
+  // window; if the chip does not stay above it, 交还 becomes unreachable and the
+  // user can never hand control back. So work in the app first, THEN hand back.
+  const padPt = await plainButtonPoint();
+  if (padPt) {
+    execSync(`"${POSTER}" click ${padPt[0]} ${padPt[1]}`);
+    await sleep(800);
+    check(
+      "the user's clicks reach the app while they hold control",
+      /clicked:plain/.test(await statusText()),
+      await statusText()
+    );
+  }
+
+  // ...and pressing the chip again gives control back to the agent
+  r = await c.tool("desktop_lock_status", {});
+  const chip2 = (r.locks || []).find((l) => /fixture/i.test(l.name))?.chip;
+  if (!chip2) {
+    skip("give-back — no chip position reported");
+  } else {
+    execSync(
+      `"${POSTER}" click ${chip2[0] + Math.floor(chip2[2] / 2)} ${chip2[1] + Math.floor(chip2[3] / 2)}`
+    );
+    await sleep(700);
+    r = await c.tool("desktop_lock_status", {});
+    check(
+      "the user can still hand control back after working in the app",
+      (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "agent",
+      JSON.stringify(r.locks)
+    );
+    // reset the status so the next assertion cannot pass on a stale value
+    const cb = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }))
+      .elements?.[0]?.ref;
+    if (cb) await c.tool("desktop_click", { ref: cb });
+    await sleep(300);
+    const plain3 = (await c.tool("desktop_find", { ...APP, query: "Plain Button" }))
+      .elements?.[0]?.ref;
+    await c.tool("desktop_click", { ref: plain3 });
+    await sleep(300);
+    check(
+      "agent resumes after control is handed back",
+      (await statusText()).includes("clicked:plain"),
+      await statusText()
+    );
+  }
+} else {
+  skip("chip assertions — no chip position or fixture not frontmost");
+}
+
+// desktop_lock is the documented way to reclaim control without the user
+await c.tool("desktop_lock", APP);
+r = await c.tool("desktop_lock_status", {});
+check(
+  "re-lock reclaims agent mode",
+  (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "agent"
+);
+
+await c.tool("desktop_unlock", APP);
+r = await c.tool("desktop_lock_status", {});
+check("unlock removes the entry", !(r.locks || []).some((l) => /fixture/i.test(l.name)));
+
+// ------------------------------------------------- unlocked app is untouched
+// reset the status first: it is already "clicked:plain" from the assertions
+// above, so without this the check would pass even if the click did nothing
+const cbReset = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }))
+  .elements?.[0]?.ref;
+if (cbReset) await c.tool("desktop_click", { ref: cbReset });
+await sleep(300);
+check("status was reset before the next assertion", !/clicked:plain/.test(await statusText()));
+const plain2 = (await c.tool("desktop_find", { ...APP, query: "Plain Button" }))
+  .elements?.[0]?.ref;
+await c.tool("desktop_click", { ref: plain2 });
+await sleep(300);
+check(
+  "agent still works after unlock",
+  (await statusText()).includes("clicked:plain"),
+  await statusText()
+);
+
+// A scrim that does not follow its window stops covering it the moment the user
+// drags the window — so the overlay tracks AX move/resize notifications. Move the
+// window out from under it and assert the scrim caught up.
+await c.tool("desktop_lock", APP);
+const wins = await c.tool("desktop_windows", APP);
+check("windows still enumerable while locked", (wins.windows || []).length > 0);
+
+// dragging the title bar is the only move the product itself can perform; it also
+// exercises the scrim being hidden for the duration of an agent HID op
+const startFrame = (await c.tool("desktop_windows", APP)).windows?.[0]?.frame;
+if (startFrame) {
+  const tx = startFrame[0] + Math.floor(startFrame[2] / 2);
+  const ty = startFrame[1] + 12; // title bar
+  const dragged = await c.toolErr("desktop_drag", {
+    ...APP,
+    from_x: tx,
+    from_y: ty,
+    to_x: tx + 70,
+    to_y: ty + 50,
+  });
+  await sleep(900);
+  const moved = (await c.tool("desktop_windows", APP)).windows?.[0]?.frame;
+  const after = (await c.tool("desktop_lock_status", {})).locks?.[0]?.scrim;
+  if (moved && moved.join(",") !== startFrame.join(",")) {
+    check(
+      "scrim follows the window when it moves",
+      after && after.join(",") === moved.join(","),
+      `scrim=${JSON.stringify(after)} window=${JSON.stringify(moved)}`
+    );
+  } else {
+    skip(`window-move tracking — window did not move (${JSON.stringify(dragged).slice(0, 90)})`);
+  }
+}
+
+r = await c.tool("desktop_lock_status", {});
+check("lock survives a read/window cycle", (r.locks || []).length === 1);
+
+// ------------------------------- unlock must not hit whoever is frontmost
+// resolveApp falls back to the frontmost app when given no target, and after a
+// micro-activation that is the USER's app — a bare unlock used to "succeed"
+// against the wrong app and leave the real lock on forever.
+const bare = await c.tool("desktop_unlock", {});
+check(
+  "bare unlock resolves the single lock, not the frontmost app",
+  /fixture/i.test(bare.unlocked?.name || ""),
+  JSON.stringify(bare)
+);
+const bareAgain = await c.toolErr("desktop_unlock", {});
+check(
+  "bare unlock with nothing locked says so instead of reporting success",
+  /nothing is locked/.test(bareAgain.error || ""),
+  JSON.stringify(bareAgain).slice(0, 120)
+);
+await c.tool("desktop_lock", APP); // restore for the assertions below
+
+// --------------------------------------------- the block must not spill over
+// Locking one app must not cost the user their keyboard everywhere else. The
+// block is scoped to "the locked app is frontmost"; if that scoping ever breaks,
+// the user loses their keyboard system-wide, which is the worst bug this feature
+// could have. Keep the fixture LOCKED and type into a different app as the user.
+await c.tool("desktop_open", { app: "TextEdit", activate: true });
+await sleep(1500);
+await c.tool("desktop_key", { app: "TextEdit", key: "cmd+n", activate: true });
+await sleep(1500);
+const ta = (await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] }))
+  .elements?.[0]?.ref;
+if (ta) {
+  await c.tool("desktop_click", { ref: ta });
+  await c.tool("desktop_activate", { app: "TextEdit" });
+  await sleep(900);
+  const front = ((await c.tool("desktop_apps", {})).apps || []).find((a) => a.frontmost);
+  if (/TextEdit/i.test(front?.name || "")) {
+    execSync(`"${POSTER}" key Q`);
+    await sleep(900);
+    const te = await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] });
+    check(
+      "a lock on one app leaves the user's keyboard working in another",
+      JSON.stringify(te.elements || []).includes("Q"),
+      JSON.stringify(te.elements || []).slice(0, 160)
+    );
+    // The fixture is still locked while the user works in TextEdit: its overlay
+    // must have fallen behind TextEdit. If it floats, the agent driving anything
+    // in the background covers the user's screen — the exact failure this design
+    // exists to avoid.
+    const s2 = frontToBack();
+    const teIdx = s2.findIndex((l) => l.startsWith("TextEdit "));
+    const anyOverlayAbove = s2.slice(0, teIdx).some((l) => l.startsWith("axd "));
+    check(
+      "a background lock's overlay stays behind the app the user is using",
+      teIdx >= 0 && !anyOverlayAbove,
+      `TextEdit at ${teIdx}; stack: ${s2.slice(0, 4).join(" | ")}`
+    );
+  } else {
+    skip("cross-app assertion — TextEdit never became frontmost");
+  }
+} else {
+  skip("cross-app assertions — no TextEdit text area to type into");
+}
+try {
+  execSync(`osascript -e 'tell application "TextEdit" to close every window saving no' \
+    -e 'tell application "TextEdit" to quit'`);
+} catch {}
+
+// ------------------------------------------------------- menu bar panel
+// The per-window chip cannot be found without first finding its window, and it
+// does not exist at all while the window is minimised or on another Space. The
+// menu bar panel is the fixed place that always answers "what is the agent doing
+// on my machine" — so it has to list the right apps in the right states, and its
+// buttons have to work. Asserted through the accessibility API, as a user's click
+// would go.
+await c.tool("desktop_lock", { ...APP, keyboard: true });
+await c.tool("desktop_open", { app: "TextEdit", activate: false });
+await sleep(1600);
+await c.tool("desktop_find", { ...APP, query: "Plain Button" }); // give it an activity
+await sleep(400);
+
+// the badge counts every window an agent is involved with, driven or merely
+// opened — assert it against the same view lock_status reports, so the two can
+// never drift apart
+const badge = execSync(`"${MENUBAR}" badge ${helperPid()}`).toString().trim();
+const view0 = await c.tool("desktop_lock_status", {});
+const expectBadge = (view0.locks || []).length + (view0.openedByAgent || []).length;
+check(
+  "menu bar badge counts every window an agent is involved with",
+  new RegExp(`badge:\\s*${expectBadge}\\b`).test(badge),
+  `${badge} (expected ${expectBadge})`
+);
+
+let lines = menuLines();
+check(
+  "panel lists the locked app under “agent is driving”",
+  lines.some((l) => /agent 正在操作/.test(l)) &&
+    lines.some((l) => /🟣/.test(l) && /aom-fixture/.test(l)),
+  lines.join(" | ").slice(0, 220)
+);
+check(
+  "panel says what the agent is doing there",
+  lines.some((l) => /aom-fixture/.test(l) && /(查看|点击|输入|按键)/.test(l)),
+  lines.filter((l) => /fixture/.test(l)).join(" | ")
+);
+// an app the agent merely OPENED is the other kind the user cannot place
+check(
+  "panel separately lists apps the agent opened but does not control",
+  lines.some((l) => /agent 打开的/.test(l)) && lines.some((l) => /TextEdit/.test(l)),
+  lines.join(" | ").slice(0, 220)
+);
+
+// the panel's own take-over button, pressed the way a user presses it
+const pressTake = pressMenu("aom-fixture", "接管");
+await sleep(800);
+check("the panel's take-over button is pressable", /^pressed:/.test(pressTake), pressTake);
+check(
+  "taking over from the menu bar pauses the agent",
+  ((await c.tool("desktop_lock_status", {})).locks || [])[0]?.mode === "user",
+  JSON.stringify((await c.tool("desktop_lock_status", {})).locks)
+);
+const refusedAfterMenu = await c.toolErr("desktop_type", { ...APP, text: "must-not-land" });
+check(
+  "agent is refused after a menu bar take-over",
+  /takeover_by_user/.test(refusedAfterMenu.error || ""),
+  JSON.stringify(refusedAfterMenu).slice(0, 120)
+);
+lines = menuLines();
+check(
+  "panel moves it to “you took over”",
+  lines.some((l) => /你已接管/.test(l)) && lines.some((l) => /🟢/.test(l)),
+  lines.join(" | ").slice(0, 220)
+);
+const pressBack = pressMenu("aom-fixture", "交还");
+await sleep(800);
+check("the panel's give-back button is pressable", /^pressed:/.test(pressBack), pressBack);
+check(
+  "giving back from the menu bar resumes the agent",
+  ((await c.tool("desktop_lock_status", {})).locks || [])[0]?.mode === "agent",
+  JSON.stringify((await c.tool("desktop_lock_status", {})).locks)
+);
+
+// lock_status must show the agent the same picture the user sees
+const view = await c.tool("desktop_lock_status", {});
+check(
+  "lock_status reports the agent-opened apps too",
+  (view.openedByAgent || []).some((a) => /TextEdit/i.test(a.name || "")),
+  JSON.stringify(view.openedByAgent)
+);
+check(
+  "lock_status reports what the agent is doing",
+  typeof view.locks?.[0]?.doing === "string",
+  JSON.stringify(view.locks?.[0])
+);
+
+// releasing everything from the panel is the user's one-click way out
+pressMenu("-", "全部解除托管");
+await sleep(800);
+check(
+  "“release everything” from the panel clears every lock",
+  ((await c.tool("desktop_lock_status", {})).locks || []).length === 0,
+  JSON.stringify((await c.tool("desktop_lock_status", {})).locks)
+);
+try {
+  execSync(`osascript -e 'tell application "TextEdit" to quit'`);
+} catch {}
+
+// ------------------------------------------------- identity and labelling
+// A window the agent touched has to say WHOSE it is: which client, in which
+// conversation. Without that, the panel answers "an agent is doing something"
+// — which is not usefully different from the twenty unlabelled windows the user
+// started with.
+// give the panel something to label: the section above released everything
+await c.tool("desktop_lock", { ...APP, keyboard: true });
+await c.tool("desktop_find", { ...APP, query: "Plain Button" });
+await sleep(500);
+r = await c.tool("desktop_set_label", { label: "整理三季度报表" });
+check("set_label reports the task name back", r.label === "整理三季度报表", JSON.stringify(r));
+await sleep(600);
+const meView = await c.tool("desktop_lock_status", {});
+check(
+  "lock_status names this conversation",
+  meView.me?.conversation === "整理三季度报表",
+  JSON.stringify(meView.me)
+);
+check(
+  "lock_status names the agent driving",
+  typeof meView.me?.agent === "string" && meView.me.agent.length > 0,
+  JSON.stringify(meView.me)
+);
+lines = menuLines();
+check(
+  "the panel labels the window with its task",
+  lines.some((l) => /整理三季度报表/.test(l)),
+  lines.join(" | ").slice(0, 200)
+);
+check(
+  "each window's submenu says which agent and conversation it came from",
+  lines.some((l) => /来自 /.test(l)) && lines.some((l) => /对话：整理三季度报表/.test(l)),
+  lines.filter((l) => /来自|对话/.test(l)).join(" | ")
+);
+
+// ------------------------------------------- the block dies with the helper
+// The safety claim the README leans on hardest: however wrong things go, killing
+// the helper gives the user their keyboard back. Nothing else asserts it, and it
+// is the last line of defence behind every other guard here.
+await c.tool("desktop_lock", { ...APP, keyboard: true });
+await c.tool("desktop_activate", APP);
+if (await waitFront()) {
+  const helperPids = execSync("pgrep -f 'bin/axd' || true").toString().trim();
+  if (helperPids) {
+    execSync(`kill -9 ${helperPids.split("\n").join(" ")}`);
+    await sleep(1500);
+    check(
+      "killing the helper takes every overlay window with it",
+      !frontToBack().some((l) => l.startsWith("axd ")),
+      frontToBack().slice(0, 3).join(" | ")
+    );
+    // the helper respawns on the next call; the user's keyboard must work again
+    const fld = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
+      .elements?.[0]?.ref;
+    await c.tool("desktop_click", { ref: fld });
+    await sleep(250);
+    execSync(`"${POSTER}" key K`);
+    check("the user's keyboard works again after the helper dies", await waitFieldValue("K"));
+    check(
+      "no lock survives the helper's death",
+      ((await c.tool("desktop_lock_status", {})).locks || []).length === 0
+    );
+  } else {
+    skip("helper-death assertions — could not find the helper process");
+  }
+} else {
+  skip("helper-death assertions — fixture never became frontmost");
+}
+
+// ------------------------------------- the lock dies with the app it was on
+// A lock whose app is gone would leave an orphan overlay and a live keyboard tap.
+// Re-lock first: the helper-death section above deliberately took every lock with
+// it, so this section has to establish its own starting state.
+await c.tool("desktop_lock", { ...APP, keyboard: true });
+await sleep(400);
+check("lock still present before the app exits", (await c.tool("desktop_lock_status", {})).locks?.length === 1);
+fixture.kill();
+await sleep(1500);
+r = await c.tool("desktop_lock_status", {});
+check("lock is dropped when the locked app exits", (r.locks || []).length === 0, JSON.stringify(r.locks));
+
+c.kill();
+console.log(`\n${failures()} failure(s), ${skipped} skipped`);
+if (skipped > 0) {
+  console.log(
+    "note: skipped assertions need the fixture frontmost; re-run when the machine is idle"
+  );
+}
+process.exit(failures() > 0 ? 1 : 0);

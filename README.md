@@ -24,10 +24,59 @@ desktop_read { app: "Numbers", diff: true }            // 只回报「刚才那�
 desktop_wait_stable { app: "Numbers" }                 // 等界面不再变，别猜 sleep 多久
 ```
 
-21 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
+25 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
 screenshot / apps / health）、动作（click / click_at / set_value / type / key /
-scroll / drag）、生命周期（open / quit / activate）、组合（batch）、
-留痕（trace）。
+scroll / drag）、生命周期（open / quit / activate）、托管（lock / unlock /
+lock_status / set_label）、组合（batch）、留痕（trace）。
+
+**托管与接管**：长任务开始前 `desktop_lock` 把应用标记为「agent 正在开」——
+窗口上浮出一层走马灯边框，用户一眼看得见；用户对这个窗口的**点击被实体挡住**、
+**键盘输入被吞掉**，而 agent 自己照常操作（两者走的根本不是同一条通道，见下）。
+窗口角上有个按钮，用户随时可以**接管**：按下之后 agent 的每个动作都会收到
+`takeover_by_user` 而不是照做；再按一下**交还**，agent 接着干。
+`Esc`（连着 Cmd-Option-Esc 强制退出）、`Cmd-Tab`/`` Cmd-` ``/`Cmd-Space` 永远放行；
+且**看不见按钮就不拦键盘**——窗口没显示时拦截自动失效，不存在「键盘死了又找不到
+原因」的处境。
+
+```jsonc
+desktop_lock { app: "Numbers" }            // 走马灯 + 挡住用户的鼠标和键盘
+desktop_lock { app: "Numbers", keyboard: false }  // 只挡鼠标，键盘留给用户
+desktop_lock_status {}                     // 谁被托管着、现在是 agent 还是 user 在开
+desktop_unlock { app: "Numbers" }          // 收工
+```
+
+**菜单栏面板**：窗口上的角标只能回答"这一个窗口怎么了"，而你要找的恰恰是
+"二十个窗口里哪个被 agent 开着" —— 得先找到那个窗口才能看见它的角标，是个死循环；
+窗口最小化或在别的桌面时角标干脆不存在。所以菜单栏上常驻一个图标（位置固定，
+相当于 Chrome 插件图标），角标数字就是当前被托管的应用数，点开是一张全景清单：
+
+```
+Claude Code · agent-on-mac（本会话）
+整理三季度报表                          在开 2 个・你接管了 1 个
+  🟣 Numbers      agent 正在操作・输入・刚刚・已挡住键鼠
+  🟢 Safari       你已接管，agent 已暂停・上次 点击・2 分钟前
+  接管这个对话的全部窗口
+
+Claude Desktop · flomo-agent
+修构建脚本                              打开了 1 个
+  ○  TextEdit     agent 打开的，未托管・打开・5 分钟前
+  把这个对话的窗口交还给 agent
+
+接管全部（暂停所有 agent） / 全部解除托管
+```
+
+**按对话分组，每组标明是谁**：第一行是「哪个 agent · 哪个仓库」，第二行是**这段
+对话叫什么**；每个窗口下面那句是它此刻在干什么。这样"停掉正在动我表格的那个"是
+一次点击，而不是先去二十个窗口里找。每个窗口的子菜单里还写着「来自 X」「对话：Y」。
+
+覆盖**本机所有 agent**，不只是当前这个：每个 agent 客户端各跑一个 MCP server、各拉
+一个 helper，它们通过 `~/.agent-on-mac/agents/` 共享状态，其中一个赢得面板所有权
+负责画，其余的沉默；对别家 agent 的窗口点「接管」会投进它的信箱由它执行。
+`desktop_lock_status` 返回同一份数据（`me` + `otherAgents`），人看到的和 agent
+看到的是一回事——agent 也因此能知道"这个窗口另一个对话正在用"。
+
+`desktop_set_label` 让 agent 给当前任务起个名（对应 agent-in-chrome 的
+`browser_set_label`），没起名就用对话本身的标题。
 
 **操作留痕**：每次调用都记下入参、成败、耗时、结果摘要，以及**驱动了哪个应用、
 当时谁在前台**。长任务断在哪、为什么断（比如「你把别的窗口切到前面了」），
@@ -44,8 +93,12 @@ scroll / drag）、生命周期（open / quit / activate）、组合（batch）�
   自动给出移交提示而不是硬啃
 - **动得稳**：优先 AX 动作（`Press`），退而求其次才是投递给目标 pid 的合成事件；
   永不碰全局输入队列
-- **权限面小**：只需要 Accessibility；Screen Recording 可选（只影响截图）
-- **可通读**：一个 Swift 源文件 + 一个零依赖 Node 文件，编译产物 172KB，无遥测
+- **托管是围栏，不是牢笼**：挡用户的输入靠「一块盖在窗口上的面板」和「一个只在
+  被托管应用位于前台时才丢事件的键盘 tap」，逃生快捷键永远放行，helper 进程一死
+  拦截立刻全部失效
+- **权限面小**：只需要 Accessibility（托管的键盘拦截也是它，不额外要
+  Input Monitoring）；Screen Recording 可选（只影响截图）
+- **可通读**：一个 Swift 源文件 + 一个零依赖 Node 文件，编译产物 476KB，无遥测
 
 ## 安装
 
@@ -71,19 +124,37 @@ Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`d
 ## 测试
 
 ```bash
-npm test              # 五个套件、67 项断言，含套件间清理
+npm test              # 九个套件、178 项断言，含套件间清理
 ```
 
 单跑：`test/smoke.mjs`（协议层）、`test/e2e.mjs`（TextEdit + 计算器）、
 `test/e2e-controls.mjs`（自带 fixture 应用，每类控件每种操作）、
 `test/resilience.mjs`（崩溃恢复、并发、错误语义）、
-`test/efficiency.mjs`（payload 成本预算、batch 取值、wait_stable）。
+`test/efficiency.mjs`（payload 成本预算、batch 取值、wait_stable）、
+`test/trace.mjs`（留痕、脱敏、跨会话读取）、
+`test/takeover.mjs`（托管遮罩、拦用户放 agent、接管/交还状态机、菜单栏面板、
+身份标注）、`test/tapstall.mjs`（主线程被拖住/卡死时，拦截该守住的守住、该松开的松开）。
 除 smoke 外都需要 Accessibility 授权。
+
+`takeover` 套件里最要紧的一组断言是**受控对照**：同一个键、同一次点击、同一个
+Cmd 快捷键，锁上时不该落，解锁后必须落——单看任何一半都证明不了拦截真的发生过
+（只看「没反应」的话，一次**打偏**的点击也能让测试通过）。它用
+`test/fixture/hidkey.swift` 扮演「用户的硬件」，因为项目自己的通道
+（`CGEventPostToPid`）根本产生不了用户路径的事件。
 
 ## 安全边界
 
 - 事件注入只面向明确指定的应用；`quit` 必须显式点名且只走优雅退出
 - 需要抢焦点的操作（文档级快捷键的 `activate:true`）永远显式，做完把焦点还给你
+- 托管拦截随 helper 进程存亡：进程一退，遮罩和键盘 tap 一起消失，不会把用户的
+  输入永久锁住（有实测：`kill -9` 后键盘立刻恢复）
+- 拦键盘的前提是「接管按钮此刻看得见」：窗口关了、最小化了、在别的桌面，拦截
+  自动停手——不show 出口就不锁门
+- **helper 卡死时松手，不是攥紧**：键盘拦截读的是主线程定期刷新的一份快照，
+  快照超过 2 秒没更新（helper 卡住/转菊花）就自动停止拦截。拦人输入是「还活着的
+  进程」才有的权力（`test/tapstall.mjs` 有实测：改动前卡死 4.5 秒期间键盘一直被吞）
+- `Esc`、`Cmd-Tab`、`` Cmd-` ``、`Cmd-Space` 在托管期间始终放行
+- 用户接管期间，agent 的 `quit`/`activate`/输入类调用一律拒绝执行
 - 无网络访问、无遥测、无持久化状态
 
 ## License

@@ -5,6 +5,12 @@
 
 import AppKit
 
+/// The takeover suite needs a fixture that can actually be frontmost and key —
+/// the user-input block is scoped to "the locked app is in front", so an
+/// accessory fixture could never exercise it. Opt-in, because every other suite
+/// depends on this app never taking focus and never changing its layout.
+let regularMode = ProcessInfo.processInfo.environment["AOM_FIXTURE_REGULAR"] == "1"
+
 final class DragRecorder: NSView {
   var onEvent: (String) -> Void = { _ in }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -45,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   var table = NSTableView()
   var textView = NSTextView()
   var scrollPos = NSTextField(labelWithString: "scroll: 0")
+  var keyLog = NSTextField(labelWithString: "keys: none")
   var docScroll: NSScrollView!
 
   func set(_ s: String) {
@@ -187,6 +194,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
     docScroll.contentView.postsBoundsChangedNotifications = true
     content.addArrangedSubview(scrollPos)
+    // Only the takeover suite needs the key log, and adding a row shifts every
+    // control below it. That shift alone was enough to tip an existing race in
+    // the controls suite (the context menu has to survive until wait_for sees it),
+    // so the default layout stays byte-for-byte what the other suites expect.
+    if regularMode {
+      keyLog.setAccessibilityIdentifier("fixture-keylog")
+      content.addArrangedSubview(keyLog)
+    }
 
     let drag = DragRecorder()
     drag.onEvent = { [weak self] e in self?.set(e) }
@@ -207,12 +222,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         "saw: \(e.type == .scrollWheel ? "scroll" : "down")@\(Int(p.x)),\(Int(p.y)) win:\(e.windowNumber)"
       return e
     }
+    // Which keys actually ARRIVED. The takeover suite's whole point is that some
+    // keystrokes reach the app and others are swallowed before they do; inferring
+    // that from side effects only works for keys that type a visible character,
+    // which leaves Escape and the escape-hatch combos untestable. Reporting the
+    // raw keycode makes every case directly observable.
+    if regularMode {
+      NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { e in
+        var mods = ""
+        if e.modifierFlags.contains(.command) { mods += "cmd+" }
+        if e.modifierFlags.contains(.option) { mods += "alt+" }
+        if e.modifierFlags.contains(.control) { mods += "ctrl+" }
+        self.keyLog.stringValue = "keys: \(mods)\(e.keyCode)"
+        return e
+      }
+    }
     window.orderFrontRegardless()  // visible, but never key — no focus steal
+    // The takeover suite needs a window that can actually BE frontmost and key:
+    // the user-input block is scoped to "the locked app is in front", so an
+    // accessory fixture could never exercise it. Opt-in only — every other suite
+    // keeps the no-focus-steal behavior.
+    if regularMode {
+      window.makeKeyAndOrderFront(nil)
+      NSApp.activate(ignoringOtherApps: true)
+    }
   }
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(
+  ProcessInfo.processInfo.environment["AOM_FIXTURE_REGULAR"] == "1" ? .regular : .accessory)
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()

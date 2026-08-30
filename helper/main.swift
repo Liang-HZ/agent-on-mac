@@ -12,6 +12,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import QuartzCore
 
 let VERSION = "0.1.0"
 
@@ -106,6 +107,7 @@ final class RefRegistry {
 
   func lookup(_ ref: String) -> (AXUIElement, pid_t)? {
     guard let el = map[ref], let pid = pidOf[ref] else { return nil }
+    noteAction(pid: pid)  // ref-addressed commands never go through resolveApp
     return (el, pid)
   }
 }
@@ -281,7 +283,54 @@ func appInfo(_ app: NSRunningApplication) -> [String: Any] {
   return d
 }
 
+// MARK: - what the agent is touching, and what it opened
+//
+// The menu bar panel answers three questions the per-window chip cannot: which
+// apps am I driving, which ones did I open (so the user knows the window is not
+// theirs), and what am I doing in each right now. The first is the lock table;
+// the other two are recorded here, because nothing else in the process knew.
+
+/// Apps this agent launched. A window the user did not open is exactly the kind
+/// they cannot identify among twenty others, so it is worth saying so even when
+/// the app is not locked.
+var agentOpenedPids: Set<pid_t> = []
+
+/// Last thing the agent did to an app, for the "what is it even doing" column.
+var lastActionByPid: [pid_t: (verb: String, at: Date)] = [:]
+
+/// Set by the dispatcher so the recorders below know which command is running.
+var currentCommand = ""
+
+/// Commands grouped into something a person would recognize at a glance. The raw
+/// command name is the wrong altitude here — "wait_stable" means nothing to the
+/// person deciding whether to interrupt.
+func actionVerb(_ cmd: String) -> String? {
+  switch cmd {
+  case "read", "find", "wait_for", "wait_stable", "windows", "menu", "screenshot": return "查看"
+  case "click", "click_at": return "点击"
+  case "type", "set_value": return "输入"
+  case "key": return "按键"
+  case "scroll": return "滚动"
+  case "drag": return "拖拽"
+  case "open": return "打开"
+  case "quit": return "退出"
+  case "activate": return "切到前台"
+  default: return nil  // lock/unlock/health/apps aren't "doing something to an app"
+  }
+}
+
+func noteAction(pid: pid_t) {
+  guard let verb = actionVerb(currentCommand) else { return }
+  lastActionByPid[pid] = (verb, Date())
+}
+
 func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
+  let app = try resolveAppUnrecorded(params)
+  noteAction(pid: app.processIdentifier)  // every app-addressed command lands here
+  return app
+}
+
+func resolveAppUnrecorded(_ params: [String: Any]) throws -> NSRunningApplication {
   if let pid = params["pid"] as? Int {
     guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
       throw HelperError("no running application with pid \(pid)")
@@ -580,6 +629,7 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   guard let (el, pid) = refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
+  try guardNotUserControlled(pid)
   let forceMouse = (params["mouse"] as? Bool) == true || (params["button"] as? String) == "right"
   if !forceMouse {
     // an explicitly requested AX action is performed as-is (some elements handle
@@ -634,9 +684,11 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
     throw HelperError("element has no frame and no press action")
   }
   let center = CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
-  hidMouse(
-    at: center, pid: pid, right: (params["button"] as? String) == "right",
-    clickCount: max(1, min((params["clicks"] as? Int) ?? 1, 3)))
+  withOverlaySuppressed(pid) {
+    hidMouse(
+      at: center, pid: pid, right: (params["button"] as? String) == "right",
+      clickCount: max(1, min((params["clicks"] as? Int) ?? 1, 3)))
+  }
   try throwIfInterfered()
   return [
     "method": "hid_activated", "at": [Int(center.x), Int(center.y)],
@@ -750,6 +802,9 @@ func targetIsUnderPointer(_ point: CGPoint, pid: pid_t) -> Bool {
       x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
     guard rect.contains(point) else { continue }
     let owner = w[kCGWindowOwnerPID as String] as? Int
+    // our own overlay windows are not interference — they are hidden for the
+    // duration of the click anyway, but the window list can lag by a frame
+    if owner == Int(ProcessInfo.processInfo.processIdentifier) { continue }
     if owner != Int(pid) {
       let name = w[kCGWindowOwnerName as String] as? String ?? "another app"
       lastInterference =
@@ -877,9 +932,10 @@ func hidMouse(
 func cmdSetValue(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   guard let ref = params["ref"] as? String else { throw HelperError("missing ref") }
-  guard let (el, _) = refs.lookup(ref) else {
+  guard let (el, refPid) = refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
+  try guardNotUserControlled(refPid)
   // strings for text controls, numbers for sliders/steppers — pass through as-is
   let value: CFTypeRef
   if let s = params["value"] as? String {
@@ -917,6 +973,7 @@ func cmdType(_ params: [String: Any]) throws -> [String: Any] {
   guard let text = params["text"] as? String else { throw HelperError("missing text") }
   let app = try resolveApp(params)
   let pid = app.processIdentifier
+  try guardNotUserControlled(pid)
   let src = CGEventSource(stateID: .combinedSessionState)
   // one event pair per grapheme cluster: text views take the whole string either way,
   // but key-equivalent-driven apps (Calculator-style) only honor one char per event
@@ -981,6 +1038,7 @@ func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
   guard let combo = params["key"] as? String else { throw HelperError("missing key") }
   let app = try resolveApp(params)
   let pid = app.processIdentifier
+  try guardNotUserControlled(pid)
   var flags: CGEventFlags = []
   var keyName = ""
   for part in combo.lowercased().split(separator: "+").map(String.init) {
@@ -1060,6 +1118,8 @@ func injectKey(code: CGKeyCode, flags: CGEventFlags, pid: pid_t, combo: String) 
 
 func cmdActivate(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
+  // stealing focus back is exactly what a takeover is meant to prevent
+  try guardNotUserControlled(app.processIdentifier)
   app.activate()
   return ["activated": app.localizedName ?? "?"]
 }
@@ -1068,7 +1128,11 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   guard let name = params["app"] as? String else { throw HelperError("missing app") }
   // already running? just report it (activate only on request)
   if let existing = try? resolveApp(["app": name]) {
-    if (params["activate"] as? Bool) == true { existing.activate() }
+    if (params["activate"] as? Bool) == true {
+      // same focus steal cmdActivate refuses during a takeover — refuse it here too
+      try guardNotUserControlled(existing.processIdentifier)
+      existing.activate()
+    }
     return ["app": appInfo(existing), "alreadyRunning": true]
   }
   let ws = NSWorkspace.shared
@@ -1102,6 +1166,9 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   _ = sem.wait(timeout: .now() + 15)
   if let err = openErr { throw HelperError("launch failed: \(err.localizedDescription)") }
   guard let app = opened else { throw HelperError("launch timed out") }
+  // remember that this window is ours, not the user's — see agentOpenedPids
+  agentOpenedPids.insert(app.processIdentifier)
+  noteAction(pid: app.processIdentifier)
   return ["app": appInfo(app), "alreadyRunning": false]
 }
 
@@ -1110,6 +1177,9 @@ func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
   guard params["pid"] != nil || params["app"] != nil else {
     throw HelperError("refusing to quit the frontmost app implicitly; name it explicitly")
   }
+  // the user took manual control precisely to stop the agent — quitting the app
+  // out from under them is the worst thing that could still get through
+  try guardNotUserControlled(app.processIdentifier)
   let ok = app.terminate()  // graceful terminate only — apps may prompt to save; never force
   return ["requested": ok, "app": appInfo(app)]
 }
@@ -1169,6 +1239,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
       throw HelperError("no window to scroll; pass x/y or ref")
     }
   }
+  try guardNotUserControlled(pid)
   let dy = (params["dy"] as? Int) ?? -5  // negative = scroll down (content up)
   let dx = (params["dx"] as? Int) ?? 0
 
@@ -1210,16 +1281,18 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
   }
 
   // no scrollbar in the AX tree — real wheel event via micro-activation + HID
-  withActivation(pid) {
-    let savedCursor = CGEvent(source: nil)?.location
-    warpAndVerify(point)  // wheel events route by real pointer position
-    let src = CGEventSource(stateID: .hidSystemState)
-    let ev = CGEvent(
-      scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy),
-      wheel2: Int32(dx), wheel3: 0)
-    ev?.post(tap: .cghidEventTap)
-    usleep(80_000)
-    if let s = savedCursor { CGWarpMouseCursorPosition(s) }
+  withOverlaySuppressed(pid) {
+    withActivation(pid) {
+      let savedCursor = CGEvent(source: nil)?.location
+      warpAndVerify(point)  // wheel events route by real pointer position
+      let src = CGEventSource(stateID: .hidSystemState)
+      let ev = CGEvent(
+        scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy),
+        wheel2: Int32(dx), wheel3: 0)
+      ev?.post(tap: .cghidEventTap)
+      usleep(80_000)
+      if let s = savedCursor { CGWarpMouseCursorPosition(s) }
+    }
   }
   try throwIfInterfered()
   return [
@@ -1232,10 +1305,17 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
 func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   let app = try resolveApp(params)
-  let pid = app.processIdentifier
+  // A ref carries the pid it came from. Without adopting it, a drag between two
+  // refs with no explicit `app` is attributed to whatever happens to be frontmost
+  // — so the takeover guard would check the wrong app and let the drag through,
+  // and the wrong app's overlay would be hidden for it. (cmdScroll already takes
+  // the pid from its ref; this is the same rule.)
+  var pid = app.processIdentifier
+  var refPid: pid_t? = nil
   func pointFrom(_ prefix: String) throws -> CGPoint {
     if let ref = params[prefix + "_ref"] as? String {
-      guard let (el, _) = refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
+      guard let (el, p) = refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
+      refPid = p
       guard let pos = axPoint(el, kAXPositionAttribute as String),
         let sz = axSize(el, kAXSizeAttribute as String)
       else { throw HelperError("element has no frame") }
@@ -1247,7 +1327,9 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   }
   let from = try pointFrom("from")
   let to = try pointFrom("to")
-  hidMouse(at: from, pid: pid, dragTo: to)
+  if params["app"] == nil, params["pid"] == nil, let p = refPid { pid = p }
+  try guardNotUserControlled(pid)
+  withOverlaySuppressed(pid) { hidMouse(at: from, pid: pid, dragTo: to) }
   try throwIfInterfered()
   return [
     "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
@@ -1356,9 +1438,12 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   }
   let point = CGPoint(x: x, y: y)
   let clicks = max(1, min((params["clicks"] as? Int) ?? 1, 3))
-  hidMouse(
-    at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
-    clickCount: clicks)
+  try guardNotUserControlled(app.processIdentifier)
+  withOverlaySuppressed(app.processIdentifier) {
+    hidMouse(
+      at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
+      clickCount: clicks)
+  }
   try throwIfInterfered()
   return [
     "clicked": [Int(x), Int(y)], "clicks": clicks, "method": "hid_activated",
@@ -1402,11 +1487,1467 @@ func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {
   return ["path": path, "width": size.first ?? 0, "height": size.count > 1 ? size[1] : 0]
 }
 
+// MARK: - takeover overlay + input guard
+//
+// "Lock" an app the agent is driving: draw a marching-ants overlay over its
+// window so the user can see it is under agent control, physically intercept the
+// user's mouse clicks on that window, and (optionally) suppress the user's
+// keystrokes while that window is frontmost. A corner chip lets the user take
+// manual control (agent actions then refuse until handed back) and give it back.
+//
+// Why this is safe to build on Accessibility alone (all measured on 14.5):
+//   - the keyboard block is a SESSION CGEventTap; an AX-trusted process can create
+//     a suppressing tap with no Input Monitoring grant.
+//   - the agent's own keys go through CGEventPostToPid, which BYPASSES the session
+//     tap entirely — so blocking the user never blocks the agent. (kbexp proof.)
+//   - the mouse block is just a real window sitting over the target: the user's
+//     hardware clicks land on it and do nothing. Agent HID clicks hide it first
+//     (`suppress`), and agent AX actions never touch the screen at all.
+// The block is a fence, not a cage: Cmd-Tab / Cmd-` / Cmd-Space always pass so the
+// user is never trapped, and the on-screen chip is always clickable.
+
+enum LockMode: String { case agent, user }
+
+/// Both overlay windows are NON-ACTIVATING panels. A plain NSWindow would drag
+/// the helper forward when clicked, which silently knocks the app the user is
+/// looking at out of frontmost — and since the keyboard block is scoped to "the
+/// locked app is in front", a single blocked click would have disabled the block.
+/// `.nonactivatingPanel` lets the panel take the click without any activation.
+final class ScrimWindow: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+final class ChipWindow: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
+/// The chip lives in a window that is never key and never activates its app, so
+/// AppKit would otherwise swallow the user's first click as "bring this window
+/// forward" and only act on the second. Taking first mouse makes one press do
+/// what it looks like it does — measured: without this the hand-over landed a
+/// whole interaction late.
+final class FirstMouseButton: NSButton {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// The scrim's content view: absorbs the user's clicks (taking first mouse, so it
+/// absorbs them even while this app is inactive) instead of letting them reach the
+/// app underneath.
+final class ScrimView: NSView {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func mouseDown(with event: NSEvent) {}
+  override func rightMouseDown(with event: NSEvent) {}
+}
+
+final class AppLock {
+  let pid: pid_t
+  let name: String
+  var mode: LockMode = .agent
+  var blockKeyboard: Bool
+  var suppressed = false  // an agent HID op is in flight — keep the overlay hidden
+
+  var scrim: ScrimWindow?
+  var chip: ChipWindow?
+  var tintLayer: CALayer?
+  var borderLayer: CAShapeLayer?
+  var chipButton: NSButton?
+  var observer: AXObserver?
+  var windowEl: AXUIElement?
+  /// CGWindowID of the window we are covering, so the overlay can be ordered
+  /// directly above THAT window instead of floating above everything.
+  var targetWindowNumber: Int?
+
+  init(pid: pid_t, name: String, blockKeyboard: Bool) {
+    self.pid = pid
+    self.name = name
+    self.blockKeyboard = blockKeyboard
+  }
+}
+
+// AX observer callback (C function pointer — no Swift capture; the AppLock rides
+// in refcon). Window moved/resized -> reposition; destroyed -> unlock; the app's
+// focused window changed -> re-target.
+func axObserverCallback(
+  _ observer: AXObserver, _ element: AXUIElement, _ notification: CFString,
+  _ refcon: UnsafeMutableRawPointer?
+) {
+  guard let refcon = refcon else { return }
+  let lock = Unmanaged<AppLock>.fromOpaque(refcon).takeUnretainedValue()
+  let note = notification as String
+  let pid = lock.pid
+  // Unlocking and retargeting both mutate the very observer that is mid-callout
+  // (unlock deallocates it along with the AppLock; retarget adds/removes its
+  // notifications). Doing that while AX is still unwinding its own dispatch is a
+  // use-after-free waiting to happen, so hop to the next run-loop turn. Look the
+  // lock up again by pid there — it may be gone by then.
+  if note == (kAXUIElementDestroyedNotification as String) {
+    // The COVERED window went away, which is not the same as the app going away —
+    // the agent's own flow closes windows (save-and-close, dismissing a dialog
+    // that was the focused window). Dropping the whole lock there would silently
+    // tear down the overlay and the block while the agent kept working, believing
+    // the app was still locked. Retarget to whatever window remains; unlock only
+    // when the app has none left.
+    DispatchQueue.main.async {
+      guard let l = overlays.locks[pid] else { return }
+      overlays.retarget(l)
+      if l.windowEl == nil { overlays.unlock(pid) }
+    }
+    return
+  }
+  if note == (kAXFocusedWindowChangedNotification as String) {
+    DispatchQueue.main.async {
+      if let l = overlays.locks[pid] { overlays.retarget(l) }
+    }
+    return
+  }
+  overlays.reposition(lock)  // reads geometry only — safe to do inline, and moves
+}                            // arrive fast enough that a hop would visibly lag
+
+final class OverlayManager: NSObject {
+  var locks: [pid_t: AppLock] = [:]
+  var frontPid: pid_t = -1
+  private var tap: CFMachPort?
+  private var tapSource: CFRunLoopSource?
+
+  /// Re-asserts the overlay's place in the stacking order.
+  ///
+  /// `order(.above:)` places a window once; it is not a standing relationship.
+  /// The covered window can rise above the overlay afterwards with no app switch
+  /// and no AX notification we subscribe to — the app re-showing or raising its
+  /// own window is enough. Two ways that bites, both measured: in agent mode the
+  /// mouse block silently stops working while keys are still swallowed, and in
+  /// user mode (where the scrim passes clicks through by design) the user's first
+  /// click raises the window over the chip, so 交还 becomes unreachable and they
+  /// can never hand control back. Cheap to prevent: re-order against the cached
+  /// window id on a timer — no AX calls, no window-list scan.
+  private var orderTimer: Timer?
+
+  func start() {
+    frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(frontChanged(_:)),
+      name: NSWorkspace.didActivateApplicationNotification, object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(appTerminated(_:)),
+      name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+  }
+
+  /// Always running, not just while something is locked: it also carries the
+  /// cross-agent duties (publishing what we manage, picking up commands other
+  /// helpers address to us, and holding or claiming the panel), and those matter
+  /// most exactly when this helper has nothing locked — that is when another
+  /// agent's panel needs to know we are alive, or when the panel owner has died
+  /// and somebody has to take over drawing it.
+  private func syncOrderTimer() {
+    guard orderTimer == nil else { return }
+    orderTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+      self?.tick()
+    }
+  }
+
+  private var slowTickAt = Date.distantPast
+
+  private func tick() {
+    // Keep the fast path free of I/O. Re-ordering windows is pure memory; the
+    // cross-agent bookkeeping is disk, and runs a quarter as often. This split is
+    // kept because putting all of it on the 0.4s tick made the takeover suite
+    // flaky (three assertions, one of them a control case) — timing, not a broken
+    // block; the tap itself now lives on another thread and is not what was at
+    // risk. Cheap to keep, and a busy run loop still makes overlays lag.
+    reassertOrder()
+    // Doubles as the liveness heartbeat the tap thread checks: while this keeps
+    // running the snapshot stays fresh, and if main ever wedges it goes stale and
+    // the block releases on its own.
+    publishBlockSnapshot()
+    guard Date().timeIntervalSince(slowTickAt) >= 1.6 else { return }
+    slowTickAt = Date()
+    shared.drainInbox()
+    shared.refreshOwnership()
+    shared.publish()
+    statusBar.refreshTitle()
+  }
+
+  private func reassertOrder() {
+    // Reap locks whose app is gone. Neither notification is dependable here: the
+    // AX "window destroyed" callback is sent BY the target process, so a killed
+    // app never sends it, and the workspace termination notice can be missed.
+    // Polling liveness on a timer that is already running costs nothing and makes
+    // "the lock outlives the app" impossible — an orphaned overlay with a live
+    // keyboard tap is the failure mode worth spending a poll on.
+    for pid in locks.keys where NSRunningApplication(processIdentifier: pid)?.isTerminated ?? true {
+      unlock(pid)
+    }
+    for (_, l) in locks {
+      guard !l.suppressed, let num = l.targetWindowNumber, let scrim = l.scrim, scrim.isVisible
+      else { continue }
+      scrim.order(.above, relativeTo: num)
+      if let chip = l.chip, chip.parent !== scrim { scrim.addChildWindow(chip, ordered: .above) }
+    }
+  }
+
+  @objc func frontChanged(_ n: Notification) {
+    let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    frontPid = app?.processIdentifier ?? -1
+    for (_, l) in locks { applyVisibility(l) }
+    publishBlockSnapshot()  // scoping changed: a different app is in front now
+  }
+
+  @objc func appTerminated(_ n: Notification) {
+    let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    if let pid = app?.processIdentifier, locks[pid] != nil { unlock(pid) }
+  }
+
+  // ---- public API (always called on the main thread via onMain) ----
+
+  @discardableResult
+  func lock(pid: pid_t, name: String, blockKeyboard: Bool) -> LockMode {
+    if let existing = locks[pid] {
+      existing.blockKeyboard = blockKeyboard
+      existing.mode = .agent  // re-asserting a lock reclaims control from the user
+      applyVisibility(existing)
+      updateTap()
+      return existing.mode
+    }
+    let l = AppLock(pid: pid, name: name, blockKeyboard: blockKeyboard)
+    locks[pid] = l
+    installObserver(l)
+    applyVisibility(l)
+    updateTap()
+    return l.mode
+  }
+
+  func unlock(_ pid: pid_t) {
+    guard let l = locks.removeValue(forKey: pid) else { return }
+    if let obs = l.observer {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+    }
+    l.scrim?.orderOut(nil)
+    l.chip?.orderOut(nil)
+    updateTap()
+  }
+
+  func status() -> [[String: Any]] {
+    locks.values.map { l in
+      var d: [String: Any] = [
+        "pid": l.pid, "name": l.name, "mode": l.mode.rawValue,
+        "keyboard": l.blockKeyboard, "frontmost": l.pid == frontPid,
+      ]
+      // Where the overlay actually is on screen, in the same top-left coordinate
+      // frame as click_at: `chip` so the agent can tell the user where to press,
+      // `scrim` so "is the window really covered" is checkable rather than assumed.
+      let zeroScreen =
+        NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
+      let H = zeroScreen?.frame.height ?? 0
+      func axFrame(_ w: NSWindow?) -> [Int]? {
+        guard let w = w, w.isVisible else { return nil }
+        let f = w.frame
+        return [Int(f.minX), Int(H - f.maxY), Int(f.width), Int(f.height)]
+      }
+      if let c = axFrame(l.chip) { d["chip"] = c }
+      if let s = axFrame(l.scrim) { d["scrim"] = s }
+      if let a = lastActionByPid[l.pid] {
+        d["doing"] = a.verb
+        d["secondsAgo"] = Int(Date().timeIntervalSince(a.at))
+      }
+      d["openedByAgent"] = agentOpenedPids.contains(l.pid)
+      return d
+    }
+  }
+
+  func isUserControlled(_ pid: pid_t) -> Bool { locks[pid]?.mode == .user }
+
+  /// Hide a lock's overlay for the duration of `body` — used around agent HID
+  /// injection so the agent's own click does not land on the scrim.
+  func setSuppressed(_ pid: pid_t, _ on: Bool) {
+    guard let l = locks[pid] else { return }
+    l.suppressed = on
+    applyVisibility(l)
+  }
+
+  // ---- window tracking ----
+
+  func installObserver(_ l: AppLock) {
+    var obs: AXObserver?
+    if AXObserverCreate(l.pid, axObserverCallback, &obs) == .success, let obs = obs {
+      l.observer = obs
+      CFRunLoopAddSource(
+        CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+      let axApp = AXUIElementCreateApplication(l.pid)
+      AXUIElementSetMessagingTimeout(axApp, 1.0)
+      let ctx = Unmanaged.passUnretained(l).toOpaque()
+      AXObserverAddNotification(obs, axApp, kAXFocusedWindowChangedNotification as CFString, ctx)
+    }
+    // Always retarget, even with no observer: without it the lock would have no
+    // window at all, so nothing would be drawn and the user would get an
+    // invisible lock. Losing live tracking is survivable; being invisible is not.
+    retarget(l)
+  }
+
+  /// (Re)point the overlay at the app's current focused/main window.
+  func retarget(_ l: AppLock) {
+    let axApp = AXUIElementCreateApplication(l.pid)
+    AXUIElementSetMessagingTimeout(axApp, 1.0)
+    let win = allAXWindows(axApp).first
+    if let obs = l.observer, let prev = l.windowEl {
+      AXObserverRemoveNotification(obs, prev, kAXMovedNotification as CFString)
+      AXObserverRemoveNotification(obs, prev, kAXResizedNotification as CFString)
+      AXObserverRemoveNotification(obs, prev, kAXUIElementDestroyedNotification as CFString)
+    }
+    // Geometry reads on this element happen on the MAIN thread (observer
+    // callbacks, activation changes). At the default 6s-per-attribute timeout a
+    // hung app would freeze the overlay — including the code paths that hide it
+    // and the chip that dismisses it. Keep it short.
+    if let w = win { AXUIElementSetMessagingTimeout(w, 1.0) }
+    l.windowEl = win
+    if let obs = l.observer, let w = win {
+      let ctx = Unmanaged.passUnretained(l).toOpaque()
+      AXObserverAddNotification(obs, w, kAXMovedNotification as CFString, ctx)
+      AXObserverAddNotification(obs, w, kAXResizedNotification as CFString, ctx)
+      AXObserverAddNotification(obs, w, kAXUIElementDestroyedNotification as CFString, ctx)
+    }
+    applyVisibility(l)
+  }
+
+  func targetCocoaFrame(_ l: AppLock) -> CGRect? {
+    guard let w = l.windowEl, let p = axPoint(w, kAXPositionAttribute as String),
+      let s = axSize(w, kAXSizeAttribute as String), s.width > 1, s.height > 1
+    else { return nil }
+    // AX is top-left origin, y-down; Cocoa is bottom-left, y-up. The flip constant
+    // is the height of the screen at global origin (the one carrying the menu bar).
+    let zeroScreen =
+      NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
+    let H = zeroScreen?.frame.height ?? 0
+    return CGRect(x: p.x, y: H - p.y - s.height, width: s.width, height: s.height)
+  }
+
+  func reposition(_ l: AppLock) {
+    guard let frame = targetCocoaFrame(l) else { return }
+    l.scrim?.setFrame(frame, display: true)
+    if let tint = l.tintLayer, let border = l.borderLayer, let content = l.scrim?.contentView {
+      tint.frame = content.bounds
+      let inset = content.bounds.insetBy(dx: 2, dy: 2)
+      border.frame = content.bounds
+      border.path = CGPath(roundedRect: inset, cornerWidth: 10, cornerHeight: 10, transform: nil)
+    }
+    if let chip = l.chip {
+      let cw: CGFloat = 132, ch: CGFloat = 34
+      chip.setFrame(
+        CGRect(x: frame.maxX - cw - 12, y: frame.maxY - ch - 12, width: cw, height: ch),
+        display: true)
+    }
+  }
+
+  // ---- visibility / styling ----
+
+  /// The CGWindowID of the locked app's covered window, if that window is on
+  /// screen right now. A window that is minimized, hidden, or on another Space is
+  /// absent from the on-screen list — which is exactly when the overlay must not
+  /// be drawn, so one lookup answers both "where do we sit in the z-order" and
+  /// "should we be visible at all".
+  func onscreenTargetWindow(_ l: AppLock) -> Int? {
+    // AX positions and CGWindowList bounds are both global, top-left origin, so
+    // they compare directly — no screen-height flip, and nothing to get wrong on
+    // a second display.
+    guard let el = l.windowEl, let pos = axPoint(el, kAXPositionAttribute as String),
+      let size = axSize(el, kAXSizeAttribute as String),
+      let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+        as? [[String: Any]]
+    else { return nil }
+    for w in infos {
+      guard ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0,
+        (w[kCGWindowOwnerPID as String] as? Int) == Int(l.pid),
+        let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+      else { continue }
+      // Match on the full frame, not just pid or origin. This lookup answers two
+      // questions at once — where to sit in the z-order, and whether the covered
+      // window is on screen at all — so a same-origin sibling matching while the
+      // real window is minimized would draw the overlay over the wrong thing.
+      if abs((b["X"] ?? 0) - pos.x) < 3, abs((b["Y"] ?? 0) - pos.y) < 3,
+        abs((b["Width"] ?? 0) - size.width) < 3, abs((b["Height"] ?? 0) - size.height) < 3
+      {
+        return w[kCGWindowNumber as String] as? Int
+      }
+    }
+    return nil
+  }
+
+  func applyVisibility(_ l: AppLock) {
+    // Ordered directly above the covered window rather than floated above the
+    // whole screen: a locked BACKGROUND window still shows its marching ants and
+    // still eats the user's clicks, while whatever app the user is actually using
+    // stays on top of the overlay. (Floating panels are always frontmost — that
+    // would paint over the user's work whenever the agent drives something behind.)
+    // Both must be readable: the window number says where to sit in the z-order
+    // and whether the window is on screen at all, the frame says where to draw.
+    // Without the frame the panels would keep their construction rects and appear
+    // as a stray box at the screen origin, so hiding is the only honest option.
+    let target = l.suppressed ? nil : onscreenTargetWindow(l)
+    guard let targetNum = target, targetCocoaFrame(l) != nil else {
+      l.scrim?.orderOut(nil)
+      l.chip?.orderOut(nil)
+      return
+    }
+    l.targetWindowNumber = targetNum
+    ensureWindows(l)
+    styleForMode(l)
+    reposition(l)
+    l.scrim?.order(.above, relativeTo: targetNum)
+    // The chip is a CHILD of the scrim, not a sibling ordered above it: clicking
+    // the scrim makes AppKit raise it to the front of this app's windows, which
+    // buried a sibling chip and ate the user's very next click — the one reaching
+    // for 接管, right after they discovered the app was blocked. (Measured and
+    // reproducible; re-ordering from the click handler was too late.) A child
+    // window is kept above its parent by AppKit through every raise and move.
+    if let scrim = l.scrim, let chip = l.chip, chip.parent !== scrim {
+      scrim.addChildWindow(chip, ordered: .above)
+      reposition(l)  // attaching a child moves it with the parent; re-place it
+    }
+  }
+
+  func styleForMode(_ l: AppLock) {
+    let agent = l.mode == .agent
+    l.scrim?.ignoresMouseEvents = !agent  // agent: block clicks; user: pass through
+    l.tintLayer?.isHidden = !agent
+    let color: CGColor =
+      agent
+      ? NSColor.systemPurple.withAlphaComponent(0.95).cgColor
+      : NSColor.systemGreen.withAlphaComponent(0.9).cgColor
+    l.borderLayer?.strokeColor = color
+    l.chipButton?.title = agent ? "  ⏸  接管 / Take over  " : "  ▶  交还 / Give back  "
+    l.chipButton?.contentTintColor = agent ? .white : .white
+    l.chip?.backgroundColor =
+      agent
+      ? NSColor.systemPurple.withAlphaComponent(0.92) : NSColor.systemGreen.withAlphaComponent(0.92)
+  }
+
+  func ensureWindows(_ l: AppLock) {
+    if l.scrim == nil {
+      let scrim = ScrimWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+      scrim.isFloatingPanel = false  // floating means "always frontmost" — see applyVisibility
+      scrim.becomesKeyOnlyIfNeeded = true
+      scrim.isOpaque = false
+      scrim.backgroundColor = .clear
+      scrim.level = .normal
+      scrim.hasShadow = false
+      scrim.collectionBehavior = [.stationary, .fullScreenAuxiliary, .ignoresCycle]
+      let v = ScrimView(frame: scrim.contentView!.bounds)
+      v.wantsLayer = true
+      let tint = CALayer()
+      tint.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.10).cgColor
+      v.layer?.addSublayer(tint)
+      let border = CAShapeLayer()
+      border.fillColor = NSColor.clear.cgColor
+      border.lineWidth = 3
+      border.lineDashPattern = [10, 7]
+      v.layer?.addSublayer(border)
+      let march = CABasicAnimation(keyPath: "lineDashPhase")
+      march.fromValue = 0
+      march.toValue = 17  // one dash+gap period, so the loop is seamless
+      march.duration = 0.6
+      march.repeatCount = .infinity
+      border.add(march, forKey: "march")
+      scrim.contentView = v
+      l.scrim = scrim
+      l.tintLayer = tint
+      l.borderLayer = border
+    }
+    if l.chip == nil {
+      let chip = ChipWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 132, height: 34),
+        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+      chip.isFloatingPanel = false
+      chip.becomesKeyOnlyIfNeeded = true
+      chip.isOpaque = false
+      chip.level = .normal
+      chip.hasShadow = true
+      chip.collectionBehavior = [.stationary, .fullScreenAuxiliary, .ignoresCycle]
+      chip.isMovableByWindowBackground = false
+      let btn = FirstMouseButton(frame: chip.contentView!.bounds)
+      btn.isBordered = false
+      btn.bezelStyle = .regularSquare
+      btn.font = .systemFont(ofSize: 12, weight: .semibold)
+      btn.target = self
+      btn.action = #selector(chipTapped(_:))
+      btn.tag = Int(l.pid)
+      btn.wantsLayer = true
+      btn.layer?.cornerRadius = 8
+      chip.contentView?.wantsLayer = true
+      chip.contentView?.layer?.cornerRadius = 8
+      chip.contentView?.addSubview(btn)
+      l.chip = chip
+      l.chipButton = btn
+    }
+  }
+
+  @objc func chipTapped(_ sender: NSButton) {
+    guard let l = locks[pid_t(sender.tag)] else { return }
+    l.mode = (l.mode == .agent) ? .user : .agent
+    applyVisibility(l)
+    updateTap()
+  }
+
+  // ---- keyboard tap ----
+
+  /// Whether keys are ACTUALLY being intercepted. A tap that exists but has been
+  /// disabled by the system (we deliberately do not re-arm the user-input case)
+  /// blocks nothing, and reporting it as active would be exactly the false claim
+  /// this is here to avoid.
+  var keyboardBlockActive: Bool {
+    guard let t = tap else { return false }
+    return CGEvent.tapIsEnabled(tap: t)
+  }
+
+  func updateTap() {
+    syncOrderTimer()  // same lifecycle: both run only while something is locked
+    publishBlockSnapshot()
+    statusBar.refreshTitle()  // the badge is the at-a-glance answer; keep it true
+    let wantTap = locks.values.contains { $0.blockKeyboard }
+    if wantTap && tap == nil { installTap() }
+    if !wantTap && tap != nil { removeTap() }
+  }
+
+  // The tap lives on its OWN thread and run loop, never the main one.
+  //
+  // Honest account of why, because the obvious story is not the true one. Putting
+  // the cross-agent bookkeeping (a directory scan, some JSON, process-liveness
+  // checks) on the same 0.4s main-thread timer made three block assertions go red.
+  // The tempting diagnosis — "macOS disabled the slow tap and keys leaked" — was
+  // tested afterwards and is NOT what happened: with the tap back on the main run
+  // loop, deliberate stalls and sustained churn did not let a single key through,
+  // and tapIsEnabled never went false. One of the three failures was a CONTROL
+  // case (a key that should have landed did not), which is the signature of test
+  // timing disturbed by a slow main thread, not of a hole in the block.
+  //
+  // So this move is a precaution, not a repair: it makes input handling's latency
+  // independent of whatever AppKit is doing, so that class of interference cannot
+  // reach the tap at all. What it DID fix is measurable and separate — see the
+  // staleness rule in shouldSuppressKey, and test/tapstall.mjs, which fails on a
+  // pre-move build precisely there.
+  private var tapThread: Thread?
+  private var tapRunLoop: CFRunLoop?
+
+  private func installTap() {
+    let mask =
+      (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+    guard
+      let t = CGEvent.tapCreate(
+        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+        eventsOfInterest: CGEventMask(mask), callback: keyTapCallback, userInfo: nil)
+    else { return }
+    tap = t
+    let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
+    tapSource = source
+    let ready = DispatchSemaphore(value: 0)
+    let thread = Thread { [weak self] in
+      let loop = CFRunLoopGetCurrent()
+      self?.tapRunLoop = loop
+      CFRunLoopAddSource(loop, source, .commonModes)
+      CGEvent.tapEnable(tap: t, enable: true)
+      ready.signal()
+      // A run loop with only a mach port source still needs something to keep it
+      // alive between events; run it in a loop rather than trusting it not to exit.
+      while !(Thread.current.isCancelled) {
+        CFRunLoopRunInMode(.defaultMode, 0.25, false)
+      }
+    }
+    thread.name = "agent-on-mac.keytap"
+    thread.qualityOfService = .userInteractive
+    tapThread = thread
+    thread.start()
+    _ = ready.wait(timeout: .now() + 1.0)
+  }
+
+  private func removeTap() {
+    tapThread?.cancel()
+    if let loop = tapRunLoop, let s = tapSource {
+      CFRunLoopRemoveSource(loop, s, .commonModes)
+      CFRunLoopWakeUp(loop)
+    }
+    if let t = tap {
+      CGEvent.tapEnable(tap: t, enable: false)
+      CFMachPortInvalidate(t)
+    }
+    tap = nil
+    tapSource = nil
+    tapThread = nil
+    tapRunLoop = nil
+  }
+
+  func reenableTap() {
+    if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+  }
+
+  /// What the tap thread is allowed to know. It must not touch `locks`, AppKit,
+  /// or anything else main-thread-owned, so the decision is reduced to a tiny
+  /// value published by main under a lock.
+  struct BlockSnapshot {
+    var blockedPid: pid_t = -1  // the app whose keys to swallow, or -1 for none
+    var at = Date.distantPast
+  }
+  private var snapshot = BlockSnapshot()
+  private let snapshotLock = NSLock()
+
+  /// Recomputed on main whenever anything that feeds the decision changes.
+  func publishBlockSnapshot() {
+    var snap = BlockSnapshot(blockedPid: -1, at: Date())
+    if let l = locks[frontPid], l.mode == .agent, l.blockKeyboard,
+      // Never swallow input without showing the way to stop it. If the chip is
+      // not on screen — no window, minimised, another Space, or the overlay
+      // failed to draw — the user would face a dead keyboard with no visible
+      // cause and no button to press.
+      l.chip?.isVisible == true
+    {
+      snap.blockedPid = l.pid
+    }
+    snapshotLock.lock()
+    snapshot = snap
+    snapshotLock.unlock()
+  }
+
+  /// Should this key event be suppressed? Runs on the tap thread, so it reads the
+  /// published snapshot and nothing else — no AppKit, no locks dictionary.
+  func shouldSuppressKey(_ event: CGEvent) -> Bool {
+    snapshotLock.lock()
+    let snap = snapshot
+    snapshotLock.unlock()
+    guard snap.blockedPid != -1 else { return false }
+    // FAIL OPEN on a stale snapshot. It goes stale only when main has stopped
+    // republishing it — a wedged or beachballed helper — and in that state the
+    // honest thing is to give the keyboard back rather than hold it hostage on
+    // the strength of what was true seconds ago. Blocking is the privilege of a
+    // process that is still demonstrably alive.
+    //
+    // This is the one behaviour here with a demonstrated before/after: on a build
+    // without it, a helper wedged for 4.5s kept swallowing the user's keys for the
+    // whole stall (test/tapstall.mjs fails exactly on that assertion). That is the
+    // real hostage case, and it is what these changes actually fixed.
+    guard Date().timeIntervalSince(snap.at) < 2.0 else { return false }
+    let keycode = event.getIntegerValueField(.keyboardEventKeycode)
+    // Escape always passes: Cmd-Option-Esc is the OS's own Force Quit, and plain
+    // Escape dismisses a sheet. Removing the emergency exit is how a fence becomes
+    // a cage — and it would be removed exactly when the user most wants it.
+    if keycode == 53 { return false }
+    if event.flags.contains(.maskCommand) {
+      // tab / ` / space — app switcher, window switcher, Spotlight
+      if keycode == 48 || keycode == 50 || keycode == 49 { return false }
+    }
+    return true
+  }
+}
+
+let overlays = OverlayManager()
+
+// Tap callback: top-level C function (references the `overlays` singleton, no
+// captured context). Fast path only — no AX calls, which would deadlock the tap.
+func keyTapCallback(
+  _ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent,
+  _ refcon: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+  // Re-arm only after a timeout — that is the system telling us we were too slow,
+  // and dropping the block silently would be worse than retrying. A tap disabled
+  // by user input is the system's own release valve; fighting it is how a stuck
+  // tap turns into a stuck keyboard.
+  if type == .tapDisabledByTimeout {
+    overlays.reenableTap()
+    return Unmanaged.passUnretained(event)
+  }
+  if type == .tapDisabledByUserInput { return Unmanaged.passUnretained(event) }
+  if (type == .keyDown || type == .keyUp) && overlays.shouldSuppressKey(event) {
+    return nil  // swallow the user's keystroke
+  }
+  return Unmanaged.passUnretained(event)
+}
+
+/// Refuse an agent action when the user has taken manual control of that app.
+func guardNotUserControlled(_ pid: pid_t) throws {
+  if onMain({ overlays.isUserControlled(pid) }) {
+    throw HelperError(
+      "takeover_by_user: the user pressed 接管/Take over on this app (pid \(pid)); agent "
+        + "actions are paused. Poll desktop_lock_status until mode is \"agent\" again (the user "
+        + "pressed 交还/Give back), or call desktop_lock to reclaim control, then resume.")
+  }
+}
+
+/// Hide a locked app's overlay across an agent HID op so the click does not land
+/// on the scrim. No-op for unlocked apps.
+func withOverlaySuppressed<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
+  let isLocked = onMain { overlays.locks[pid] != nil }
+  guard isLocked else { return try body() }
+  onMain { overlays.setSuppressed(pid, true) }
+  defer { onMain { overlays.setSuppressed(pid, false) } }
+  return try body()
+}
+
+// MARK: - identity and cross-agent shared state
+//
+// Every agent client runs its own MCP server, and every server spawns its own
+// helper — so "what is happening on this machine" is spread across N processes
+// that cannot see each other. Left alone that means N menu bar icons, each able
+// to answer only for itself, which is precisely the problem the panel exists to
+// solve. So the helpers share a directory:
+//
+//   ~/.agent-on-mac/agents/<session>.json   what this helper manages, rewritten on change
+//   ~/.agent-on-mac/agents/<session>.cmd    commands addressed to it (take over, …)
+//   ~/.agent-on-mac/agents/panel.owner      who is currently drawing the panel
+//
+// One helper wins the owner lock and draws a panel covering everyone; the others
+// stay silent. Acting on another agent's window means dropping a line in its
+// inbox — it is already polling a timer, so this costs nothing.
+
+struct AgentIdentity {
+  var agent = "unknown agent"     // brand: Claude Code, Claude Desktop, Codex …
+  var agentVersion = ""
+  var surface = ""                // "cli" or "app" — same brand, different entry point
+  var workspace = ""              // the repo/folder this conversation is about
+  var conversationTitle = ""      // the conversation's own name, read from the client
+  var session = ""                // one MCP server process == one conversation
+  var label = ""                  // what the agent says it is working on right now
+  var startedAt = Date()
+
+  /// How the conversation is named in the panel. The agent's own task label wins
+  /// (it is the most specific), then the conversation's real title; the raw
+  /// session id is the last resort — true, and useless to a person deciding what
+  /// to stop.
+  var conversation: String {
+    if !label.isEmpty { return label }
+    if !conversationTitle.isEmpty { return conversationTitle }
+    let short = session.suffix(5)
+    return short.isEmpty ? "会话" : "会话 …\(short)"
+  }
+
+  /// "Claude Code · agent-on-mac" — brand plus where the work is. With four
+  /// sessions of the same client open, the brand alone identifies nothing.
+  var origin: String {
+    var s = agent
+    if !surface.isEmpty && surface != "app" { s += "（\(surface)）" }
+    if !workspace.isEmpty { s += " · \(workspace)" }
+    return s
+  }
+}
+
+var identity = AgentIdentity()
+
+func agentsDir() -> URL {
+  let base = ProcessInfo.processInfo.environment["AGENT_ON_MAC_STATE_DIR"].map {
+    URL(fileURLWithPath: $0)
+  } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agent-on-mac")
+  let dir = base.appendingPathComponent("agents")
+  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  return dir
+}
+
+/// A managed window as seen from outside this process.
+struct SharedEntry {
+  var pid: pid_t
+  var name: String
+  var state: String  // "agent" | "user" | "opened"
+  var doing: String
+  var secondsAgo: Int
+  var agent: String
+  var origin: String
+  var conversation: String
+  var session: String
+  var keyboard: Bool
+}
+
+final class SharedState {
+  private var lastPayload = ""
+
+  private var selfFile: URL {
+    agentsDir().appendingPathComponent("\(safeSession).json")
+  }
+  private var inboxFile: URL {
+    agentsDir().appendingPathComponent("\(safeSession).cmd")
+  }
+  private var ownerFile: URL { agentsDir().appendingPathComponent("panel.owner") }
+  private var safeSession: String {
+    let s = identity.session.isEmpty ? "pid\(ProcessInfo.processInfo.processIdentifier)" : identity.session
+    return s.replacingOccurrences(of: "/", with: "_")
+  }
+
+  // ---- publishing what this helper manages ----
+
+  func publish() {
+    var rows: [[String: Any]] = []
+    for (_, l) in overlays.locks {
+      // the REAL state, not the requested one: a tap the system disabled blocks
+      // nothing, and a panel claiming otherwise is the exact false reassurance
+      // this feature must never give
+      let reallyBlocking = l.blockKeyboard && overlays.keyboardBlockActive
+      rows.append(
+        entryDict(pid: l.pid, name: l.name, state: l.mode.rawValue, keyboard: reallyBlocking))
+    }
+    let lockedPids = Set(overlays.locks.keys)
+    for pid in agentOpenedPids where !lockedPids.contains(pid) {
+      guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { continue }
+      rows.append(
+        entryDict(pid: pid, name: app.localizedName ?? "?", state: "opened", keyboard: false))
+    }
+    let payload: [String: Any] = [
+      "pid": ProcessInfo.processInfo.processIdentifier,
+      "agent": identity.agent,
+      "agentVersion": identity.agentVersion,
+      "surface": identity.surface,
+      "workspace": identity.workspace,
+      "conversationTitle": identity.conversationTitle,
+      "session": identity.session,
+      "label": identity.label,
+      "conversation": identity.conversation,
+      "origin": identity.origin,
+      "startedAt": ISO8601DateFormatter().string(from: identity.startedAt),
+      "entries": rows,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload),
+      let text = String(data: data, encoding: .utf8)
+    else { return }
+    if text == lastPayload { return }  // only touch the disk when something changed
+    lastPayload = text
+    let tmp = selfFile.appendingPathExtension("tmp")
+    try? data.write(to: tmp)
+    _ = try? FileManager.default.replaceItemAt(selfFile, withItemAt: tmp)  // atomic
+  }
+
+  private func entryDict(pid: pid_t, name: String, state: String, keyboard: Bool) -> [String: Any] {
+    var d: [String: Any] = [
+      "pid": pid, "name": name, "state": state, "keyboard": keyboard,
+    ]
+    if let a = lastActionByPid[pid] {
+      d["doing"] = a.verb
+      d["secondsAgo"] = Int(Date().timeIntervalSince(a.at))
+    }
+    return d
+  }
+
+  func retire() {
+    try? FileManager.default.removeItem(at: selfFile)
+    try? FileManager.default.removeItem(at: inboxFile)
+    if isOwner { try? FileManager.default.removeItem(at: ownerFile) }
+  }
+
+  // ---- reading everyone ----
+
+  private var cache: [(identity: AgentIdentity, entries: [SharedEntry])] = []
+  private var cachedAt = Date.distantPast
+
+  /// For the badge, which is refreshed on a timer. Re-scanning the directory at
+  /// that rate would put disk I/O on the run loop the keyboard tap lives on —
+  /// see the note in tick(). The menu itself always reads fresh.
+  func cachedEverything() -> [(identity: AgentIdentity, entries: [SharedEntry])] {
+    if Date().timeIntervalSince(cachedAt) > 1.5 {
+      cache = everything()
+      cachedAt = Date()
+    }
+    return cache
+  }
+
+  /// Every agent's entries, newest conversation last. Files whose helper process
+  /// is gone are deleted on sight: a crashed agent must not haunt the panel.
+  func everything() -> [(identity: AgentIdentity, entries: [SharedEntry])] {
+    let fm = FileManager.default
+    let files = (try? fm.contentsOfDirectory(at: agentsDir(), includingPropertiesForKeys: nil)) ?? []
+    var out: [(AgentIdentity, [SharedEntry])] = []
+    for f in files where f.pathExtension == "json" {
+      guard let data = try? Data(contentsOf: f),
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let ownerPid = obj["pid"] as? Int
+      else { continue }
+      if NSRunningApplication(processIdentifier: pid_t(ownerPid))?.isTerminated ?? true {
+        try? fm.removeItem(at: f)
+        continue
+      }
+      var id = AgentIdentity()
+      id.agent = obj["agent"] as? String ?? "unknown agent"
+      id.agentVersion = obj["agentVersion"] as? String ?? ""
+      id.surface = obj["surface"] as? String ?? ""
+      id.workspace = obj["workspace"] as? String ?? ""
+      id.conversationTitle = obj["conversationTitle"] as? String ?? ""
+      id.session = obj["session"] as? String ?? ""
+      id.label = obj["label"] as? String ?? ""
+      if let s = obj["startedAt"] as? String,
+        let d = ISO8601DateFormatter().date(from: s)
+      { id.startedAt = d }
+      var entries: [SharedEntry] = []
+      for e in (obj["entries"] as? [[String: Any]]) ?? [] {
+        guard let pid = e["pid"] as? Int, let name = e["name"] as? String else { continue }
+        entries.append(
+          SharedEntry(
+            pid: pid_t(pid), name: name, state: e["state"] as? String ?? "agent",
+            doing: e["doing"] as? String ?? "", secondsAgo: e["secondsAgo"] as? Int ?? -1,
+            agent: id.agent, origin: id.origin, conversation: id.conversation,
+            session: id.session,
+            keyboard: e["keyboard"] as? Bool ?? false))
+      }
+      out.append((id, entries))
+    }
+    return out.sorted { $0.0.startedAt < $1.0.startedAt }
+  }
+
+  // ---- owner election: exactly one panel, whoever got there first ----
+
+  private(set) var isOwner = false
+
+  func refreshOwnership() {
+    let me = ProcessInfo.processInfo.processIdentifier
+    let now = Date().timeIntervalSince1970
+    if let data = try? Data(contentsOf: ownerFile),
+      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let pid = obj["pid"] as? Int, let beat = obj["beat"] as? Double
+    {
+      if pid == Int(me) {
+        writeOwner()  // still ours — keep the heartbeat fresh
+        isOwner = true
+        return
+      }
+      let alive = !(NSRunningApplication(processIdentifier: pid_t(pid))?.isTerminated ?? true)
+      // A live owner keeps its heartbeat within a couple of seconds; anything
+      // older means it died without cleaning up and the panel would vanish for good.
+      if alive && (now - beat) < 3.0 {
+        isOwner = false
+        return
+      }
+    }
+    writeOwner()
+    isOwner = true
+  }
+
+  private func writeOwner() {
+    let payload: [String: Any] = [
+      "pid": ProcessInfo.processInfo.processIdentifier,
+      "beat": Date().timeIntervalSince1970,
+      "agent": identity.agent,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    try? data.write(to: ownerFile)
+  }
+
+  // ---- inbox: acting on a window another helper owns ----
+
+  func send(_ command: String, session: String, pid: pid_t) {
+    let file = agentsDir().appendingPathComponent(
+      "\(session.replacingOccurrences(of: "/", with: "_")).cmd")
+    let line = ["cmd": command, "pid": Int(pid)] as [String: Any]
+    guard let data = try? JSONSerialization.data(withJSONObject: line),
+      var text = String(data: data, encoding: .utf8)
+    else { return }
+    text += "\n"
+    if let fh = try? FileHandle(forWritingTo: file) {
+      fh.seekToEndOfFile()
+      fh.write(text.data(using: .utf8)!)
+      try? fh.close()
+    } else {
+      try? text.data(using: .utf8)!.write(to: file)
+    }
+  }
+
+  func drainInbox() {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: inboxFile.path),
+      let text = try? String(contentsOf: inboxFile, encoding: .utf8)
+    else { return }
+    try? fm.removeItem(at: inboxFile)
+    for line in text.split(separator: "\n") {
+      guard let data = line.data(using: .utf8),
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let cmd = obj["cmd"] as? String, let pidNum = obj["pid"] as? Int
+      else { continue }
+      let pid = pid_t(pidNum)
+      switch cmd {
+      case "take_over", "give_back":
+        guard let l = overlays.locks[pid] else { continue }
+        l.mode = (cmd == "take_over") ? .user : .agent
+        overlays.applyVisibility(l)
+        overlays.updateTap()
+      case "release":
+        overlays.unlock(pid)
+      case "forget":
+        agentOpenedPids.remove(pid)
+      default: continue
+      }
+    }
+  }
+}
+
+let shared = SharedState()
+
+func cmdIdentify(_ params: [String: Any]) -> [String: Any] {
+  identity.agent = (params["agent"] as? String) ?? identity.agent
+  identity.agentVersion = (params["agentVersion"] as? String) ?? ""
+  identity.surface = (params["surface"] as? String) ?? ""
+  identity.workspace = (params["workspace"] as? String) ?? ""
+  identity.conversationTitle = (params["conversationTitle"] as? String) ?? ""
+  identity.session = (params["session"] as? String) ?? ""
+  if let s = params["startedAt"] as? String, let d = ISO8601DateFormatter().date(from: s) {
+    identity.startedAt = d
+  }
+  onMain { shared.publish() }
+  return ["agent": identity.agent, "session": identity.session]
+}
+
+func cmdSetLabel(_ params: [String: Any]) throws -> [String: Any] {
+  guard let label = params["label"] as? String, !label.isEmpty else {
+    throw HelperError("missing label")
+  }
+  identity.label = String(label.prefix(60))
+  onMain { shared.publish() }
+  return ["label": identity.label, "conversation": identity.conversation]
+}
+
+// MARK: - menu bar panel
+//
+// The per-window chip cannot answer "which of my twenty windows is the agent in",
+// because you have to find the window before you can see its chip — and the
+// window you are looking for is precisely the one you cannot identify. Worse, the
+// chip does not exist at all while its window is minimised, on another Space, or
+// closed, which is exactly when an agent working in the background is hardest to
+// account for.
+//
+// So there is one fixed place, always in the same spot, listing everything the
+// agent is involved with: what it is driving, what YOU took over, and what it
+// merely opened (a window you did not open is the other kind you cannot place).
+// This is the macOS equivalent of the browser-toolbar icon the sibling project
+// gets for free; a separate app window would just be one more window to find.
+final class StatusBarController: NSObject, NSMenuDelegate {
+  private var item: NSStatusItem?
+
+  func install() {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    if let button = item.button {
+      button.image = NSImage(
+        systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Agent on Mac")
+      button.image?.isTemplate = true
+      button.imagePosition = .imageLeading
+    }
+    let menu = NSMenu()
+    menu.delegate = self
+    item.menu = menu
+    self.item = item
+    refreshTitle()
+  }
+
+  /// The count rides on the icon so the answer to "is anything being driven right
+  /// now" needs no click at all — and it counts every agent's windows, not just
+  /// this helper's, because that is the number the user actually cares about.
+  func refreshTitle() {
+    guard let item = item, let button = item.button else { return }
+    // Exactly one panel on the machine. Without this every agent client would add
+    // its own icon, each able to answer only for itself.
+    guard shared.isOwner else {
+      item.isVisible = false
+      return
+    }
+    item.isVisible = true
+    let groups = shared.cachedEverything()
+    let driving = groups.reduce(0) { $0 + $1.entries.filter { $0.state == "agent" }.count }
+    let held = groups.reduce(0) { $0 + $1.entries.filter { $0.state == "user" }.count }
+    let total = groups.reduce(0) { $0 + $1.entries.count }
+    button.title = total > 0 ? " \(total)" : ""
+    if total == 0 {
+      button.toolTip = "Agent on Mac — 当前没有 agent 在操作应用"
+    } else {
+      let convos = groups.filter { !$0.entries.isEmpty }.count
+      var bits = ["\(convos) 个对话共 \(total) 个窗口"]
+      if driving > 0 { bits.append("agent 在开 \(driving) 个") }
+      if held > 0 { bits.append("你接管了 \(held) 个") }
+      button.toolTip = bits.joined(separator: "・")
+    }
+  }
+
+  private func ago(_ date: Date) -> String {
+    let s = Int(Date().timeIntervalSince(date))
+    if s < 2 { return "刚刚" }
+    if s < 60 { return "\(s) 秒前" }
+    if s < 3600 { return "\(s / 60) 分钟前" }
+    return "\(s / 3600) 小时前"
+  }
+
+  private func activity(_ pid: pid_t) -> String {
+    guard let a = lastActionByPid[pid] else { return "尚未操作" }
+    return "\(a.verb)・\(ago(a.at))"
+  }
+
+  private func row(_ title: String, _ detail: String) -> NSMenuItem {
+    let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+    let text = NSMutableAttributedString(
+      string: title + "\n",
+      attributes: [.font: NSFont.menuFont(ofSize: 13)])
+    text.append(
+      NSAttributedString(
+        string: detail,
+        attributes: [
+          .font: NSFont.menuFont(ofSize: 11),
+          .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+    mi.attributedTitle = text
+    return mi
+  }
+
+  // Menus are rebuilt on open rather than kept in sync: this is the one moment
+  // the contents are actually looked at, and a stale list here is a wrong answer
+  // to the only question the panel exists to answer.
+  func menuNeedsUpdate(_ menu: NSMenu) {
+    menu.removeAllItems()
+    // Everything every agent on this machine is doing, not just this helper's
+    // share — a panel that could only speak for one agent would leave the user
+    // exactly as unable to account for their windows as before.
+    let all = shared.everything()
+    let total = all.reduce(0) { $0 + $1.entries.count }
+
+    if total == 0 {
+      menu.addItem(row("没有 agent 在操作任何应用", "agent 开始操作时会出现在这里"))
+      return
+    }
+
+    // Grouped by conversation, because that is the unit a person acts on: "stop
+    // the thing that is reorganising my spreadsheet" means one conversation, not
+    // one window. The header names the agent AND what that conversation is for.
+    for (id, entries) in all where !entries.isEmpty {
+      menu.addItem(.separator())
+      menu.addItem(conversationHeader(id, entries))
+      for e in entries.sorted(by: { $0.name < $1.name }) {
+        let mi = row("\(dot(e.state))  \(e.name)", detail(e))
+        mi.submenu = entrySubmenu(e)
+        menu.addItem(mi)
+      }
+      let convo = NSMenuItem(
+        title: entries.contains(where: { $0.state == "agent" })
+          ? "接管这个对话的全部窗口" : "把这个对话的窗口交还给 agent",
+        action: #selector(toggleConversation(_:)), keyEquivalent: "")
+      convo.target = self
+      convo.representedObject = id.session
+      convo.indentationLevel = 1
+      menu.addItem(convo)
+    }
+
+    menu.addItem(.separator())
+    let takeAll = NSMenuItem(
+      title: "接管全部（暂停所有 agent）", action: #selector(takeAll(_:)), keyEquivalent: "")
+    takeAll.target = self
+    menu.addItem(takeAll)
+    let releaseAll = NSMenuItem(
+      title: "全部解除托管", action: #selector(releaseAll(_:)), keyEquivalent: "")
+    releaseAll.target = self
+    menu.addItem(releaseAll)
+  }
+
+  private func dot(_ state: String) -> String {
+    switch state {
+    case "agent": return "🟣"
+    case "user": return "🟢"
+    default: return "○"
+    }
+  }
+
+  /// The line under each window name. State first (it decides what you do next),
+  /// then what the agent is doing there and how long ago.
+  private func detail(_ e: SharedEntry) -> String {
+    let when = e.secondsAgo < 0 ? "尚未操作" : "\(e.doing)・\(agoText(e.secondsAgo))"
+    switch e.state {
+    case "agent": return "agent 正在操作・\(when)" + (e.keyboard ? "・已挡住键鼠" : "・仅标记")
+    case "user": return "你已接管，agent 已暂停・上次 \(when)"
+    default: return "agent 打开的，未托管・\(when)"
+    }
+  }
+
+  private func agoText(_ s: Int) -> String {
+    if s < 2 { return "刚刚" }
+    if s < 60 { return "\(s) 秒前" }
+    if s < 3600 { return "\(s / 60) 分钟前" }
+    return "\(s / 3600) 小时前"
+  }
+
+  private func conversationHeader(_ id: AgentIdentity, _ entries: [SharedEntry]) -> NSMenuItem {
+    let mine = id.session == identity.session
+    let title = "\(id.origin)\(mine ? "（本会话）" : "")"
+    let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+    let text = NSMutableAttributedString(
+      string: title + "\n",
+      attributes: [
+        .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+        .foregroundColor: NSColor.secondaryLabelColor,
+      ])
+    text.append(
+      NSAttributedString(
+        string: id.conversation + "\n",
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+          .foregroundColor: NSColor.labelColor,
+        ]))
+    let driving = entries.filter { $0.state == "agent" }.count
+    let held = entries.filter { $0.state == "user" }.count
+    var bits: [String] = []
+    if driving > 0 { bits.append("在开 \(driving) 个") }
+    if held > 0 { bits.append("你接管了 \(held) 个") }
+    let opened = entries.count - driving - held
+    if opened > 0 { bits.append("打开了 \(opened) 个") }
+    text.append(
+      NSAttributedString(
+        string: bits.joined(separator: "・"),
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 10),
+          .foregroundColor: NSColor.tertiaryLabelColor,
+        ]))
+    mi.attributedTitle = text
+    mi.isEnabled = false
+    return mi
+  }
+
+  private func sectionHeader(_ s: String) -> NSMenuItem {
+    let mi = NSMenuItem(title: s, action: nil, keyEquivalent: "")
+    mi.attributedTitle = NSAttributedString(
+      string: s,
+      attributes: [
+        .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+        .foregroundColor: NSColor.secondaryLabelColor,
+      ])
+    mi.isEnabled = false
+    return mi
+  }
+
+  private func entrySubmenu(_ e: SharedEntry) -> NSMenu {
+    let sub = NSMenu()
+    if e.state != "opened" {
+      let toggle = NSMenuItem(
+        title: e.state == "agent" ? "接管（暂停 agent）" : "交还给 agent",
+        action: #selector(toggleOne(_:)), keyEquivalent: "")
+      toggle.target = self
+      toggle.representedObject = e
+      sub.addItem(toggle)
+    }
+    let show = NSMenuItem(title: "显示这个窗口", action: #selector(showOne(_:)), keyEquivalent: "")
+    show.target = self
+    show.representedObject = e
+    sub.addItem(show)
+    sub.addItem(.separator())
+    let release = NSMenuItem(
+      title: e.state == "opened" ? "从列表移除" : "解除托管（去掉标记）",
+      action: #selector(releaseOne(_:)), keyEquivalent: "")
+    release.target = self
+    release.representedObject = e
+    sub.addItem(release)
+    sub.addItem(.separator())
+    sub.addItem(infoRow("来自 \(e.origin)"))
+    sub.addItem(infoRow("对话：\(e.conversation)"))
+    return sub
+  }
+
+  private func infoRow(_ s: String) -> NSMenuItem {
+    let mi = NSMenuItem(title: s, action: nil, keyEquivalent: "")
+    mi.attributedTitle = NSAttributedString(
+      string: s,
+      attributes: [
+        .font: NSFont.systemFont(ofSize: 11),
+        .foregroundColor: NSColor.tertiaryLabelColor,
+      ])
+    mi.isEnabled = false
+    return mi
+  }
+
+  // ---- actions ----
+  //
+  // The window may belong to a DIFFERENT agent's helper, which owns its lock and
+  // its overlay windows. Acting locally would silently do nothing, so anything
+  // not ours is posted to that helper's inbox; it applies the change on its next
+  // timer tick. `showOne` is the exception — raising an app is not owned by anyone.
+
+  private func apply(_ command: String, _ e: SharedEntry) {
+    if e.session == identity.session, let l = overlays.locks[e.pid] {
+      switch command {
+      case "take_over": l.mode = .user
+      case "give_back": l.mode = .agent
+      case "release":
+        overlays.unlock(e.pid)
+        refreshTitle()
+        return
+      default: break
+      }
+      overlays.applyVisibility(l)
+      overlays.updateTap()
+      return
+    }
+    if e.session == identity.session, command == "release" {
+      agentOpenedPids.remove(e.pid)  // an app we opened but never locked
+      return
+    }
+    shared.send(command == "release" && e.state == "opened" ? "forget" : command,
+                session: e.session, pid: e.pid)
+  }
+
+  @objc private func toggleOne(_ sender: NSMenuItem) {
+    guard let e = sender.representedObject as? SharedEntry else { return }
+    apply(e.state == "agent" ? "take_over" : "give_back", e)
+  }
+
+  @objc private func toggleConversation(_ sender: NSMenuItem) {
+    guard let session = sender.representedObject as? String else { return }
+    let group = shared.everything().first { $0.identity.session == session }
+    guard let entries = group?.entries else { return }
+    let takingOver = entries.contains { $0.state == "agent" }
+    for e in entries where e.state != "opened" {
+      apply(takingOver ? "take_over" : "give_back", e)
+    }
+  }
+
+  @objc private func takeAll(_ sender: NSMenuItem) {
+    for (_, entries) in shared.everything() {
+      for e in entries where e.state == "agent" { apply("take_over", e) }
+    }
+  }
+
+  @objc private func showOne(_ sender: NSMenuItem) {
+    guard let e = sender.representedObject as? SharedEntry else { return }
+    NSRunningApplication(processIdentifier: e.pid)?.activate()
+  }
+
+  @objc private func releaseOne(_ sender: NSMenuItem) {
+    guard let e = sender.representedObject as? SharedEntry else { return }
+    apply("release", e)
+  }
+
+  @objc private func releaseAll(_ sender: NSMenuItem) {
+    for (_, entries) in shared.everything() {
+      for e in entries { apply("release", e) }
+    }
+    refreshTitle()
+  }
+}
+
+let statusBar = StatusBarController()
+
+func cmdLock(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let kb = (params["keyboard"] as? Bool) ?? true
+  let name = app.localizedName ?? "app"
+  let mode = onMain { overlays.lock(pid: pid, name: name, blockKeyboard: kb) }
+  // Report what actually happened, not what was asked for. Creating the event tap
+  // can fail, and "the user's keyboard is blocked" is the one claim this feature
+  // is sold on — an agent told that falsely would trust a guard that isn't there.
+  let kbActive = onMain { overlays.keyboardBlockActive }
+  var out: [String: Any] = ["locked": appInfo(app), "mode": mode.rawValue, "keyboard": kb && kbActive]
+  if kb && !kbActive {
+    out["keyboardBlockFailed"] =
+      "could not create the keyboard event tap; the overlay and the mouse block are "
+      + "active but the user's typing still reaches the app"
+  }
+  // A lock with no visible window has nothing to cover and no button to press —
+  // say so rather than leaving an invisible lock the user cannot see or escape.
+  if onMain({ overlays.locks[pid]?.chip?.isVisible }) != true {
+    out["overlayHidden"] =
+      "the app has no window on screen right now (closed, minimized, or on another "
+      + "Space), so nothing is drawn and there is no take-over button; the overlay "
+      + "appears on its own once a window shows up"
+  }
+  return out
+}
+
+func cmdUnlock(_ params: [String: Any]) throws -> [String: Any] {
+  // With no target, resolveApp falls back to the FRONTMOST app — which after a
+  // micro-activation is the user's app, not the locked one. Unlocking that
+  // reports success while the real lock stays on forever. If exactly one app is
+  // locked, that is unambiguously the one meant; otherwise say so.
+  if params["app"] == nil, params["pid"] == nil {
+    let locked = onMain { overlays.locks.keys.sorted() }
+    guard locked.count == 1, let only = locked.first else {
+      throw HelperError(
+        locked.isEmpty
+          ? "nothing is locked"
+          : "\(locked.count) apps are locked (pids \(locked.map(String.init).joined(separator: ", "))); "
+            + "name the one to unlock explicitly")
+    }
+    let name = onMain { overlays.locks[only]?.name } ?? "?"
+    onMain { overlays.unlock(only) }
+    return ["unlocked": ["pid": only, "name": name]]
+  }
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let wasLocked = onMain { overlays.locks[pid] != nil }
+  onMain { overlays.unlock(pid) }
+  return ["unlocked": appInfo(app), "wasLocked": wasLocked]
+}
+
+func cmdLockStatus(_ params: [String: Any]) -> [String: Any] {
+  // Apps the agent launched but never locked: the user sees these in the menu bar
+  // panel as "not yours", so the agent should be able to see the same list rather
+  // than losing track of windows it opened.
+  let lockedPids = onMain { Set(overlays.locks.keys) }
+  let opened = agentOpenedPids
+    .filter { !lockedPids.contains($0) }
+    .compactMap { NSRunningApplication(processIdentifier: $0) }
+    .filter { !$0.isTerminated }
+    .map { app -> [String: Any] in
+      var d = appInfo(app)
+      if let a = lastActionByPid[app.processIdentifier] {
+        d["doing"] = a.verb
+        d["secondsAgo"] = Int(Date().timeIntervalSince(a.at))
+      }
+      return d
+    }
+  // Who this session is, and what every OTHER agent on the machine is holding.
+  // An agent that cannot see the others will happily start driving a window a
+  // different conversation is already in the middle of.
+  let others = onMain { shared.everything() }
+    .filter { $0.identity.session != identity.session }
+    .map { g -> [String: Any] in
+      [
+        "agent": g.identity.agent,
+        "origin": g.identity.origin,
+        "conversation": g.identity.conversation,
+        "session": g.identity.session,
+        "apps": g.entries.map { e -> [String: Any] in
+          ["pid": e.pid, "name": e.name, "state": e.state, "doing": e.doing]
+        },
+      ]
+    }
+  return [
+    "locks": onMain { overlays.status() },
+    "openedByAgent": opened,
+    "me": [
+      "agent": identity.agent, "session": identity.session,
+      "conversation": identity.conversation, "label": identity.label,
+      "origin": identity.origin, "workspace": identity.workspace,
+      "conversationTitle": identity.conversationTitle,
+    ],
+    "otherAgents": others,
+  ]
+}
+
+/// Block the MAIN thread for a while, on purpose.
+///
+/// The keyboard block's worst failure is invisible: if the tap's callback cannot
+/// answer in time the system disables it, the user's keys quietly start landing
+/// again, and every indicator still says "blocked". That is not a hypothetical —
+/// it happened here the moment some directory scanning was added to a main-thread
+/// timer. The only way to keep a regression test honest about it is to reproduce
+/// the condition, so this exists purely to let the suite stall main and check that
+/// the block survives a short stall and releases after a long one.
+///
+/// Gated behind an environment variable, and absent from the MCP tool surface: an
+/// agent must never be able to wedge the helper's main thread.
+func cmdTestStallMain(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  let ms = min((params["ms"] as? Int) ?? 500, 10_000)
+  DispatchQueue.main.async { usleep(UInt32(ms) * 1000) }
+  return ["stallingMainFor": ms]
+}
+
 // MARK: - main loop
 
 func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
+  currentCommand = cmd  // read by noteAction, via resolveApp / refs.lookup
   switch cmd {
   case "health": return cmdHealth(params)
+  case "lock": return try cmdLock(params)
+  case "unlock": return try cmdUnlock(params)
+  case "lock_status": return cmdLockStatus(params)
+  case "identify": return cmdIdentify(params)
+  case "set_label": return try cmdSetLabel(params)
+  case "test_stall_main": return try cmdTestStallMain(params)
   case "apps": return cmdApps(params)
   case "read": return try cmdRead(params)
   case "menu": return try cmdMenu(params)
@@ -1463,4 +3004,26 @@ let stdinThread = Thread {
 }
 stdinThread.stackSize = 4 << 20  // AX tree walks recurse; default thread stack is 512KB
 stdinThread.start()
-RunLoop.main.run()
+
+// The takeover overlay draws real windows, which needs an initialized NSApplication.
+// .accessory keeps the helper out of the Dock and out of the Cmd-Tab switcher, and
+// stops it from ever becoming frontmost — the overlay must never take the user's focus.
+let nsApp = NSApplication.shared
+nsApp.setActivationPolicy(.accessory)
+overlays.start()
+// The one fixed place that answers "what is the agent doing on my machine" —
+// see StatusBarController. Installed for the helper's whole life, not just while
+// something is locked: a control you have to already be in a certain state to
+// find is not a control.
+statusBar.install()
+overlays.updateTap()  // starts the timer that publishes state and claims the panel
+// Leave no ghosts: a helper that exits without clearing its state file would keep
+// its windows listed in every other agent's panel forever.
+atexit { shared.retire() }
+for sig in [SIGTERM, SIGINT, SIGHUP] {
+  signal(sig) { _ in
+    shared.retire()
+    exit(0)
+  }
+}
+nsApp.run()
