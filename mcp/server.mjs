@@ -577,6 +577,9 @@ async function handleRequest(msg) {
   }
 }
 
+let inFlight = 0;
+let stdinClosed = false;
+
 const rl = createInterface({ input: process.stdin });
 rl.on("line", async (line) => {
   if (!line.trim()) return;
@@ -587,6 +590,7 @@ rl.on("line", async (line) => {
     return;
   }
   if (msg.id === undefined || msg.id === null) return; // notification — nothing to do
+  inFlight++;
   let payload;
   try {
     payload = { jsonrpc: "2.0", id: msg.id, result: await handleRequest(msg) };
@@ -598,11 +602,25 @@ rl.on("line", async (line) => {
     };
   }
   process.stdout.write(JSON.stringify(payload) + "\n");
+  inFlight--;
+  if (stdinClosed && inFlight === 0) shutdown();
 });
+
 function shutdown() {
   if (child) child.kill();
   process.exit(0);
 }
-rl.on("close", shutdown);
+
+/**
+ * stdin closing means the client is done SENDING, not that queued work should be
+ * thrown away. Exiting immediately dropped replies to requests already in flight —
+ * harmless with a long-lived client, but it made every piped invocation (the
+ * installer's own smoke test included) silently lose its last answer.
+ */
+rl.on("close", () => {
+  stdinClosed = true;
+  if (inFlight === 0) shutdown();
+  else setTimeout(shutdown, HELPER_TIMEOUT_MS + 1000).unref();
+});
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

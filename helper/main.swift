@@ -610,7 +610,11 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   hidMouse(
     at: center, pid: pid, right: (params["button"] as? String) == "right",
     clickCount: max(1, min((params["clicks"] as? Int) ?? 1, 3)))
-  return ["method": "hid_activated", "at": [Int(center.x), Int(center.y)]]
+  return [
+    "method": "hid_activated", "at": [Int(center.x), Int(center.y)],
+    "activated": lastActivationOK,
+    "interference": lastInterference as Any,
+  ]
 }
 
 // Synthetic mouse events delivered to a background app are routed by the
@@ -652,6 +656,77 @@ func windowNumber(pid: pid_t, containing point: CGPoint) -> Int? {
 // the only channel macOS actually honors: real HID injection, wrapped in
 // micro-activation (bring app forward, act, put the user's focus and cursor back).
 
+/// Set by withActivation so callers can report honestly whether the app really
+/// came to the front — synthetic HID events are only meaningful if it did.
+var lastActivationOK = true
+
+/// Set by hidMouse when the pointer did not stay where we put it, i.e. something
+/// else moved it mid-operation — almost always the person using the machine.
+/// The HID path shares one cursor and one focus with the human; when they are
+/// working at the same time, clicks land somewhere else and the honest thing is
+/// to say so rather than report a success that did not happen.
+var lastInterference: String? = nil
+
+/// Confirm the pointer is (still) where we put it. Records interference if not.
+/// Checked at several points, not just after the warp: a human who grabs the mouse
+/// *between* our warp and our click steals the event just as effectively, and a
+/// single check at warp time misses exactly that case (measured — three assertions
+/// failed with no interference recorded while the user was working).
+@discardableResult
+func pointerStillAt(_ point: CGPoint, _ when: String) -> Bool {
+  guard lastInterference == nil, let now = CGEvent(source: nil)?.location else { return true }
+  if hypot(now.x - point.x, now.y - point.y) > 4 {
+    lastInterference =
+      "pointer moved to (\(Int(now.x)),\(Int(now.y))) \(when); we had placed it at "
+      + "(\(Int(point.x)),\(Int(point.y))) — someone is using the mouse. "
+      + "Coordinate operations share one cursor with the user: retry when the machine is "
+      + "idle, or use desktop_click with a ref (AX path, no cursor involved)."
+    return false
+  }
+  return true
+}
+
+/// Put the pointer somewhere and confirm it stayed.
+@discardableResult
+func warpAndVerify(_ point: CGPoint) -> Bool {
+  CGWarpMouseCursorPosition(point)
+  usleep(40_000)
+  return pointerStillAt(point, "right after we placed it")
+}
+
+/// Confirm the topmost on-screen window at `point` belongs to the app we are
+/// driving. A cursor check alone is not enough: the user can bring their own
+/// window over the target without touching the mouse (Cmd-Tab, a notification,
+/// a dialog), and then our click lands on their window instead of ours.
+@discardableResult
+func targetIsUnderPointer(_ point: CGPoint, pid: pid_t) -> Bool {
+  guard lastInterference == nil,
+    let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+      as? [[String: Any]]
+  else { return true }
+  // the list is front-to-back, so the first hit is what a click would reach
+  for w in infos {
+    guard ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0,
+      let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+    else { continue }
+    let rect = CGRect(
+      x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+    guard rect.contains(point) else { continue }
+    let owner = w[kCGWindowOwnerPID as String] as? Int
+    if owner != Int(pid) {
+      let name = w[kCGWindowOwnerName as String] as? String ?? "another app"
+      lastInterference =
+        "\(name)'s window is on top at (\(Int(point.x)),\(Int(point.y))), so the click would "
+        + "go there instead of the target app — the user has something else in front. "
+        + "Retry when the machine is idle, or use desktop_click with a ref (AX path, "
+        + "which does not depend on what is visible)."
+      return false
+    }
+    return true
+  }
+  return true
+}
+
 func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
   let prev = NSWorkspace.shared.frontmostApplication
   let target = NSRunningApplication(processIdentifier: pid)
@@ -659,15 +734,35 @@ func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
   // Wait for the app to ACTUALLY be frontmost — a fixed sleep is a race, and
   // losing it means the synthetic events land in whatever app is still in front.
   // (Measured: this was the cause of intermittent drag/click_at failures.)
-  for _ in 0..<40 {
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { break }
+  // Activation HELPS but is not required: HID events route by the window under the
+  // cursor, so accessory apps (which never become frontmostApplication at all)
+  // still receive them. Measured: a fixture with .accessory policy reported
+  // activated:false on every call and every click landed anyway. So poll briefly
+  // and proceed regardless — waiting the full second bought nothing but latency.
+  var activated = false
+  for _ in 0..<12 {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+      activated = true
+      break
+    }
     usleep(25_000)
   }
-  usleep(80_000)  // let the app finish becoming key before events arrive
+  lastActivationOK = activated
+  usleep(60_000)  // let the app finish becoming key before events arrive
   defer {
     if let prev = prev, prev.processIdentifier != pid {
       usleep(120_000)
       prev.activate()
+      // Activation is asynchronous: returning while the switch is still in flight
+      // lets the NEXT call's activation race this one, and its events land on a
+      // window that is mid-switch. (Measured: a drag followed by a click_at —
+      // the click produced no event at all.) Wait for the restore to actually land,
+      // but briefly — the user's app may itself be one that never reports frontmost.
+      for _ in 0..<12 {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier
+          == prev.processIdentifier { break }
+        usleep(25_000)
+      }
     }
   }
   return try body()
@@ -677,6 +772,7 @@ func hidMouse(
   at point: CGPoint, pid: pid_t, right: Bool = false, clickCount: Int = 1,
   dragTo: CGPoint? = nil
 ) {
+  lastInterference = nil
   withActivation(pid) {
     let savedCursor = CGEvent(source: nil)?.location
     let src = CGEventSource(stateID: .hidSystemState)
@@ -684,6 +780,8 @@ func hidMouse(
     let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
     if let to = dragTo {
+      warpAndVerify(point)
+      targetIsUnderPointer(point, pid: pid)
       CGEvent(
         mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
         mouseButton: button)?.post(tap: .cghidEventTap)
@@ -698,11 +796,19 @@ func hidMouse(
           mouseButton: button)?.post(tap: .cghidEventTap)
         usleep(15_000)
       }
+      pointerStillAt(to, "at the end of the drag")
       CGEvent(
         mouseEventSource: src, mouseType: upType, mouseCursorPosition: to,
         mouseButton: button)?.post(tap: .cghidEventTap)
     } else {
+      // Warp first, then click. A click event carries a position, but the window
+      // it lands on is resolved from where the pointer actually IS — relying on the
+      // embedded position alone made clicks after a drag land nowhere, reproducibly
+      // in a full-suite run and not in isolation. Warping makes routing deterministic.
+      warpAndVerify(point)
       for n in 1...max(1, clickCount) {
+        pointerStillAt(point, "just before we clicked")
+        targetIsUnderPointer(point, pid: pid)
         let down = CGEvent(
           mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
           mouseButton: button)
@@ -713,6 +819,7 @@ func hidMouse(
         down?.post(tap: .cghidEventTap)
         usleep(40_000)
         up?.post(tap: .cghidEventTap)
+        pointerStillAt(point, "while the click was being delivered")
         if n < clickCount { usleep(90_000) }
       }
     }
@@ -1059,8 +1166,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
   // no scrollbar in the AX tree — real wheel event via micro-activation + HID
   withActivation(pid) {
     let savedCursor = CGEvent(source: nil)?.location
-    CGWarpMouseCursorPosition(point)  // wheel events route by real pointer position
-    usleep(60_000)
+    warpAndVerify(point)  // wheel events route by real pointer position
     let src = CGEventSource(stateID: .hidSystemState)
     let ev = CGEvent(
       scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy),
@@ -1069,7 +1175,11 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
     usleep(80_000)
     if let s = savedCursor { CGWarpMouseCursorPosition(s) }
   }
-  return ["scrolled": [dx, dy], "at": [Int(point.x), Int(point.y)], "method": "hid_activated"]
+  return [
+    "scrolled": [dx, dy], "at": [Int(point.x), Int(point.y)],
+    "method": "hid_activated", "activated": lastActivationOK,
+    "interference": lastInterference as Any,
+  ]
 }
 
 func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
@@ -1093,7 +1203,8 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   hidMouse(at: from, pid: pid, dragTo: to)
   return [
     "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
-    "method": "hid_activated",
+    "method": "hid_activated", "activated": lastActivationOK,
+    "interference": lastInterference as Any,
   ]
 }
 
@@ -1187,7 +1298,11 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   hidMouse(
     at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
     clickCount: clicks)
-  return ["clicked": [Int(x), Int(y)], "clicks": clicks, "method": "hid_activated"]
+  return [
+    "clicked": [Int(x), Int(y)], "clicks": clicks, "method": "hid_activated",
+    "activated": lastActivationOK,
+    "interference": lastInterference as Any,
+  ]
 }
 
 func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {

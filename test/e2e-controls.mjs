@@ -6,7 +6,7 @@
 import { spawn, execSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, sleep, check, failures, ROOT } from "./lib/client.mjs";
+import { startClient, sleep, check, checkHid, failures, skips, ROOT } from "./lib/client.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 if (!existsSync(FIXTURE)) {
@@ -138,34 +138,49 @@ await sleep(500);
 const scrollLine = (await c.tool("desktop_read", APP)).texts.find((t) => t.startsWith("scroll:"));
 check("scroll: viewport moved", scrollLine && scrollLine !== "scroll: 0", scrollLine);
 
-// 13. drag — recorded by the drag pad
+// 13-15. coordinate ops on the drag pad. Each assertion pins the EXACT coordinates
+// the pad reports, not just the event kind: a prefix-only check silently passes on
+// the *previous* step's leftover status, which is how a real regression once hid here.
 const pad = await refOf("Fixture DragPad", true); // frames are opt-in (verbose)
 const [px, py, pw, ph] = pad.frame;
-await c.tool("desktop_drag", {
-  ...APP,
-  from_x: px + 15,
-  from_y: py + 15,
-  to_x: px + pw - 15,
-  to_y: py + ph - 15,
+// the pad's view coords are bottom-left origin, so a screen point maps to
+// (sx - px, ph - (sy - py))
+const local = (sx, sy) => `${sx - px},${ph - (sy - py)}`;
+
+const dragTo = [px + pw - 15, py + ph - 15];
+const dragRes = await c.tool("desktop_drag", {
+  ...APP, from_x: px + 15, from_y: py + 15, to_x: dragTo[0], to_y: dragTo[1],
 });
-const dragStatus = await waitStatus("__none__", 1200); // just read latest
-check("drag: down/move/up delivered", /^drag-up:/.test(dragStatus), dragStatus);
+const wantDrag = `drag-up:${local(dragTo[0], dragTo[1])}`;
+checkHid("drag: down/move/up delivered at the right point",
+  (await waitStatus(wantDrag)) === wantDrag, dragRes, `want ${wantDrag}`);
 
-// 14. click_at — raw coordinates
-await c.tool("desktop_click_at", { ...APP, x: px + 20, y: py + 20 });
-const clickAtStatus = await waitStatus("__none__", 1200);
-check("click_at: coordinate click", /^drag-up:/.test(clickAtStatus), clickAtStatus);
+const clickPt = [px + 20, py + 60];
+const clickRes = await c.tool("desktop_click_at", { ...APP, x: clickPt[0], y: clickPt[1] });
+const wantClick = `drag-up:${local(clickPt[0], clickPt[1])}`;
+checkHid("click_at: coordinate click",
+  (await waitStatus(wantClick)) === wantClick, clickRes, `want ${wantClick}`);
 
-// 15. double click
-await c.tool("desktop_click_at", { ...APP, x: px + 20, y: py + 20, clicks: 2 });
-const dblStatus = await waitStatus("__none__", 1200);
-check("click_at: double click", /^double-up:/.test(dblStatus), dblStatus);
+const dblRes = await c.tool("desktop_click_at", { ...APP, x: clickPt[0], y: clickPt[1], clicks: 2 });
+const wantDbl = `double-up:${local(clickPt[0], clickPt[1])}`;
+checkHid("click_at: double click",
+  (await waitStatus(wantDbl)) === wantDbl, dblRes, `want ${wantDbl}`);
 
-// 15b. right-click context menu — open, pick the item
-await c.tool("desktop_click", { ref: (await refOf("Fixture DragPad")).ref, button: "right" });
-await c.tool("desktop_wait_for", { ...APP, query: "Fixture Context Action", timeout_ms: 5000 });
-await c.tool("desktop_click", { ref: (await refOf("Fixture Context Action")).ref });
-check("context menu: right-click + pick", (await waitStatus("context:action")) === "context:action");
+// 15b. right-click context menu — open, pick the item. Right-click has no AX path,
+// so it rides HID too and yields to a human at the keyboard.
+const rightRes = await c.tool("desktop_click", {
+  ref: (await refOf("Fixture DragPad")).ref, button: "right",
+});
+const menuUp = await c.toolErr("desktop_wait_for", {
+  ...APP, query: "Fixture Context Action", timeout_ms: 5000,
+});
+if (menuUp.error) {
+  checkHid("context menu: right-click + pick", false, rightRes, menuUp.error);
+} else {
+  await c.tool("desktop_click", { ref: (await refOf("Fixture Context Action")).ref });
+  checkHid("context menu: right-click + pick",
+    (await waitStatus("context:action")) === "context:action", rightRes);
+}
 
 // 16. sheet — open, wait_for, confirm
 await c.tool("desktop_click", { ref: (await refOf("Open Sheet")).ref });
@@ -201,5 +216,9 @@ check("focus: frontmost app untouched", frontAfter === frontBefore, `${frontBefo
 
 fixture.kill();
 c.kill();
-console.log(failures() ? `\n${failures()} FAILED` : "\nall green");
+console.log(
+  failures()
+    ? `\n${failures()} FAILED`
+    : `\nall green${skips() ? ` (${skips()} skipped: 机器被占用)` : ""}`
+);
 process.exit(failures() ? 1 : 0);

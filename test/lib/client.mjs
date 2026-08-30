@@ -52,9 +52,29 @@ export function startClient() {
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let failed = 0;
+let skipped = 0;
 export function check(name, cond, extra = "") {
   console.log(`${cond ? "ok " : "FAIL"} ${name}${extra ? "  — " + extra : ""}`);
   if (!cond) failed++;
+}
+/**
+ * For assertions that ride the HID path (click_at / drag / scroll fallback).
+ * That path shares one cursor and one focus with whoever is using the machine,
+ * so a human moving the mouse mid-run makes the click land elsewhere. That is a
+ * real property of the product, not a defect, and a red test would be a lie —
+ * report it as skipped, with the helper's own interference message as evidence.
+ */
+export function checkHid(name, cond, result, extra = "") {
+  const interference = result?.interference;
+  if (!cond && interference) {
+    console.log(`SKIP ${name}  — 人在用机器，HID 路径让位：${String(interference).slice(0, 90)}`);
+    skipped++;
+    return;
+  }
+  check(name, cond, extra);
+}
+export function skips() {
+  return skipped;
 }
 export function failures() {
   return failed;

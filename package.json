@@ -14,9 +14,13 @@
   },
   "scripts": {
     "build": "./scripts/build.sh",
-    "test": "./scripts/test.sh"
+    "test": "./scripts/test.sh",
+    "install-agents": "node scripts/install.mjs",
+    "check": "node scripts/install.mjs --check",
+    "uninstall": "node scripts/install.mjs --uninstall"
   },
   "files": [
+    "bin/",
     "mcp/",
     "helper/",
     "scripts/",
@@ -24,5 +28,17 @@
     "test/",
     "README.md",
     "LICENSE"
+  ],
+  "bin": {
+    "agent-on-mac": "bin/agent-on-mac.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "macos",
+    "accessibility",
+    "computer-use",
+    "agent",
+    "automation",
+    "ai"
   ]
 }
