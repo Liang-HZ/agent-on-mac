@@ -37,6 +37,9 @@ if (!health.axTrusted) {
 }
 const frontBefore = (await c.tool("desktop_apps")).apps.find((a) => a.frontmost)?.name;
 
+// toolErr returns {ok}|{error}; flatten so checkHid sees one shape either way
+const unwrap = (r) => (r.error ? { error: r.error } : r.ok);
+
 async function refOf(query, verbose = false) {
   const r = await c.tool("desktop_find", { ...APP, query, verbose });
   if (!r.elements.length) throw new Error(`no element matching "${query}"`);
@@ -148,29 +151,31 @@ const [px, py, pw, ph] = pad.frame;
 const local = (sx, sy) => `${sx - px},${ph - (sy - py)}`;
 
 const dragTo = [px + pw - 15, py + ph - 15];
-const dragRes = await c.tool("desktop_drag", {
+// HID ops can now REFUSE (interference_aborted) — use toolErr so a refusal is data,
+// not an exception that takes the rest of the suite down with it.
+const dragRes = unwrap(await c.toolErr("desktop_drag", {
   ...APP, from_x: px + 15, from_y: py + 15, to_x: dragTo[0], to_y: dragTo[1],
-});
+}));
 const wantDrag = `drag-up:${local(dragTo[0], dragTo[1])}`;
 checkHid("drag: down/move/up delivered at the right point",
   (await waitStatus(wantDrag)) === wantDrag, dragRes, `want ${wantDrag}`);
 
 const clickPt = [px + 20, py + 60];
-const clickRes = await c.tool("desktop_click_at", { ...APP, x: clickPt[0], y: clickPt[1] });
+const clickRes = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: clickPt[0], y: clickPt[1] }));
 const wantClick = `drag-up:${local(clickPt[0], clickPt[1])}`;
 checkHid("click_at: coordinate click",
   (await waitStatus(wantClick)) === wantClick, clickRes, `want ${wantClick}`);
 
-const dblRes = await c.tool("desktop_click_at", { ...APP, x: clickPt[0], y: clickPt[1], clicks: 2 });
+const dblRes = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: clickPt[0], y: clickPt[1], clicks: 2 }));
 const wantDbl = `double-up:${local(clickPt[0], clickPt[1])}`;
 checkHid("click_at: double click",
   (await waitStatus(wantDbl)) === wantDbl, dblRes, `want ${wantDbl}`);
 
 // 15b. right-click context menu — open, pick the item. Right-click has no AX path,
 // so it rides HID too and yields to a human at the keyboard.
-const rightRes = await c.tool("desktop_click", {
+const rightRes = unwrap(await c.toolErr("desktop_click", {
   ref: (await refOf("Fixture DragPad")).ref, button: "right",
-});
+}));
 const menuUp = await c.toolErr("desktop_wait_for", {
   ...APP, query: "Fixture Context Action", timeout_ms: 5000,
 });

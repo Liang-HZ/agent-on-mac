@@ -65,7 +65,10 @@ export function check(name, cond, extra = "") {
  * report it as skipped, with the helper's own interference message as evidence.
  */
 export function checkHid(name, cond, result, extra = "") {
-  const interference = result?.interference;
+  // the op either reported interference in its result, or was refused outright
+  const interference =
+    result?.interference ||
+    (/interference_aborted/.test(result?.error || "") ? result.error : null);
   if (!cond && interference) {
     console.log(`SKIP ${name}  — 人在用机器，HID 路径让位：${String(interference).slice(0, 90)}`);
     skipped++;

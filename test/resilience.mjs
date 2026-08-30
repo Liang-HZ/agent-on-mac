@@ -132,7 +132,36 @@ check(
   sv.error || JSON.stringify(sv.ok)
 );
 
-// 11. screenshot without Screen Recording — degrades with guidance, never hangs
+// 11. interference: a coordinate op aimed at a spot another app's window covers
+// must be REFUSED, not performed on that window. This is the "stray side-by-side
+// Claude window" bug: detection existed, but the events were posted anyway and the
+// drag tore a tab out of the user's own app.
+const others = (await c.tool("desktop_apps")).apps.filter(
+  (a) => a.bundleId && a.bundleId !== "com.apple.finder" && !/aom-fixture/.test(a.name || "")
+);
+let covered = null;
+for (const o of others) {
+  const w = await c.toolErr("desktop_windows", { pid: o.pid });
+  const big = w.ok?.windows?.find((x) => x.frame && x.frame[2] > 400 && x.frame[3] > 300 && !x.minimized);
+  if (big) {
+    covered = [big.frame[0] + Math.floor(big.frame[2] / 2), big.frame[1] + Math.floor(big.frame[3] / 2)];
+    break;
+  }
+}
+if (covered) {
+  const refused = await c.toolErr("desktop_drag", {
+    ...APP, from_x: covered[0], from_y: covered[1], to_x: covered[0] + 250, to_y: covered[1] + 40,
+  });
+  check(
+    "interference: refuses to act on another app's window",
+    /interference_aborted/.test(refused.error || ""),
+    refused.error || JSON.stringify(refused.ok)
+  );
+} else {
+  console.log("SKIP interference test — no other window large enough to cover a point");
+}
+
+// 12. screenshot without Screen Recording — degrades with guidance, never hangs
 if (!health.screenCapture) {
   const shot = await c.toolErr("desktop_screenshot", APP);
   check("screenshot: clean degradation", /screen_recording_not_granted/.test(shot.error || ""));

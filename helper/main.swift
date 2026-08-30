@@ -610,6 +610,7 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   hidMouse(
     at: center, pid: pid, right: (params["button"] as? String) == "right",
     clickCount: max(1, min((params["clicks"] as? Int) ?? 1, 3)))
+  try throwIfInterfered()
   return [
     "method": "hid_activated", "at": [Int(center.x), Int(center.y)],
     "activated": lastActivationOK,
@@ -684,6 +685,15 @@ func pointerStillAt(_ point: CGPoint, _ when: String) -> Bool {
     return false
   }
   return true
+}
+
+/// Turn a detected conflict into a real error. A coordinate operation that was
+/// aborted did NOT happen, and reporting it as data the caller might skim is how
+/// an agent ends up believing it clicked something. Errors are read; fields are not.
+func throwIfInterfered() throws {
+  if let why = lastInterference {
+    throw HelperError("interference_aborted: " + why)
+  }
 }
 
 /// Put the pointer somewhere and confirm it stayed.
@@ -782,6 +792,13 @@ func hidMouse(
     if let to = dragTo {
       warpAndVerify(point)
       targetIsUnderPointer(point, pid: pid)
+      // ABORT rather than act. Detecting that someone else's window is in front and
+      // then clicking anyway is worse than doing nothing: the events land on THEIR
+      // window. A drag is the dangerous one — grabbing a user's window and pulling it
+      // 300px tears tabs out into new windows and rearranges their desktop. (Observed:
+      // driving a fixture while Claude Desktop was in front produced a stray
+      // side-by-side Claude window every time.)
+      if lastInterference != nil { return }
       CGEvent(
         mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
         mouseButton: button)?.post(tap: .cghidEventTap)
@@ -806,9 +823,12 @@ func hidMouse(
       // embedded position alone made clicks after a drag land nowhere, reproducibly
       // in a full-suite run and not in isolation. Warping makes routing deterministic.
       warpAndVerify(point)
+      targetIsUnderPointer(point, pid: pid)
+      if lastInterference != nil { return }  // see the drag branch — never act on their window
       for n in 1...max(1, clickCount) {
         pointerStillAt(point, "just before we clicked")
         targetIsUnderPointer(point, pid: pid)
+        if lastInterference != nil { return }
         let down = CGEvent(
           mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
           mouseButton: button)
@@ -1175,6 +1195,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
     usleep(80_000)
     if let s = savedCursor { CGWarpMouseCursorPosition(s) }
   }
+  try throwIfInterfered()
   return [
     "scrolled": [dx, dy], "at": [Int(point.x), Int(point.y)],
     "method": "hid_activated", "activated": lastActivationOK,
@@ -1201,6 +1222,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   let from = try pointFrom("from")
   let to = try pointFrom("to")
   hidMouse(at: from, pid: pid, dragTo: to)
+  try throwIfInterfered()
   return [
     "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
     "method": "hid_activated", "activated": lastActivationOK,
@@ -1298,6 +1320,7 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   hidMouse(
     at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
     clickCount: clicks)
+  try throwIfInterfered()
   return [
     "clicked": [Int(x), Int(y)], "clicks": clicks, "method": "hid_activated",
     "activated": lastActivationOK,
