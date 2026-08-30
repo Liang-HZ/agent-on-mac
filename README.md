@@ -24,9 +24,15 @@ desktop_read { app: "Numbers", diff: true }            // 只回报「刚才那�
 desktop_wait_stable { app: "Numbers" }                 // 等界面不再变，别猜 sleep 多久
 ```
 
-20 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
+21 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
 screenshot / apps / health）、动作（click / click_at / set_value / type / key /
-scroll / drag）、生命周期（open / quit / activate）、组合（batch）。
+scroll / drag）、生命周期（open / quit / activate）、组合（batch）、
+留痕（trace）。
+
+**操作留痕**：每次调用都记下入参、成败、耗时、结果摘要，以及**驱动了哪个应用、
+当时谁在前台**。长任务断在哪、为什么断（比如「你把别的窗口切到前面了」），
+`desktop_trace` 一问便知；记录落盘，agent 重启后还在。输入内容一律只记长度——
+密码不会进磁盘。`AGENT_ON_MAC_TRACE=off` 可整体关闭。
 
 设计取向（详见 [docs/DESIGN.md](docs/DESIGN.md)）：
 

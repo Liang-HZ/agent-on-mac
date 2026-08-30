@@ -246,6 +246,33 @@ func walk(
   }
 }
 
+/// Run an AppKit query on the main thread and wait for the answer.
+///
+/// `NSWorkspace.shared.runningApplications` is a cache that only refreshes while
+/// the main queue is being serviced. Reading it from the stdin thread returns a
+/// snapshot frozen at process start: measured, an app launched afterwards NEVER
+/// appeared, so `open` → `wait_for` could not work for anything this process did
+/// not launch itself. Bouncing the read through the main queue both fixes that and
+/// is what AppKit asks for (these APIs are main-thread affine).
+func onMain<T>(_ body: @escaping () -> T) -> T {
+  if Thread.isMainThread { return body() }
+  var result: T!
+  DispatchQueue.main.sync { result = body() }
+  return result
+}
+
+/// Every running-application query goes through here — never touch
+/// `NSWorkspace.shared.runningApplications` directly (see onMain).
+func runningApps() -> [NSRunningApplication] {
+  onMain { NSWorkspace.shared.runningApplications }
+}
+
+/// Same story as runningApps(): frontmost is part of the same cache, and every
+/// interference check depends on it being current.
+func frontmostApp() -> NSRunningApplication? {
+  onMain { NSWorkspace.shared.frontmostApplication }
+}
+
 func appInfo(_ app: NSRunningApplication) -> [String: Any] {
   var d: [String: Any] = ["pid": app.processIdentifier]
   if let n = app.localizedName { d["name"] = n }
@@ -264,7 +291,7 @@ func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
   if let name = params["app"] as? String {
     let lower = name.lowercased()
     // regular apps first; accessory apps (menu-bar utilities, agents) still reachable
-    let all = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+    let all = runningApps().filter { $0.activationPolicy != .prohibited }
     let apps = all.filter { $0.activationPolicy == .regular } + all.filter { $0.activationPolicy == .accessory }
     if let hit = apps.first(where: {
       $0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower
@@ -273,7 +300,7 @@ func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
     }
     throw HelperError("no running application matching \"\(name)\"; use `apps` to list")
   }
-  guard let front = NSWorkspace.shared.frontmostApplication else {
+  guard let front = frontmostApp() else {
     throw HelperError("no frontmost application")
   }
   return front
@@ -311,7 +338,7 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
 }
 
 func cmdApps(_ params: [String: Any]) -> [String: Any] {
-  let apps = NSWorkspace.shared.runningApplications
+  let apps = runningApps()
     .filter { $0.activationPolicy == .regular }
     .map(appInfo)
   return ["apps": apps]
@@ -738,7 +765,7 @@ func targetIsUnderPointer(_ point: CGPoint, pid: pid_t) -> Bool {
 }
 
 func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
-  let prev = NSWorkspace.shared.frontmostApplication
+  let prev = frontmostApp()
   let target = NSRunningApplication(processIdentifier: pid)
   target?.activate()
   // Wait for the app to ACTUALLY be frontmost — a fixed sleep is a race, and
@@ -751,7 +778,7 @@ func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
   // and proceed regardless — waiting the full second bought nothing but latency.
   var activated = false
   for _ in 0..<12 {
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+    if frontmostApp()?.processIdentifier == pid {
       activated = true
       break
     }
@@ -769,8 +796,7 @@ func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
       // the click produced no event at all.) Wait for the restore to actually land,
       // but briefly — the user's app may itself be one that never reports frontmost.
       for _ in 0..<12 {
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier
-          == prev.processIdentifier { break }
+        if frontmostApp()?.processIdentifier == prev.processIdentifier { break }
         usleep(25_000)
       }
     }
@@ -975,7 +1001,7 @@ func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
   // has none). Explicit activate:true does the honest thing: micro-activation —
   // activate the target, inject for real, hand focus back to whoever had it.
   if (params["activate"] as? Bool) == true {
-    let previous = NSWorkspace.shared.frontmostApplication
+    let previous = frontmostApp()
     app.activate()
     usleep(250_000)
     defer {
@@ -1262,7 +1288,20 @@ func cmdWaitFor(_ params: [String: Any]) throws -> [String: Any] {
   let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
   let gone = (params["gone"] as? Bool) ?? false
   while true {
-    let result = try cmdFind(params)
+    // "the app is not running yet" is the normal state at the start of a wait —
+    // `open` then `wait_for` is the documented sequence — so keep waiting instead
+    // of failing on it. Any other error is real and propagates immediately.
+    var result: [String: Any]
+    do {
+      result = try cmdFind(params)
+    } catch let e as HelperError where e.message.hasPrefix("no running application") {
+      if Date() > deadline {
+        throw HelperError(
+          "wait_for timeout: the app never appeared within \(timeoutMs)ms (\(e.message))")
+      }
+      usleep(250_000)
+      continue
+    }
     let matched = (result["matched"] as? Int) ?? 0
     let textHits = ((result["texts"] as? [String]) ?? []).count
     let present = matched > 0 || textHits > 0

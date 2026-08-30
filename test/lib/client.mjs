@@ -6,9 +6,10 @@ import { dirname, join } from "node:path";
 
 export const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 
-export function startClient() {
+export function startClient(env = {}) {
   const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
     stdio: ["pipe", "pipe", "inherit"],
+    env: { ...process.env, ...env },
   });
   const rl = createInterface({ input: server.stdout });
   const waiters = new Map();

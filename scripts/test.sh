@@ -15,7 +15,7 @@ cleanup() {
 }
 
 failed=0
-for suite in smoke installer e2e e2e-controls resilience efficiency; do
+for suite in smoke installer e2e e2e-controls resilience efficiency trace; do
   cleanup
   printf '\n=== %s ===\n' "$suite"
   node "test/$suite.mjs" || failed=$((failed + 1))

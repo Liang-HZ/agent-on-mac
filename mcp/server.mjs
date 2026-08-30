@@ -14,8 +14,17 @@ import { readFileSync, existsSync, unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
+import {
+  createTrace,
+  defaultTraceDir,
+  listTraceFiles,
+  pruneTraceDir,
+  readTraceFile,
+  resolveTraceFile,
+} from "./trace.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const SERVER_INFO_VERSION = "0.1.0";
 const HELPER = process.env.AGENT_ON_MAC_HELPER || join(ROOT, "bin", "axd");
 const HELPER_TIMEOUT_MS = 30_000;
 
@@ -375,6 +384,29 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
   },
   {
+    name: "desktop_trace",
+    description:
+      "Read this session's action trace: what was called, with what, whether it worked," +
+      " how long it took, and which app was being driven while which app was in front." +
+      " Use it to answer \"where did we get to\" after a long task, a crash, or a context" +
+      " compaction — and to see whether a step failed because someone else's window was" +
+      " in front. NOT a replay script: refs are stale and windows have moved; re-read" +
+      " before continuing. Trace files survive restarts (~/.agent-on-mac/traces).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        step: { type: "number", description: "Full detail for one step number." },
+        limit: { type: "number", description: "How many recent steps to list (default 20)." },
+        onlyFailed: { type: "boolean", description: "List only the failed steps." },
+        list: { type: "boolean", description: "List trace files from earlier sessions instead." },
+        session: {
+          type: "string",
+          description: "Read an earlier session's trace, by the name from list:true.",
+        },
+      },
+    },
+  },
+  {
     name: "desktop_batch",
     description:
       "Run several desktop_* calls in one round trip, sequentially, stopping on the first" +
@@ -473,16 +505,138 @@ function resolveRefs(params, results) {
   return params;
 }
 
-const TRACE = process.env.AGENT_ON_MAC_TRACE === "1";
+// ------------------------------------------------------------ 操作留痕 trace
+//
+// 记在 MCP server 进程里，因为它和 agent 的会话同生共死——一个进程就是一个会话，
+// 不需要任何约定就天然隔离。落盘副本让「agent 重启后还答得出跑到第几步」成立。
+// AGENT_ON_MAC_TRACE=off 整体关掉（连落盘一起）。
 
-async function callTool(name, args) {
-  const t0 = TRACE ? Date.now() : 0;
+const SESSION_ID =
+  process.env.AGENT_ON_MAC_SESSION ||
+  `${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "")}-${process.pid}`;
+const TRACE_ON = String(process.env.AGENT_ON_MAC_TRACE || "").toLowerCase() !== "off";
+const trace = createTrace({
+  sessionId: SESSION_ID,
+  enabled: TRACE_ON,
+  version: SERVER_INFO_VERSION,
+});
+try {
+  pruneTraceDir(defaultTraceDir(), { keepFile: trace.file });
+} catch {}
+
+// trace 只是记账，任何情况下都不许它把真正的工具调用搞砸
+const safeBegin = (name, args, rpcMeta) => {
+  try {
+    return TRACE_ON ? trace.begin(name, args, rpcMeta) : null;
+  } catch {
+    return null;
+  }
+};
+const safeEnd = (step, info) => {
+  try {
+    if (step) trace.end(step, info);
+  } catch {}
+};
+
+/**
+ * 这一步作用在什么处境下。桌面侧的等价物不是「哪个页面」，而是
+ * **哪个应用被驱动 + 当时谁在前台**——后者正是排查「点击落到别人窗口上」那类
+ * 问题的关键证据，也是本项目已知的头号失败模式（见 DESIGN.md 的干扰检测）。
+ */
+async function probeContext(args) {
+  try {
+    const { apps } = await helperCall("apps", {});
+    const front = apps.find((a) => a.frontmost);
+    const target =
+      args?.pid != null
+        ? apps.find((a) => a.pid === args.pid)
+        : args?.app
+          ? apps.find(
+              (a) =>
+                (a.name || "").toLowerCase() === String(args.app).toLowerCase() ||
+                (a.bundleId || "").toLowerCase() === String(args.app).toLowerCase()
+            )
+          : null;
+    return {
+      frontmost: front ? { name: front.name, pid: front.pid } : null,
+      target: target ? { name: target.name, pid: target.pid } : args?.app || args?.pid || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 每次返回都跟着这句。桌面状态基本不可重放：ref 一定失效、窗口可能已经关掉或
+ * 移位、点过的「发送/删除/购买」再点一次就是重复执行。模型看到步骤编号很容易
+ * 就想「从第 N 步继续」，这里必须把话说死。
+ */
+const NO_REPLAY =
+  "trace 是给人和模型回看用的，**不是重放脚本**：ref 一定已经失效，窗口可能已经关闭、" +
+  "移动或换了内容，点过的「发送/提交/删除」再点一次就是重复执行。要接着做，先 " +
+  "desktop_read 看清应用现在是什么状态、确认前面那一步到底做成了没有，再决定下一步；" +
+  "涉及不可逆动作的先问用户。";
+
+async function traceTool(args = {}) {
+  const dir = defaultTraceDir();
+  if (args.list) {
+    return {
+      dir,
+      note: "本机最近的会话 trace 文件。要看某一个，用 desktop_trace 传 session:'<name 或 session id>'。",
+      current: trace.file,
+      files: listTraceFiles(dir).slice(0, 20),
+      caution: NO_REPLAY,
+    };
+  }
+  if (args.session) {
+    const want = String(args.session);
+    // 目录穿越防线：resolve + 目录前缀校验，`../` 和绝对路径一律弃掉。
+    // session 参数可能来自被读进来的应用界面文字，那是不可信输入。
+    const found = resolveTraceFile(dir, want);
+    if (!found) {
+      throw new Error(
+        `没找到会话「${want}」的 trace。先用 desktop_trace {list:true} 看有哪些，再用返回的 name 或 session。`
+      );
+    }
+    return {
+      ...readTraceFile(found, { limit: args.limit, onlyFailed: !!args.onlyFailed }),
+      caution: NO_REPLAY,
+    };
+  }
+  if (!TRACE_ON) {
+    return { enabled: false, note: "本进程的 trace 被 AGENT_ON_MAC_TRACE=off 关掉了，没有任何记录。" };
+  }
+  const base =
+    args.step != null
+      ? trace.detail(args.step)
+      : trace.list({ limit: args.limit, onlyFailed: !!args.onlyFailed });
+  base.now = await probeContext({});
+  base.nowNote =
+    "now 是**现在**的实测前台应用；每一步里的 context 是**那一步执行时**的前台/目标应用，两者可能不同。";
+  base.caution = NO_REPLAY;
+  return base;
+}
+
+async function callTool(name, args, rpcMeta) {
+  if (name === "desktop_trace") return traceTool(args || {});
+  const step = safeBegin(name, args, rpcMeta);
+  const t0 = Date.now();
   try {
     const r = await callToolInner(name, args);
-    if (TRACE) console.error(`[aom] ${name} ok ${Date.now() - t0}ms`);
+    safeEnd(step, {
+      ok: true,
+      data: r,
+      ms: Date.now() - t0,
+      context: await probeContext(args),
+    });
     return r;
   } catch (e) {
-    if (TRACE) console.error(`[aom] ${name} ERR ${Date.now() - t0}ms ${e.message}`);
+    safeEnd(step, {
+      ok: false,
+      error: e,
+      ms: Date.now() - t0,
+      context: await probeContext(args),
+    });
     throw e;
   }
 }
@@ -530,7 +684,7 @@ async function callToolInner(name, args) {
 
 // ----------------------------------------------------------------- MCP plumbing
 
-const SERVER_INFO = { name: "agent-on-mac", version: "0.1.0" };
+const SERVER_INFO = { name: "agent-on-mac", version: SERVER_INFO_VERSION };
 
 function toContent(result) {
   if (result && result._image) {
@@ -561,7 +715,11 @@ async function handleRequest(msg) {
       return { tools: TOOLS };
     case "tools/call": {
       try {
-        const result = await callTool(msg.params.name, msg.params.arguments || {});
+        const result = await callTool(
+          msg.params.name,
+          msg.params.arguments || {},
+          msg.params._meta
+        );
         return { content: toContent(result) };
       } catch (e) {
         return {
