@@ -28,7 +28,7 @@ const userApp = (() => {
   try {
     return frontmostName();
   } catch {
-    return "Finder";
+    return null;  // 问不出来就不还，别把人塞进一个他没在用的应用
   }
 })();
 
@@ -161,7 +161,9 @@ check(
 // 收工把前台还给用户。这套必须占前台才测得成，但"必须占"不等于"占完就扔在那儿"——
 // 让人跑完测试之后还得自己切回去，是最容易积累的那种烦躁。
 try {
-  execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+  if (userApp) {
+    execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+  }
 } catch {}
 
 fixture.kill();

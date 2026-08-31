@@ -30,7 +30,9 @@ const realFront = (() => {
   try {
     return frontmostName();
   } catch {
-    return "Finder";
+    // 问不出来就**不还**。猜一个（比如 Finder）等于把人塞进一个他没在用的应用里，
+    // 比不还更讨厌。
+    return null;
   }
 })();
 
@@ -39,6 +41,16 @@ try {
 } catch {}
 // 前台相关的断言必须让 fixture 真的能上前台：accessory 策略下它永远拿不到前台，
 // 于是"点击落到遮罩上""按键被吞"这些全都测不到（takeover 用的是同一个开关）。
+//
+// 还需要第二个应用来扮演"用户待着的那个"。**不能拿用户自己的应用当替身**——
+// 早先用的是 Finder，代价是跑一次测试就往人家桌面上弹一个 Finder 窗口，而他压根
+// 没在用 Finder。第二个 fixture 顶这个角色：全程只碰我们自己的进程，跑完一起收掉。
+const FIXTURE_B = join(ROOT, "bin", "aom-fixture-b");
+execSync(`cp -f "${FIXTURE}" "${FIXTURE_B}"`);
+const other = spawn(FIXTURE_B, [], {
+  stdio: "ignore",
+  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+});
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
@@ -57,20 +69,29 @@ if (!health.axTrusted) {
 }
 const front = async () =>
   (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name ?? "(none)";
-const isFixtureFront = async () => /fixture/i.test(await front());
+/// 两个 fixture 都叫 fixture，所以"被托管的那个在不在前台"必须精确匹配，
+/// 否则替身在前台也会被误判成"没还回去"。
+const isFixtureFront = async () => {
+  const f = await front();
+  return /aom-fixture$/.test(f) || f === "aom-fixture";
+};
 const steal = (which = "Steal Front") =>
   c.tool("desktop_do", { ...APP, selector: `Button[name=${which}]` });
 const holdStatus = async () =>
   (await c.tool("desktop_session", { op: "status" })).locks?.find((l) => /fixture/i.test(l.name));
 
 // regular 模式的 fixture 启动时会自己上前台（它得能上前台，这套才测得成），
-// 所以先把"用户在用的应用"显式摆好，再开始。Finder 一定在跑，且切它没有副作用。
+// 所以"用户待着的那个应用"这个角色交给第二个 fixture —— 全程只碰我们自己的进程。
 //
-// 收工还给 realFront —— 那是在起 fixture 之前记下的、你真正待着的地方。
-const userApp = "Finder";
-execSync(`osascript -e 'tell application "Finder" to activate' 2>/dev/null || true`);
+// 收工还给 realFront，那是在起任何 fixture 之前记下的、你真正待着的地方。
+const userApp = "aom-fixture-b";
+await c.tool("desktop_app", { op: "activate", app: userApp });
 await sleep(1200);
-check("前提：用户待在自己的应用里，fixture 不在前台", !(await isFixtureFront()), await front());
+check(
+  "前提：用户待在自己的应用里，被托管的那个不在前台",
+  !(await isFixtureFront()),
+  await front()
+);
 
 // ─────────────────────────────────── 1. 没托管：一概不管
 await steal();
@@ -82,7 +103,7 @@ check(
   `frontmost = ${await front()}`
 );
 // 把前台还回去，后面的用例才有意义
-execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+await c.tool("desktop_app", { op: "activate", app: userApp });
 await sleep(900);
 
 // ─────────────────────────────────── 2. 托管中：撤销应用的自作主张
@@ -100,8 +121,8 @@ if (!machineIdle()) {
   const afterHeld = await front();
   check(
     "托管期间，应用抢走的前台被还回来",
-    !/fixture/i.test(afterHeld),
-    `${beforeHeld} -> ${afterHeld}`
+    afterHeld === userApp,
+    `${beforeHeld} -> ${afterHeld}（应回到 ${userApp}）`
   );
   const st = await holdStatus();
   check(
@@ -119,7 +140,7 @@ check(
   await isFixtureFront(),
   `frontmost = ${await front()}`
 );
-execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+await c.tool("desktop_app", { op: "activate", app: userApp });
 await sleep(900);
 
 // ─────────────────────────────────── 4. 用户刚动过手，就不跟用户较劲
@@ -133,7 +154,7 @@ if (machineIdle()) {
       await isFixtureFront(),
       `frontmost = ${await front()}`
     );
-    execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+    await c.tool("desktop_app", { op: "activate", app: userApp });
     await sleep(900);
   } else {
     skipHid("用户活动窗口用例 — 守卫拒绝了合成事件");
@@ -159,7 +180,7 @@ if (!machineIdle()) {
 
 // ─────────────────────────────────── 6. 解除托管之后立刻不管
 await c.tool("desktop_session", { op: "release", ...APP });
-execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+await c.tool("desktop_app", { op: "activate", app: userApp });
 await sleep(900);
 await steal();
 await sleep(1800);
@@ -172,10 +193,13 @@ check(
 // 收工把前台还给用户。这套必须占前台才测得成，但"必须占"不等于"占完就扔在那儿"——
 // 让人跑完测试之后还得自己切回去，是最容易积累的那种烦躁。
 try {
-  execSync(`osascript -e 'tell application "${realFront}" to activate' 2>/dev/null || true`);
+  if (realFront) {
+    execSync(`osascript -e 'tell application "${realFront}" to activate' 2>/dev/null || true`);
+  }
 } catch {}
 
 fixture.kill();
+other.kill();
 c.kill();
 console.log(failures() ? `\n${failures()} failed` : `\nall passed${skips() ? `, ${skips()} skipped` : ""}`);
 process.exit(failures() ? 1 : 0);
