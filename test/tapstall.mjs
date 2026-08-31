@@ -49,6 +49,18 @@ function ensureBuilt(binName, srcRel) {
 }
 const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
 const POSTER = ensureBuilt("aom-hidkey", "test/fixture/hidkey.swift");
+// Asking the helper "is the fixture in front?" is useless precisely when it
+// matters here — main is deliberately stalled, so the answer would time out. The
+// window server is not stalled, so ask it instead.
+const ZORDER = ensureBuilt("aom-zorder", "test/fixture/zorder.swift");
+/// Is the fixture the frontmost window a keystroke would reach? The helper's own
+/// scrim and chip sit ABOVE it on purpose, so the literal top line is always ours;
+/// skip those and look at the first window belonging to anyone else.
+const fixtureIsTopmost = () => {
+  const stack = execSync(`"${ZORDER}"`).toString().split("\n").filter(Boolean);
+  const firstForeign = stack.find((l) => !/^axd /.test(l)) || "";
+  return /^aom-fixture /.test(firstForeign);
+};
 
 try {
   execSync("pkill -f aom-fixture");
@@ -175,18 +187,37 @@ if (!ready) {
 
   // 2) REGRESSION: past the staleness deadline the block must release itself.
   // This is the assertion that fails on a pre-change build.
-  if (await focusField()) {
+  const stillFront = /fixture/i.test(
+    ((await call("apps")).data?.apps?.find((a) => a.frontmost)?.name) || ""
+  );
+  if (!stillFront) {
+    skip(
+      "long-stall assertion — the fixture lost the front, so a posted key would land " +
+        "in whatever the person switched to, not in the app under test"
+    );
+  } else if (await focusField()) {
     await call("test_stall_main", { ms: 4500 });
     await sleep(2800); // past the 2s freshness window, still inside the stall
+    // Check at the moment of posting, not before the stall: 4.5 seconds is plenty
+    // of time for a person to switch apps, and a key posted after that lands
+    // wherever they went — which would look exactly like the block holding on.
+    const aimed = fixtureIsTopmost();
     execSync(`"${POSTER}" key E`);
     await sleep(2500);
     const after2 = await fieldState();
-    check("the field is readable after the long stall (precondition)", after2 !== null);
-    check(
-      "a wedged helper releases the keyboard instead of holding it",
-      after2 !== null && after2.value.includes("E"),
-      JSON.stringify(after2)
-    );
+    if (!aimed) {
+      skip(
+        "long-stall assertion — the fixture was not the topmost window when the key was " +
+          "posted, so where it landed says nothing about the block"
+      );
+    } else {
+      check("the field is readable after the long stall (precondition)", after2 !== null);
+      check(
+        "a wedged helper releases the keyboard instead of holding it",
+        after2 !== null && after2.value.includes("E"),
+        JSON.stringify(after2)
+      );
+    }
   } else {
     skip("long-stall assertion — could not focus the fixture's text field");
   }

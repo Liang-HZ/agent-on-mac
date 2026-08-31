@@ -26,6 +26,13 @@ final class DragRecorder: NSView {
     onEvent(e.clickCount >= 2 ? "double-up:\(Int(p.x)),\(Int(p.y))" : "drag-up:\(Int(p.x)),\(Int(p.y))")
   }
   override func rightMouseDown(with e: NSEvent) {
+    // Report the right-click BEFORE opening the menu. Whether the menu survives
+    // depends on focus (micro-activation hands it straight back, which dismisses
+    // it), but whether the click was delivered to the right point does not — and
+    // that is the part the product is actually responsible for. Reporting both
+    // separately is what lets the suite assert the deterministic half.
+    let p = convert(e.locationInWindow, from: nil)
+    onEvent("rightclick:\(Int(p.x)),\(Int(p.y))")
     let menu = NSMenu()
     let item = NSMenuItem(
       title: "Fixture Context Action", action: #selector(AppDelegate.contextAction(_:)),

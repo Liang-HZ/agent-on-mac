@@ -77,6 +77,12 @@ export function checkHid(name, cond, result, extra = "") {
   }
   check(name, cond, extra);
 }
+/// Record an environment-dependent step that did not happen, without pretending
+/// it passed and without blaming the product for it.
+export function skipHid(name) {
+  console.log(`SKIP ${name}`);
+  skipped++;
+}
 export function skips() {
   return skipped;
 }

@@ -694,6 +694,47 @@ try {
   execSync(`osascript -e 'tell application "TextEdit" to quit'`);
 } catch {}
 
+// --------------------------------- the agent cannot end a human takeover
+// A pause is only a pause if the thing being paused cannot lift it. Both of these
+// were open: `unlock` removed the lock (and with it the scrim, the button and the
+// guard, so the pause simply ceased to exist), and re-`lock` reset the mode to
+// agent — the single most natural thing for a blocked agent to try. Measured on
+// the build before this: 接管 → desktop_lock → typing landed, with nothing on
+// screen saying the pause had ended.
+await c.tool("desktop_lock", { ...APP, keyboard: true });
+await sleep(500);
+if ((await c.tool("desktop_lock_status", {})).locks?.[0]?.mode !== "user") {
+  pressMenu("aom-fixture", "接管");
+  await sleep(800);
+}
+const heldMode = () =>
+  c.tool("desktop_lock_status", {}).then((r) => r.locks?.[0]?.mode);
+check("precondition: the user holds control", (await heldMode()) === "user");
+
+const escapeUnlock = await c.toolErr("desktop_unlock", { ...APP });
+check(
+  "the agent cannot unlock its way out of a takeover",
+  /takeover_by_user/.test(escapeUnlock.error || "") && (await heldMode()) === "user",
+  JSON.stringify(escapeUnlock).slice(0, 130)
+);
+const escapeRelock = await c.toolErr("desktop_lock", { ...APP, keyboard: true });
+check(
+  "the agent cannot re-lock its way out of a takeover",
+  /takeover_by_user/.test(escapeRelock.error || "") && (await heldMode()) === "user",
+  JSON.stringify(escapeRelock).slice(0, 130)
+);
+// The way back exists, but it belongs to the user's decision — the agent may only
+// take it after being told to, which is what the tool description says.
+const sanctioned = await c.toolErr("desktop_lock", {
+  ...APP, keyboard: true, reclaim: true,
+});
+await sleep(500);
+check(
+  "reclaim:true is the one sanctioned way back",
+  sanctioned.ok !== undefined && (await heldMode()) === "agent",
+  JSON.stringify(sanctioned).slice(0, 130)
+);
+
 // ------------------------------------------------- identity and labelling
 // A window the agent touched has to say WHOSE it is: which client, in which
 // conversation. Without that, the panel answers "an agent is doing something"

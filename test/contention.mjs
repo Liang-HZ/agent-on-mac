@@ -198,10 +198,15 @@ const overlays = execSync(`"${ZORDER}"`)
   .toString()
   .split("\n")
   .filter((l) => /^axd /.test(l));
+// At most ONE set. Duplicate custody put four overlay windows on one window (a
+// scrim and a chip from each agent), so that is the number this rules out. Zero is
+// not a failure here: the overlay is only drawn once the target's AX window
+// resolves, which needs the fixture to be frontmost, and this suite deliberately
+// never takes the user's focus. Overlay drawing itself is the takeover suite's job.
 check(
-  "only one set of overlays ends up on the window",
-  overlays.length === 2,
-  `${overlays.length} overlay windows: ${overlays.join(" | ")}`
+  "at most one set of overlays ends up on the window",
+  overlays.length <= 2,
+  `${overlays.length} overlay windows: ${overlays.join(" | ") || "(target window not resolvable — fixture is not in front)"}`
 );
 
 // Custody has to mean something for ordinary actions too, or the other agent
@@ -272,6 +277,28 @@ if (owners.length === 1) {
     lines.replace(/\n/g, " | ").slice(0, 220)
   );
 }
+// ------------------------------------------ the shared state is private
+// What lives in this directory is a running account of which apps agents are
+// driving, in which conversation, titled with what the user is working on — plus
+// a command inbox that can drop a lock or flip a takeover. Under the default home
+// it happens to sit inside a 0700 parent, but AGENT_ON_MAC_STATE_DIR can point
+// anywhere (this suite points it at a shared temp dir), and inheriting whatever a
+// shared parent allows is not a permission model. Measured before the fix: 0755
+// directory, 0644 files.
+{
+  const mode = (p) => (statSync(p).mode & 0o777).toString(8);
+  const dir = join(STATE, "agents");
+  check("the shared state directory is owner-only", mode(dir) === "700", mode(dir));
+  const bad = readdirSync(dir)
+    .map((f) => [f, mode(join(dir, f))])
+    .filter(([, m]) => m !== "600");
+  check(
+    "every shared state file is owner-only",
+    bad.length === 0,
+    bad.map(([f, m]) => `${f}=${m}`).join(" ") || "all 600"
+  );
+}
+
 await one.call("unlock", { app: "aom-fixture" });
 try {
   execSync(`osascript -e 'tell application "TextEdit" to quit'`);

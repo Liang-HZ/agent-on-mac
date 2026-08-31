@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { probeLocal, readSessionIdentity, composeAgent } from "./agent-identity.mjs";
+import { deriveSessionId, pruneClaims } from "./session-id.mjs";
 import {
   createTrace,
   defaultTraceDir,
@@ -390,18 +391,25 @@ const TOOLS = [
       "Mark an app as under agent control: a marching-ants overlay appears over its window" +
       " so the user can SEE it is being driven, the user's clicks on that window are" +
       " intercepted, and (by default) their keystrokes into it are suppressed. The user can" +
-      " press the corner chip to take manual control at any time — after that every desktop_*" +
-      " action on that app fails with \"takeover_by_user\" until they press it again (or you" +
-      " call desktop_lock to reclaim). Your own actions are never blocked by this: agent input" +
-      " is delivered straight to the process and bypasses the block. The user is never trapped:" +
-      " Esc, Cmd-Tab, Cmd-` and Cmd-Space always pass through, and the keyboard block only" +
-      " applies while the take-over button is actually visible. Lock before a long unattended" +
-      " task, unlock when done. Check the reply: \"keyboard\" reports whether the block is" +
-      " really in force, and \"overlayHidden\" says the app currently shows no window to cover.",
+      " press the corner chip — or the menu bar panel — to take manual control at any time." +
+      " After that every desktop_* action on that app fails with \"takeover_by_user\", and" +
+      " you cannot end that yourself: unlocking is refused and re-locking is refused, because" +
+      " both would cancel a pause a person deliberately asked for. Wait, say you are waiting," +
+      " and let them hand it back with 交还. Lock before a long task so the user is never" +
+      " surprised by a window moving on its own, and unlock when you are done." +
+      " One agent per app: locking an app another conversation already holds is refused.",
     inputSchema: {
       type: "object",
       properties: {
         ...TARGET_PROPS,
+        reclaim: {
+          type: "boolean",
+          description:
+            "Take control back after the user paused you with 接管. Refused without it," +
+            " because re-locking would silently cancel a pause the person deliberately" +
+            " asked for. Set it ONLY after they tell you in chat to carry on — never to" +
+            " get past the refusal on your own judgement.",
+        },
         keyboard: {
           type: "boolean",
           description: "Also suppress the user's keystrokes into the app (default true).",
@@ -575,9 +583,34 @@ function resolveRefs(params, results) {
 // 不需要任何约定就天然隔离。落盘副本让「agent 重启后还答得出跑到第几步」成立。
 // AGENT_ON_MAC_TRACE=off 整体关掉（连落盘一起）。
 
+// The session id must survive this PROCESS being restarted, because clients spawn
+// and reap MCP servers on demand — the sibling project measured one changing three
+// times inside a single multi-step task. `pid + timestamp` is precisely the broken
+// implementation its session-id.mjs was written to replace (see that file's header:
+// four separate incidents, from pid reuse to a desktop client that hides the real
+// client behind a throwaway launcher). It is ported here, so use it: without a
+// stable id a restarted helper cannot tell its own locks from a stranger's, and
+// "the user pressed 接管" would quietly stop being true after every reap.
+//
+// Probed at module load, not lazily: the id cannot be derived without the local
+// fingerprint, and everything downstream is keyed on the id.
+let LOCAL_ID_AT_START = null;
+try {
+  LOCAL_ID_AT_START = probeLocal();
+} catch {
+  LOCAL_ID_AT_START = null;
+}
 const SESSION_ID =
   process.env.AGENT_ON_MAC_SESSION ||
-  `${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "")}-${process.pid}`;
+  deriveSessionId({
+    identity: LOCAL_ID_AT_START,
+    anchor: Number.isInteger(LOCAL_ID_AT_START?.clientPid)
+      ? () => ({ pid: LOCAL_ID_AT_START.clientPid, hops: 0 })
+      : null,
+  });
+try {
+  pruneClaims(); // claim files accumulate on a long-lived machine; drop the dead ones
+} catch {}
 const TRACE_ON = String(process.env.AGENT_ON_MAC_TRACE || "").toLowerCase() !== "off";
 const trace = createTrace({
   sessionId: SESSION_ID,
@@ -773,7 +806,7 @@ function toContent(result) {
 // four from local evidence (parent process chain, cwd's git repo, the client's
 // own session records), so it is ported here rather than re-derived.
 let CLIENT_INFO = null;
-let LOCAL_ID = null;
+let LOCAL_ID = LOCAL_ID_AT_START;
 
 function announceIdentity() {
   try {
@@ -802,7 +835,13 @@ function announceIdentity() {
     conversationTitle: agent?.session || "",
     session: SESSION_ID,
     startedAt: new Date().toISOString(),
-  }).catch(() => {}); // labelling is a nicety; never fail a session over it
+  })
+    .then((r) => {
+      if (process.env.AGENT_ON_MAC_DEBUG_IDENTITY === "1") {
+        console.error("[identify]", JSON.stringify(r));
+      }
+    })
+    .catch(() => {}); // labelling is a nicety; never fail a session over it
 }
 
 // Reading session titles walks a few directories, and the handshake is on every

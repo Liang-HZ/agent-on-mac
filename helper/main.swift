@@ -105,9 +105,13 @@ final class RefRegistry {
     return ref
   }
 
-  func lookup(_ ref: String) -> (AXUIElement, pid_t)? {
+  /// Ref-addressed commands never go through resolveApp, so this is the other
+  /// half of the funnel — see enforceBoundaries. Throwing out of a lookup is what
+  /// makes the gate unbypassable rather than merely usually-applied.
+  func lookup(_ ref: String) throws -> (AXUIElement, pid_t)? {
     guard let el = map[ref], let pid = pidOf[ref] else { return nil }
-    noteAction(pid: pid)  // ref-addressed commands never go through resolveApp
+    noteAction(pid: pid)
+    try enforceBoundaries(pid: pid)
     return (el, pid)
   }
 }
@@ -327,6 +331,7 @@ func noteAction(pid: pid_t) {
 func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
   let app = try resolveAppUnrecorded(params)
   noteAction(pid: app.processIdentifier)  // every app-addressed command lands here
+  try enforceBoundaries(pid: app.processIdentifier)  // ...and so passes the gate
   return app
 }
 
@@ -365,7 +370,21 @@ struct HelperError: Error {
 // enumeration doesn't depend on which Space the USER happens to be looking at.
 func allAXWindows(_ axApp: AXUIElement) -> [AXUIElement] {
   var out: [AXUIElement] = []
+  // Take only things that are actually windows. AXFocusedWindow and AXMainWindow
+  // are NOT guaranteed to hold one: an app with no key window can answer both with
+  // an element whose role is AXApplication, and walking that yields the menu bar
+  // and a nested app element — an empty read for a window plainly full of
+  // controls. (Measured: every read on this machine returned emitted=0 the moment
+  // the fixture stopped being key, and `desktop_windows` listed one window titled
+  // with the process name and no frame. Nothing about that says "wrong element",
+  // which is what made it look like the accessibility grant had broken.)
   func add(_ w: AXUIElement) {
+    // Reject the one thing that is definitely not a window — the application
+    // element itself — rather than demanding exactly AXWindow. Sheets, drawers and
+    // dialogs are legitimately window-like and do come back through these
+    // attributes; a strict allow-list would silently drop them, which is the same
+    // class of bug in the other direction.
+    guard axString(w, kAXRoleAttribute as String) != (kAXApplicationRole as String) else { return }
     if !out.contains(where: { CFEqual($0, w) }) { out.append(w) }
   }
   for name in [kAXFocusedWindowAttribute as String, kAXMainWindowAttribute as String] {
@@ -441,7 +460,11 @@ func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
         throw HelperError("no window with title containing \"\(titleQ)\"; use `windows`")
       }
       roots = [found]
-    } else if let w = axAttr(axApp, kAXFocusedWindowAttribute as String) {
+    } else if let w = axAttr(axApp, kAXFocusedWindowAttribute as String),
+      axString((w as! AXUIElement), kAXRoleAttribute as String) != (kAXApplicationRole as String)
+    {
+      // Same trap as allAXWindows: AXFocusedWindow is not always a window. Taking
+      // it on faith made every read of an app with no key window come back empty.
       roots = [(w as! AXUIElement)]
     } else if let first = allWindows.first {
       roots = [first]
@@ -626,11 +649,9 @@ func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
 func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   guard let ref = params["ref"] as? String else { throw HelperError("missing ref") }
-  guard let (el, pid) = refs.lookup(ref) else {
+  guard let (el, pid) = try refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
-  try guardNotUserControlled(pid)
-  try guardNotOtherAgentsApp(pid)
   let forceMouse = (params["mouse"] as? Bool) == true || (params["button"] as? String) == "right"
   if !forceMouse {
     // an explicitly requested AX action is performed as-is (some elements handle
@@ -934,11 +955,9 @@ func hidMouse(
 func cmdSetValue(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   guard let ref = params["ref"] as? String else { throw HelperError("missing ref") }
-  guard let (el, refPid) = refs.lookup(ref) else {
+  guard let (el, refPid) = try refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
-  try guardNotUserControlled(refPid)
-  try guardNotOtherAgentsApp(refPid)
   // strings for text controls, numbers for sliders/steppers — pass through as-is
   let value: CFTypeRef
   if let s = params["value"] as? String {
@@ -976,8 +995,6 @@ func cmdType(_ params: [String: Any]) throws -> [String: Any] {
   guard let text = params["text"] as? String else { throw HelperError("missing text") }
   let app = try resolveApp(params)
   let pid = app.processIdentifier
-  try guardNotUserControlled(pid)
-  try guardNotOtherAgentsApp(pid)
   let src = CGEventSource(stateID: .combinedSessionState)
   // one event pair per grapheme cluster: text views take the whole string either way,
   // but key-equivalent-driven apps (Calculator-style) only honor one char per event
@@ -1042,8 +1059,6 @@ func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
   guard let combo = params["key"] as? String else { throw HelperError("missing key") }
   let app = try resolveApp(params)
   let pid = app.processIdentifier
-  try guardNotUserControlled(pid)
-  try guardNotOtherAgentsApp(pid)
   var flags: CGEventFlags = []
   var keyName = ""
   for part in combo.lowercased().split(separator: "+").map(String.init) {
@@ -1124,8 +1139,6 @@ func injectKey(code: CGKeyCode, flags: CGEventFlags, pid: pid_t, combo: String) 
 func cmdActivate(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
   // stealing focus back is exactly what a takeover is meant to prevent
-  try guardNotUserControlled(app.processIdentifier)
-  try guardNotOtherAgentsApp(app.processIdentifier)
   app.activate()
   return ["activated": app.localizedName ?? "?"]
 }
@@ -1136,8 +1149,6 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   if let existing = try? resolveApp(["app": name]) {
     if (params["activate"] as? Bool) == true {
       // same focus steal cmdActivate refuses during a takeover — refuse it here too
-      try guardNotUserControlled(existing.processIdentifier)
-      try guardNotOtherAgentsApp(existing.processIdentifier)
       existing.activate()
     }
     return ["app": appInfo(existing), "alreadyRunning": true]
@@ -1186,8 +1197,6 @@ func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
   }
   // the user took manual control precisely to stop the agent — quitting the app
   // out from under them is the worst thing that could still get through
-  try guardNotUserControlled(app.processIdentifier)
-  try guardNotOtherAgentsApp(app.processIdentifier)
   let ok = app.terminate()  // graceful terminate only — apps may prompt to save; never force
   return ["requested": ok, "app": appInfo(app)]
 }
@@ -1221,7 +1230,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
   var point: CGPoint
   var anchor: AXUIElement? = nil
   if let ref = params["ref"] as? String {
-    guard let (el, p) = refs.lookup(ref) else {
+    guard let (el, p) = try refs.lookup(ref) else {
       throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
     }
     pid = p
@@ -1247,8 +1256,6 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
       throw HelperError("no window to scroll; pass x/y or ref")
     }
   }
-  try guardNotUserControlled(pid)
-  try guardNotOtherAgentsApp(pid)
   let dy = (params["dy"] as? Int) ?? -5  // negative = scroll down (content up)
   let dx = (params["dx"] as? Int) ?? 0
 
@@ -1323,7 +1330,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   var refPid: pid_t? = nil
   func pointFrom(_ prefix: String) throws -> CGPoint {
     if let ref = params[prefix + "_ref"] as? String {
-      guard let (el, p) = refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
+      guard let (el, p) = try refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
       refPid = p
       guard let pos = axPoint(el, kAXPositionAttribute as String),
         let sz = axSize(el, kAXSizeAttribute as String)
@@ -1337,8 +1344,6 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   let from = try pointFrom("from")
   let to = try pointFrom("to")
   if params["app"] == nil, params["pid"] == nil, let p = refPid { pid = p }
-  try guardNotUserControlled(pid)
-  try guardNotOtherAgentsApp(pid)
   withOverlaySuppressed(pid) { hidMouse(at: from, pid: pid, dragTo: to) }
   try throwIfInterfered()
   return [
@@ -1448,8 +1453,6 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   }
   let point = CGPoint(x: x, y: y)
   let clicks = max(1, min((params["clicks"] as? Int) ?? 1, 3))
-  try guardNotUserControlled(app.processIdentifier)
-  try guardNotOtherAgentsApp(app.processIdentifier)
   withOverlaySuppressed(app.processIdentifier) {
     hidMouse(
       at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
@@ -2015,6 +2018,7 @@ final class OverlayManager: NSObject {
   func updateTap() {
     syncOrderTimer()  // same lifecycle: both run only while something is locked
     publishBlockSnapshot()
+    shared.persistLocks()  // survive this process being reaped — see persistLocks
     statusBar.refreshTitle()  // the badge is the at-a-glance answer; keep it true
     let wantTap = locks.values.contains { $0.blockKeyboard }
     if wantTap && tap == nil { installTap() }
@@ -2193,9 +2197,35 @@ func guardNotUserControlled(_ pid: pid_t) throws {
   if onMain({ overlays.isUserControlled(pid) }) {
     throw HelperError(
       "takeover_by_user: the user pressed 接管/Take over on this app (pid \(pid)); agent "
-        + "actions are paused. Poll desktop_lock_status until mode is \"agent\" again (the user "
-        + "pressed 交还/Give back), or call desktop_lock to reclaim control, then resume.")
+        + "actions are paused. This is a person deciding to drive, not an obstacle to route "
+        + "around: do not unlock, do not re-lock, and do not switch to another window to do "
+        + "the same work. Wait, and tell them you are waiting — they hand it back with 交还 "
+        + "on the window or in the menu bar panel. If they tell you IN CHAT to carry on, "
+        + "desktop_lock with reclaim:true is the one way back, and only then.")
   }
+}
+
+/// Commands that change something. Reads are deliberately excluded: refusing to
+/// let an agent LOOK at a window it does not control would leave it unable to
+/// find out what is going on, and looking harms nothing.
+let MUTATING_COMMANDS: Set<String> = [
+  "click", "click_at", "set_value", "type", "key", "scroll", "drag", "open", "quit",
+  "activate",
+]
+
+/// The single funnel every command's target passes through.
+///
+/// The guards used to hang off each command function, one call at a time. That
+/// works exactly until someone adds a command and forgets — and the thing they
+/// forget is a promise made to the person at the keyboard. The sibling project
+/// learned this one the hard way and wrote the rule down: hang the gate on target
+/// RESOLUTION, not on tool names, so nothing can reach a target without passing
+/// it. Here every command resolves its target through `resolveApp` or
+/// `refs.lookup`, so both call this and there is no third road.
+func enforceBoundaries(pid: pid_t) throws {
+  guard MUTATING_COMMANDS.contains(currentCommand) else { return }
+  try guardNotUserControlled(pid)
+  try guardNotOtherAgentsApp(pid)
 }
 
 /// Hide a locked app's overlay across an agent HID op so the click does not land
@@ -2257,13 +2287,38 @@ struct AgentIdentity {
 
 var identity = AgentIdentity()
 
-func agentsDir() -> URL {
+/// Resolved and permission-checked ONCE. This is on the hot path — the state
+/// files, the claims, the inbox and the owner file all derive their paths from
+/// it, several times a tick — so doing filesystem work here charges every one of
+/// those. Making it per-call cost the panel its election and the overlays their
+/// windows: main was busy enough with mkdir/chmod syscalls that four helpers each
+/// decided they were the panel owner. Compute the path, secure it once, remember.
+let agentsDirURL: URL = {
   let base = ProcessInfo.processInfo.environment["AGENT_ON_MAC_STATE_DIR"].map {
     URL(fileURLWithPath: $0)
   } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agent-on-mac")
   let dir = base.appendingPathComponent("agents")
-  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  // Owner-only, explicitly. What lives here is a running account of which apps
+  // agents are driving, in which conversation, and titled with what the user is
+  // working on — plus a command inbox that can drop a lock or flip a takeover.
+  // Under the default home it happens to be shielded by the parent's 0700, but
+  // AGENT_ON_MAC_STATE_DIR can point anywhere, and inheriting whatever a shared
+  // parent allows is not a permission model. (The sibling project sets 0700/0600
+  // for the same reason.)
+  try? FileManager.default.createDirectory(
+    at: dir, withIntermediateDirectories: true,
+    attributes: [.posixPermissions: 0o700])
+  try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
   return dir
+}()
+
+func agentsDir() -> URL { agentsDirURL }
+
+/// Write owner-only. `Data.write(to:)` obeys the umask (0644 on a default macOS
+/// account), so the mode has to be set rather than assumed.
+func writePrivate(_ data: Data, to url: URL) {
+  try? data.write(to: url)
+  try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
 }
 
 /// A managed window as seen from outside this process.
@@ -2346,8 +2401,10 @@ final class SharedState {
     lastPayload = text
     lastFile = target
     let tmp = target.appendingPathExtension("tmp")
-    try? data.write(to: tmp)
+    writePrivate(data, to: tmp)
     _ = try? FileManager.default.replaceItemAt(target, withItemAt: tmp)  // atomic
+    try? FileManager.default.setAttributes(
+      [.posixPermissions: 0o600], ofItemAtPath: target.path)
   }
 
   private func entryDict(pid: pid_t, name: String, state: String, keyboard: Bool) -> [String: Any] {
@@ -2399,9 +2456,12 @@ final class SharedState {
     if claimed.contains(pid) { return nil }
     let path = claimFile(pid).path
     for _ in 0..<2 {
-      let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+      let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
       if fd >= 0 {
-        let line = "\(identity.session.isEmpty ? "?" : identity.session)\n\(ProcessInfo.processInfo.processIdentifier)\n"
+        let line =
+          "\(identity.session.isEmpty ? "?" : identity.session)\n"
+          + "\(ProcessInfo.processInfo.processIdentifier)\n"
+          + "\(Int(Date().timeIntervalSince1970))\n"
         _ = line.withCString { write(fd, $0, strlen($0)) }
         close(fd)
         claimed.insert(pid)
@@ -2416,7 +2476,16 @@ final class SharedState {
       let parts = text.split(separator: "\n")
       let ownerSession = parts.first.map(String.init) ?? "?"
       let ownerPid = parts.count > 1 ? pid_t(parts[1]) ?? -1 : -1
-      if ownerPid > 0,
+      let writtenAt = parts.count > 2 ? Double(parts[2]) ?? 0 : 0
+      // Liveness alone is not enough to keep a claim standing. A helper killed
+      // outright leaves its file behind, and pids get reused — if the number is
+      // handed to another *application*, the check below says "still alive" and
+      // the app becomes permanently unlockable with nothing the user can press to
+      // fix it. An age cap turns that from a wedge into a delay. (Reuse by a
+      // non-application already self-heals: NSRunningApplication does not know
+      // those pids, so the claim reads as stale.)
+      let tooOld = writtenAt > 0 && Date().timeIntervalSince1970 - writtenAt > 12 * 3600
+      if ownerPid > 0, !tooOld,
         !(NSRunningApplication(processIdentifier: ownerPid)?.isTerminated ?? true)
       {
         return ownerSession
@@ -2424,6 +2493,115 @@ final class SharedState {
       try? FileManager.default.removeItem(at: claimFile(pid))  // stale, retry
     }
     return nil
+  }
+
+  // ---- custody that outlives this process ----
+  //
+  // The helper dies with the MCP server, and clients reap idle servers routinely —
+  // the sibling project measured a session id changing three times inside ONE
+  // multi-step task. Everything above lives in memory, so without this the user's
+  // 接管 evaporates on the next reap: the overlay and the button vanish, the guard
+  // stops refusing, and the agent resumes driving an app the user was told was
+  // paused. Measured before this existed: the agent typed into that very app.
+  //
+  // A pause the user cannot see and did not revoke must not lapse because of an
+  // implementation detail they never agreed to.
+  private var locksFile: URL {
+    agentsDir().appendingPathComponent("\(safeSession).locks.json")
+  }
+
+  /// Set once the restore has been attempted. Until then persisting is forbidden:
+  /// the helper starts with zero locks, so ANY write before the reclaim would
+  /// record "holding nothing" over the very file that says what we were holding.
+  /// That is how the first version of this lost the state it existed to keep —
+  /// the file was deleted moments before the restore went looking for it.
+  /// Read before you write; the ordering must be an invariant, not a hope.
+  private var restoreAttempted = false
+
+  func persistLocks() {
+    guard !identity.session.isEmpty, restoreAttempted else { return }
+    let rows = overlays.locks.values.map { l -> [String: Any] in
+      var d: [String: Any] = [
+        "pid": l.pid, "name": l.name, "mode": l.mode.rawValue, "keyboard": l.blockKeyboard,
+      ]
+      if let b = NSRunningApplication(processIdentifier: l.pid)?.bundleIdentifier {
+        d["bundleId"] = b
+      }
+      return d
+    }
+    if rows.isEmpty {
+      try? FileManager.default.removeItem(at: locksFile)
+      return
+    }
+    let payload: [String: Any] = [
+      "at": ISO8601DateFormatter().string(from: Date()), "locks": rows,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    writePrivate(data, to: locksFile)
+  }
+
+  /// Put back what this session was holding before it was restarted. Three things
+  /// have to be true for an entry to come back, and each rules out a way this
+  /// could go wrong:
+  ///   - the file is recent — yesterday's locks must not re-cover today's windows
+  ///   - the pid still belongs to the SAME app (pids get reused; re-locking a
+  ///     stranger's window because it inherited a number would be indefensible)
+  ///   - custody is still available — if another agent took the app while we were
+  ///     gone, it is theirs now, and we do not take it back behind their back
+  /// Why the last restore did what it did. Silent skips here are indistinguishable
+  /// from "nothing to restore", and the difference is the whole feature.
+  private(set) var restoreReport: [String] = []
+
+  func restoreLocks() {
+    restoreReport = []
+    guard !identity.session.isEmpty else {
+      restoreReport.append("no session id yet")
+      return
+    }
+    defer { restoreAttempted = true }  // unblocks persisting; see restoreAttempted
+    guard let data = try? Data(contentsOf: locksFile) else {
+      restoreReport.append("no locks file at \(locksFile.lastPathComponent)")
+      return
+    }
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+      restoreReport.append("locks file unreadable")
+      return
+    }
+    if let at = (obj["at"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) }),
+      Date().timeIntervalSince(at) > 1800
+    {
+      try? FileManager.default.removeItem(at: locksFile)
+      return
+    }
+    for row in (obj["locks"] as? [[String: Any]]) ?? [] {
+      guard let pidNum = row["pid"] as? Int, let name = row["name"] as? String else { continue }
+      let pid = pid_t(pidNum)
+      guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+        restoreReport.append("\(name): process \(pidNum) is gone")
+        continue
+      }
+      let sameApp =
+        (row["bundleId"] as? String).map { $0 == app.bundleIdentifier } ?? (app.localizedName == name)
+      guard sameApp else {
+        restoreReport.append(
+          "\(name): pid \(pidNum) is now \(app.localizedName ?? "?") — reused, not ours")
+        continue
+      }
+      if let holder = claimApp(pid) {
+        restoreReport.append("\(name): another agent took custody (\(holder))")
+        continue
+      }
+      restoreReport.append("\(name): restored as \(row["mode"] as? String ?? "agent")")
+      _ = overlays.lock(
+        pid: pid, name: name, blockKeyboard: (row["keyboard"] as? Bool) ?? true)
+      // The takeover is the whole reason this exists: restoring the lock but not
+      // the pause would hand control straight back to the agent.
+      if (row["mode"] as? String) == "user", let l = overlays.locks[pid] {
+        l.mode = .user
+        overlays.applyVisibility(l)
+      }
+    }
+    overlays.updateTap()
   }
 
   func releaseApp(_ pid: pid_t) {
@@ -2534,7 +2712,7 @@ final class SharedState {
       "agent": identity.agent,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-    try? data.write(to: ownerFile)
+    writePrivate(data, to: ownerFile)
   }
 
   // ---- inbox: acting on a window another helper owns ----
@@ -2552,7 +2730,7 @@ final class SharedState {
       fh.write(text.data(using: .utf8)!)
       try? fh.close()
     } else {
-      try? text.data(using: .utf8)!.write(to: file)
+      writePrivate(text.data(using: .utf8)!, to: file)
     }
   }
 
@@ -2562,6 +2740,10 @@ final class SharedState {
       let text = try? String(contentsOf: inboxFile, encoding: .utf8)
     else { return }
     try? fm.removeItem(at: inboxFile)
+    // A few short commands is all this ever legitimately carries; read no more
+    // than that so a runaway or malformed writer cannot pull an arbitrary amount
+    // of data onto the run loop the overlays share.
+    guard text.utf8.count <= 64 * 1024 else { return }
     for line in text.split(separator: "\n") {
       guard let data = line.data(using: .utf8),
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -2596,8 +2778,16 @@ func cmdIdentify(_ params: [String: Any]) -> [String: Any] {
   if let s = params["startedAt"] as? String, let d = ISO8601DateFormatter().date(from: s) {
     identity.startedAt = d
   }
-  onMain { shared.publish() }
-  return ["agent": identity.agent, "session": identity.session]
+  // Only now do we know which session's belongings are ours to reclaim.
+  onMain {
+    shared.restoreLocks()
+    shared.publish()
+  }
+  return [
+    "agent": identity.agent, "session": identity.session,
+    "restored": onMain { overlays.locks.count },
+    "restoreReport": onMain { shared.restoreReport },
+  ]
 }
 
 func cmdSetLabel(_ params: [String: Any]) throws -> [String: Any] {
@@ -2934,6 +3124,22 @@ func cmdLock(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   let app = try resolveApp(params)
   let pid = app.processIdentifier
+  // A human takeover is not the agent's to cancel. Re-locking used to reset the
+  // mode to .agent — "re-asserting a lock reclaims control" — so the single most
+  // natural thing for a blocked agent to try silently undid the pause the user had
+  // just asked for. Measured: 接管 → desktop_lock → mode back to agent → typing
+  // landed, with nothing on screen saying the pause had ended.
+  //
+  // The way back exists, but it has to be deliberate and it belongs to the user's
+  // decision, not the agent's frustration: reclaim:true, documented as "only after
+  // the user tells you to carry on".
+  if onMain({ overlays.isUserControlled(pid) }), (params["reclaim"] as? Bool) != true {
+    throw HelperError(
+      "takeover_by_user: the user is driving \(app.localizedName ?? "this app") right now "
+        + "(they pressed 接管/Take over). Re-locking would cancel that, so it is refused. "
+        + "Wait and tell them you are waiting; they hand control back with 交还. Only if "
+        + "they tell you in chat to carry on, call desktop_lock again with reclaim:true.")
+  }
   // One custodian per app. Re-locking our own is idempotent; taking an app a
   // different agent already holds is refused, because the alternative is two sets
   // of overlays on one window and a 接管 button that pauses only one of the two
@@ -2973,6 +3179,21 @@ func cmdLock(_ params: [String: Any]) throws -> [String: Any] {
   return out
 }
 
+/// Removing the lock while the user is driving would erase the scrim, the 接管
+/// button and the guard in one go — the pause would simply cease to exist, with
+/// nothing on screen to say so. Measured before this check: unlock → type → the
+/// keystroke landed in the app the user had paused. So the marker is not the
+/// agent's to remove while a person is holding the app.
+func refuseUnlockDuringTakeover(_ pid: pid_t) throws {
+  guard onMain({ overlays.isUserControlled(pid) }) else { return }
+  let name = onMain { overlays.locks[pid]?.name } ?? "that app"
+  throw HelperError(
+    "takeover_by_user: the user is driving \(name) right now, so releasing it is refused — "
+      + "unlocking would take away the very marker and button they are using. Leave it in "
+      + "place and wait; they hand control back with 交还, and they can release it "
+      + "themselves from the menu bar panel.")
+}
+
 func cmdUnlock(_ params: [String: Any]) throws -> [String: Any] {
   // With no target, resolveApp falls back to the FRONTMOST app — which after a
   // micro-activation is the user's app, not the locked one. Unlocking that
@@ -2988,12 +3209,14 @@ func cmdUnlock(_ params: [String: Any]) throws -> [String: Any] {
             + "name the one to unlock explicitly")
     }
     let name = onMain { overlays.locks[only]?.name } ?? "?"
+    try refuseUnlockDuringTakeover(only)
     onMain { overlays.unlock(only) }
     return ["unlocked": ["pid": only, "name": name]]
   }
   let app = try resolveApp(params)
   let pid = app.processIdentifier
   let wasLocked = onMain { overlays.locks[pid] != nil }
+  try refuseUnlockDuringTakeover(pid)
   onMain { overlays.unlock(pid) }
   return ["unlocked": appInfo(app), "wasLocked": wasLocked]
 }
