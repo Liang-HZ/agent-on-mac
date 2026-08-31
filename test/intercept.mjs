@@ -23,6 +23,15 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
     stdio: "inherit",
   });
 }
+// 同 focus：起 fixture 之前记，之后就被它自己抢走了
+const userApp = (() => {
+  try {
+    return frontmostName();
+  } catch {
+    return "Finder";
+  }
+})();
+
 try {
   execSync("pkill -f aom-fixture");
 } catch {}
@@ -148,6 +157,12 @@ check(
   !leftover.some((n) => /正在操作/.test(n.value || n.name || n.text || "")),
   JSON.stringify(leftover.map((n) => n.value || n.name || n.text)).slice(0, 160)
 );
+
+// 收工把前台还给用户。这套必须占前台才测得成，但"必须占"不等于"占完就扔在那儿"——
+// 让人跑完测试之后还得自己切回去，是最容易积累的那种烦躁。
+try {
+  execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+} catch {}
 
 fixture.kill();
 c.kill();

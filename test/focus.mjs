@@ -15,6 +15,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, machineIdle,
+  frontmostName,
 } from "./lib/client.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
@@ -24,6 +25,15 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
     stdio: "inherit",
   });
 }
+// 在动任何东西之前记下你待在哪儿：fixture 一起来就会自己抢前台，那之后再问就晚了。
+const realFront = (() => {
+  try {
+    return frontmostName();
+  } catch {
+    return "Finder";
+  }
+})();
+
 try {
   execSync("pkill -f aom-fixture");
 } catch {}
@@ -55,6 +65,8 @@ const holdStatus = async () =>
 
 // regular 模式的 fixture 启动时会自己上前台（它得能上前台，这套才测得成），
 // 所以先把"用户在用的应用"显式摆好，再开始。Finder 一定在跑，且切它没有副作用。
+//
+// 收工还给 realFront —— 那是在起 fixture 之前记下的、你真正待着的地方。
 const userApp = "Finder";
 execSync(`osascript -e 'tell application "Finder" to activate' 2>/dev/null || true`);
 await sleep(1200);
@@ -156,6 +168,12 @@ check(
   await isFixtureFront(),
   `frontmost = ${await front()}`
 );
+
+// 收工把前台还给用户。这套必须占前台才测得成，但"必须占"不等于"占完就扔在那儿"——
+// 让人跑完测试之后还得自己切回去，是最容易积累的那种烦躁。
+try {
+  execSync(`osascript -e 'tell application "${realFront}" to activate' 2>/dev/null || true`);
+} catch {}
 
 fixture.kill();
 c.kill();

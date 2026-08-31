@@ -91,6 +91,49 @@ if (pad) {
   }
 }
 
+// ─────────────────────────────────────────────────────────────────────────
+// 点击只是鼠标的一半。拖拽和滚轮如果还借焦点，"后台鼠标"这个说法就是半句真话——
+// 而半句真话在这个项目里比没做更糟。
+const before2 = await frontmost();
+if (pad) {
+  const [x, y, w, h] = pad.frame;
+  const drag = await c
+    .tool("desktop_pointer", {
+      ...APP,
+      op: "drag",
+      from_x: x + 20,
+      from_y: y + 20,
+      to_x: x + w - 20,
+      to_y: y + h - 20,
+    })
+    .catch((e) => ({ error: String(e.message) }));
+  await sleep(500);
+  check(
+    "拖拽也走后台通道，不借焦点",
+    drag.method === "event_record" && drag.activated === false,
+    JSON.stringify(drag).slice(0, 180)
+  );
+  check(
+    "拖拽真的落进了应用（自绘板报出了终点坐标）",
+    /drag-up:/.test(await status()),
+    await status()
+  );
+}
+
+const scroll = await c
+  .tool("desktop_pointer", { ...APP, op: "scroll", ref: pad?.ref, dy: -3 })
+  .catch((e) => ({ error: String(e.message) }));
+check(
+  "滚轮不借焦点（走 AX 滚动条或事件记录，就是不走微激活）",
+  scroll.method !== "hid_activated",
+  JSON.stringify(scroll).slice(0, 180)
+);
+check(
+  "整段鼠标操作下来，用户的前台一次都没被动过",
+  (await frontmost()) === before2,
+  `${before2} -> ${await frontmost()}`
+);
+
 fixture.kill();
 c.kill();
 console.log(failures() ? `\n${failures()} failed` : `\nall passed${skips() ? `, ${skips()} skipped` : ""}`);

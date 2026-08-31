@@ -48,7 +48,7 @@ if [ "$BG_ONLY" = "1" ]; then
 else
   SUITES="$BG_SUITES $FG_SUITES"
   # Say it before it happens, not after the user has already lost their typing.
-  echo "full run: $FG_SUITES will take over the foreground for roughly 40 seconds."
+  echo "full run: $FG_SUITES will take over the foreground for roughly two minutes."
   echo "Use ./scripts/test.sh --bg (npm run test:bg) if you need to keep working."
   # Suites read this to decide whether an assertion that requires the front may
   # run or must skip — see continuity's overlay check.

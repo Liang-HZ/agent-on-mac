@@ -242,19 +242,19 @@ func capability(_ el: AXUIElement, role: String) -> NodeCapability {
 // whether it arrives. If it does not, every caller falls back to the HID path and
 // is told which path ran.
 
-private let RECORD_WINDOW_RELATIVE_X = 0x20  // CGFloat, from the window's left edge
-private let RECORD_WINDOW_RELATIVE_Y = 0x28  // CGFloat, from the window's TOP edge
-private let RECORD_WINDOW_ID = 0x3c  // UInt32
+let RECORD_WINDOW_RELATIVE_X = 0x20  // CGFloat, from the window's left edge
+let RECORD_WINDOW_RELATIVE_Y = 0x28  // CGFloat, from the window's TOP edge
+let RECORD_WINDOW_ID = 0x3c  // UInt32
 
-private typealias RecordPtrFn = @convention(c) (CGEvent) -> UnsafeMutableRawPointer?
-private typealias WindowOwnerFn = @convention(c) (UInt32, UnsafeMutableRawPointer) -> CGError
-private typealias PostRecordFn = @convention(c) (UnsafeRawPointer, UnsafeRawPointer) -> CGError
-private typealias MainConnectionFn = @convention(c) () -> Int32
+typealias RecordPtrFn = @convention(c) (CGEvent) -> UnsafeMutableRawPointer?
+typealias WindowOwnerFn = @convention(c) (UInt32, UnsafeMutableRawPointer) -> CGError
+typealias PostRecordFn = @convention(c) (UnsafeRawPointer, UnsafeRawPointer) -> CGError
+typealias MainConnectionFn = @convention(c) () -> Int32
 
 /// The four SkyLight entry points this path needs, resolved by name at runtime so
 /// a system that no longer exports them degrades to "unavailable" instead of
 /// failing to launch.
-private struct SkyLightPost {
+struct SkyLightPost {
   let recordPointer: RecordPtrFn
   let windowOwner: WindowOwnerFn
   let postRecord: PostRecordFn
@@ -296,13 +296,23 @@ func postMouseToWindow(
     let record = sky.recordPointer(event)
   else { return false }
   event.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
+  writeRecordRouting(record, point: point, window: window, windowOrigin: windowOrigin)
+  return withUnsafeBytes(of: &psn) { sky.postRecord($0.baseAddress!, record) } == .success
+}
+
+/// 路由字段只写这一处：点击、拖拽、滚轮共用同一份定义。两份拷贝迟早会走形，而走形的
+/// 那一半会变成"看起来投出去了、其实没人收到"。
+func writeRecordRouting(
+  _ record: UnsafeMutableRawPointer, point: CGPoint, window: CGWindowID, windowOrigin: CGPoint
+) {
   record.advanced(by: RECORD_WINDOW_RELATIVE_X).assumingMemoryBound(to: CGFloat.self)
     .pointee = point.x - windowOrigin.x
   record.advanced(by: RECORD_WINDOW_RELATIVE_Y).assumingMemoryBound(to: CGFloat.self)
     .pointee = point.y - windowOrigin.y
   record.advanced(by: RECORD_WINDOW_ID).assumingMemoryBound(to: UInt32.self).pointee = window
-  return withUnsafeBytes(of: &psn) { sky.postRecord($0.baseAddress!, record) } == .success
 }
+
+
 
 /// A full click (down + up) delivered to one window in the background.
 func backgroundClick(
@@ -324,6 +334,45 @@ func backgroundClick(
     if i < clicks { usleep(40_000) }
   }
   return true
+}
+
+/// 一次完整的拖拽：按下、若干步移动、抬起。中间的移动步不是装饰——很多控件只在
+/// 收到 dragged 事件时才更新，一步到位的拖拽在它们眼里等于"按下然后瞬移"。
+func backgroundDrag(
+  from: CGPoint, to: CGPoint, window: CGWindowID, windowOrigin: CGPoint, steps: Int = 8
+) -> Bool {
+  guard
+    postMouseToWindow(
+      type: .leftMouseDown, at: from, window: window, windowOrigin: windowOrigin)
+  else { return false }
+  for i in 1...max(1, steps) {
+    let t = CGFloat(i) / CGFloat(max(1, steps))
+    let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+    _ = postMouseToWindow(
+      type: .leftMouseDragged, at: p, window: window, windowOrigin: windowOrigin)
+    usleep(12_000)
+  }
+  return postMouseToWindow(
+    type: .leftMouseUp, at: to, window: window, windowOrigin: windowOrigin)
+}
+
+/// 滚轮同理：事件记录里的路由字段和鼠标事件是同一批，只是事件类型不同。
+func backgroundScroll(
+  at point: CGPoint, window: CGWindowID, windowOrigin: CGPoint, dx: Int, dy: Int
+) -> Bool {
+  guard let sky = SkyLightPost.shared else { return false }
+  var psn: (UInt32, UInt32) = (0, 0)
+  let ownerErr = withUnsafeMutableBytes(of: &psn) { sky.windowOwner(window, $0.baseAddress!) }
+  guard ownerErr == .success, psn != (0, 0) else { return false }
+  guard
+    let event = CGEvent(
+      scrollWheelEvent2Source: CGEventSource(stateID: .hidSystemState), units: .line,
+      wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0),
+    let record = sky.recordPointer(event)
+  else { return false }
+  event.location = point
+  writeRecordRouting(record, point: point, window: window, windowOrigin: windowOrigin)
+  return withUnsafeBytes(of: &psn) { sky.postRecord($0.baseAddress!, record) } == .success
 }
 
 // MARK: - is this path real on THIS machine?
@@ -2728,7 +2777,19 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
 
-  // no scrollbar in the AX tree — real wheel event via micro-activation + HID
+  // AX 里没有滚动条 —— 先试事件记录，不行再借焦点
+  if BackgroundPointer.status().available,
+    let el = anchor ?? elementAtScreenPoint(point, pid: pid), let win = ancestorWindow(el),
+    let wf = elementFrame(win), let wid = axWindowID(win), wf.contains(point)
+  {
+    if backgroundScroll(
+      at: point, window: wid, windowOrigin: wf.origin, dx: Int(dx), dy: Int(dy))
+    {
+      return ["method": "event_record", "at": [Int(point.x), Int(point.y)], "activated": false]
+    }
+  }
+
+  // 事件记录也不成 — real wheel event via micro-activation + HID
   withOverlaySuppressed(pid) {
     withActivation(pid) {
       let savedCursor = CGEvent(source: nil)?.location
@@ -2773,6 +2834,23 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   let from = try pointFrom("from")
   let to = try pointFrom("to")
   if params["app"] == nil, params["pid"] == nil, let p = refPid { pid = p }
+
+  // 拖拽和点击是同一件事的两半，没有理由一半后台一半抢焦点。条件是两端落在**同一个
+  // 窗口**里：事件记录是按窗口寻址的，跨窗口的拖拽（把东西拖到另一个应用里）没法用
+  // 这条路表达，那种情况老老实实回落。
+  if BackgroundPointer.status().available,
+    let el = elementAtScreenPoint(from, pid: pid), let win = ancestorWindow(el),
+    let wf = elementFrame(win), let wid = axWindowID(win),
+    wf.contains(from), wf.contains(to)
+  {
+    if backgroundDrag(from: from, to: to, window: wid, windowOrigin: wf.origin) {
+      return [
+        "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
+        "method": "event_record", "activated": false, "window": Int(wid),
+      ]
+    }
+  }
+
   withOverlaySuppressed(pid) { hidMouse(at: from, pid: pid, dragTo: to) }
   try throwIfInterfered()
   return [
