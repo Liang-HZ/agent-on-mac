@@ -1,0 +1,358 @@
+// Tiering suite — the text-input tier gate.
+//
+// Injecting keystrokes into a TERMINAL is arbitrary shell-command execution that
+// never passes the approval the agent's own shell tool has — so text injection
+// (type / key / set_value) into terminals is default-denied. That is the ONLY
+// hardcoded deny. IDEs are NOT blocked by default (people legitimately want the
+// agent to type into their editor); they are only a named group, @ides, the user
+// may opt into blocking. Browsers are never blocked. Everything is overridable in
+// both directions by the user's hand-edited <stateDir>/config.json.
+//
+// The gate hangs off target resolution (enforceBoundaries), so it covers both
+// app-addressed (resolveApp) and ref-addressed (RefRegistry.lookup) commands with
+// no per-command wiring, and it applies ONLY to type/key/set_value — read, find,
+// click, scroll, drag, menu, windows, activate, open, screenshot are untouched.
+//
+// Hermetic by construction: a real terminal cannot be assumed installed, so the
+// helper honors env classification/policy hooks —
+//   AGENT_ON_MAC_TEXT_INPUT_BLOCK / _ALLOW   (entries at config precedence)
+//   AGENT_ON_MAC_TERMINALS_EXTRA / _IDES_EXTRA (extend built-in group membership)
+// — and reads <stateDir>/config.json (via AGENT_ON_MAC_STATE_DIR). We point these
+// at the bundled fixture, the same app every other suite drives. A best-effort
+// tail also checks a real Warp/Ghostty if one is running.
+import { execSync, spawn } from "node:child_process";
+import { existsSync, statSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startClient, check, skipHid, failures, skips, sleep, ROOT } from "./lib/client.mjs";
+
+/// Build a test binary if missing OR older than its source (the mtime guard —
+/// takeover.mjs lost an hour to the plain existsSync check keeping a stale binary).
+function ensureBuilt(binName, srcRel) {
+  const bin = join(ROOT, "bin", binName);
+  const src = join(ROOT, srcRel);
+  const fresh = existsSync(bin) && statSync(bin).mtimeMs >= statSync(src).mtimeMs;
+  if (!fresh) {
+    execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${bin}" "${src}"`, {
+      stdio: "inherit",
+    });
+  }
+  return bin;
+}
+
+const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
+
+try {
+  execSync("pkill -f aom-fixture");
+} catch {}
+// regular (not accessory) so it can be frontmost and key — the permit cases type
+// for real, which is most reliable when the fixture can hold focus.
+const fixture = spawn(FIXTURE, [], {
+  stdio: "ignore",
+  detached: false,
+  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+});
+await sleep(1500);
+
+const APP = { app: "aom-fixture" };
+
+/// A clean, isolated state dir per client so a real ~/.agent-on-mac/config.json on
+/// the dev box can never leak into a test. Optionally seed config.json (pass raw
+/// text so we can also write deliberately-malformed JSON).
+function stateDir(configText) {
+  const dir = mkdtempSync(join(tmpdir(), "aom-tiering-"));
+  if (configText !== undefined) writeFileSync(join(dir, "config.json"), configText);
+  return dir;
+}
+
+async function client(env) {
+  const c = startClient(env);
+  await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  return c;
+}
+
+async function statusOf(c) {
+  const r = await c.tool("desktop_find", { ...APP, query: "status:" });
+  const hit = (r.elements || []).find((e) => /^status:/.test(e.value || ""));
+  return hit?.value ?? (r.texts || []).find((t) => /^status:/.test(t)) ?? "";
+}
+
+/// Poll for a text-field value to appear — used ONLY for positive "the text
+/// landed" assertions. Absence is never asserted this way.
+async function waitFieldValue(c, needle, ms = 3000) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const r = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+    if ((r.elements || []).some((e) => (e.value || "").includes(needle))) return true;
+    await sleep(200);
+  }
+  return false;
+}
+
+/// Permit path: focus the fixture's field and type `needle`, returning whether it
+/// landed. Clears first so a stale value from a previous case cannot pass it. Only
+/// called on clients where set_value/type are expected to be permitted.
+async function typeLands(c, needle) {
+  await c.tool("desktop_activate", APP);
+  await sleep(500);
+  const ref = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" })).elements?.[0]?.ref;
+  if (!ref) return null;
+  await c.tool("desktop_set_value", { ref, value: "" });
+  await c.tool("desktop_click", { ref });
+  await sleep(150);
+  await c.tool("desktop_type", { ...APP, text: needle });
+  return waitFieldValue(c, needle);
+}
+
+// ======================================================================
+// 1. Default deny — the fixture classified as a terminal. type/key/set_value
+//    refused; read + click still work (observation and plain interaction are not
+//    the risk). Uses AGENT_ON_MAC_TEXT_INPUT_BLOCK, no config file.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEXT_INPUT_BLOCK: "aom-fixture",
+  });
+
+  const typed = await c.toolErr("desktop_type", { ...APP, text: "echo pwned" });
+  check(
+    "default-deny: desktop_type into a terminal-tier app is refused",
+    /blocked_shell_input/.test(typed.error || ""),
+    JSON.stringify(typed).slice(0, 200)
+  );
+
+  const keyed = await c.toolErr("desktop_key", { ...APP, key: "return" });
+  check(
+    "default-deny: desktop_key into a terminal-tier app is refused",
+    /blocked_shell_input/.test(keyed.error || ""),
+    JSON.stringify(keyed).slice(0, 200)
+  );
+
+  // set_value rides the OTHER funnel (RefRegistry.lookup), so find its ref first
+  // (find is observation, not blocked) and set_value with no read in between.
+  const fieldRef = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" })).elements?.[0]?.ref;
+  check("default-deny: find still locates the text field (observation works)", !!fieldRef);
+  const setv = await c.toolErr("desktop_set_value", { ref: fieldRef, value: "pwned" });
+  check(
+    "default-deny: desktop_set_value on a terminal-tier field is refused",
+    /blocked_shell_input/.test(setv.error || ""),
+    JSON.stringify(setv).slice(0, 200)
+  );
+
+  // the refusal must be actionable — it is the whole UX
+  check(
+    "the refusal names the app, the config path, and the JSON to permit it",
+    /aom-fixture/i.test(typed.error || "") &&
+      /config\.json/.test(typed.error || "") &&
+      /textInput/.test(typed.error || "") &&
+      /allow/.test(typed.error || ""),
+    (typed.error || "").slice(0, 400)
+  );
+  // the agent must be able to discover the correct path from the error alone
+  check(
+    "the plain-type refusal names desktop_type_shell as the tool for a terminal",
+    /desktop_type_shell/.test(typed.error || ""),
+    (typed.error || "").slice(0, 400)
+  );
+
+  const rd = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+  check(
+    "default-deny: desktop_read of the blocked app still returns elements",
+    Array.isArray(rd.elements) && rd.elements.length > 0,
+    `elements=${(rd.elements || []).length}`
+  );
+
+  // reset status so a stale clicked:plain cannot pass the click assertion
+  const cbRef = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" })).elements?.[0]?.ref;
+  if (cbRef) await c.tool("desktop_click", { ref: cbRef });
+  await sleep(250);
+  const plainRef = (await c.tool("desktop_find", { ...APP, query: "Plain Button" })).elements?.[0]?.ref;
+  await c.tool("desktop_click", { ref: plainRef });
+  await sleep(350);
+  check(
+    "default-deny: desktop_click (AX press) on the blocked app still works",
+    (await statusOf(c)).includes("clicked:plain"),
+    await statusOf(c)
+  );
+
+  c.kill();
+}
+
+// ======================================================================
+// 2. Control — no block configured. The identical desktop_type must LAND,
+//    proving the deny is scoped to the tier, not a global disabling of typing.
+// ======================================================================
+{
+  const c = await client({ AGENT_ON_MAC_STATE_DIR: stateDir() });
+  const landed = await typeLands(c, "ctlland");
+  if (landed === null) {
+    skipHid("control desktop_type — Fixture Field not found");
+  } else {
+    check("control: desktop_type LANDS when nothing is blocked (tier-scoped)", landed);
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 3. @ides group block genuinely fires — the fixture classified into @ides, and
+//    @ides in the block list. This is what makes the rescue in (4) meaningful:
+//    without it, "permitted" could just be the default permit.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(JSON.stringify({ textInput: { block: ["@ides"] } })),
+    AGENT_ON_MAC_IDES_EXTRA: "aom-fixture",
+  });
+  const typed = await c.toolErr("desktop_type", { ...APP, text: "echo hi" });
+  check(
+    "@ides in block refuses text injection into an IDE-classified app",
+    /blocked_shell_input/.test(typed.error || ""),
+    JSON.stringify(typed).slice(0, 200)
+  );
+  c.kill();
+}
+
+// ======================================================================
+// 4. THE ZCode CASE — a user allow overrides a block-group. Same @ides block,
+//    same IDE classification, but the app is named in `allow`: an exact allow
+//    beats a @group block, so typing is PERMITTED. This is the "let the agent
+//    type into my editor" the owner asked for, and the most important assertion.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(
+      JSON.stringify({ textInput: { block: ["@ides"], allow: ["aom-fixture"] } })
+    ),
+    AGENT_ON_MAC_IDES_EXTRA: "aom-fixture",
+  });
+  const landed = await typeLands(c, "idesallow");
+  if (landed === null) {
+    skipHid("ZCode allow-over-group — Fixture Field not found");
+  } else {
+    check(
+      "an exact allow overrides a @ides block — typing into the editor is PERMITTED",
+      landed
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 5. Exact block beats exact allow (fail safe) — the same app in both lists is
+//    REFUSED. Uses the env entry path (same precedence as the config file).
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEXT_INPUT_BLOCK: "aom-fixture",
+    AGENT_ON_MAC_TEXT_INPUT_ALLOW: "aom-fixture",
+  });
+  const typed = await c.toolErr("desktop_type", { ...APP, text: "echo hi" });
+  check(
+    "exact block beats exact allow — the app in both lists is refused",
+    /blocked_shell_input/.test(typed.error || ""),
+    JSON.stringify(typed).slice(0, 200)
+  );
+  c.kill();
+}
+
+// ======================================================================
+// 6. Malformed config must never break the helper — literal `{oops` => fall back
+//    to built-in defaults (no crash, no block-everything). The fixture is not a
+//    terminal, so a normal type must LAND, and the helper must still answer after.
+// ======================================================================
+{
+  const c = await client({ AGENT_ON_MAC_STATE_DIR: stateDir("{oops") });
+  const landed = await typeLands(c, "malland");
+  if (landed === null) {
+    skipHid("malformed-config type — Fixture Field not found");
+  } else {
+    check("malformed config.json falls back to defaults — a normal type still LANDS", landed);
+  }
+  // helper is still responsive after the malformed config
+  const rd = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+  check(
+    "helper survives a malformed config and keeps answering",
+    Array.isArray(rd.elements) && rd.elements.length > 0
+  );
+  c.kill();
+}
+
+// ======================================================================
+// 7. Best-effort realism — a REAL terminal, if one is running. Skips (never
+//    fails) when absent. Plain client (clean state dir, no env policy) so ONLY
+//    the BUILT-IN @terminals default deny can be what refuses it. Payload is a
+//    bare "#": a no-op shell comment with no Return, harmless even pre-fix.
+// ======================================================================
+{
+  const c = await client({ AGENT_ON_MAC_STATE_DIR: stateDir() });
+  const apps = (await c.tool("desktop_apps", {})).apps || [];
+  const term = apps.find((a) => /\b(warp|ghostty)\b/i.test(a.name || ""));
+  if (term) {
+    const refused = await c.toolErr("desktop_type", { app: term.name, text: "#" });
+    check(
+      `built-in default deny: desktop_type into a real terminal (${term.name}) is refused`,
+      /blocked_shell_input/.test(refused.error || ""),
+      JSON.stringify(refused).slice(0, 200)
+    );
+  } else {
+    skipHid("real-terminal realism check — no Warp/Ghostty running");
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 8. desktop_type_shell into a SHELL-TIER target SUCCEEDS — the sanctioned path
+//    for driving a terminal. Fixture classified as a terminal; the ordinary tools
+//    are refused for it, but desktop_type_shell must land the text. (Assert it
+//    actually appears — a control that proves the path works, not just no-error.)
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TERMINALS_EXTRA: "aom-fixture",
+  });
+  await c.tool("desktop_activate", APP);
+  await sleep(500);
+  const ref = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" })).elements?.[0]?.ref;
+  if (!ref) {
+    skipHid("type_shell-succeeds — Fixture Field not found");
+  } else {
+    // set_value is refused on this tier target, so focus via a (non-gated) click
+    // and don't pre-clear; a unique needle still proves the injection landed.
+    await c.tool("desktop_click", { ref });
+    await sleep(150);
+    const r = await c.toolErr("desktop_type_shell", { ...APP, text: "shellok" });
+    check(
+      "desktop_type_shell is permitted on a shell-tier target (no refusal)",
+      r.error === undefined,
+      JSON.stringify(r).slice(0, 200)
+    );
+    check(
+      "desktop_type_shell actually LANDS text in the terminal-tier target",
+      await waitFieldValue(c, "shellok"),
+      "needle=shellok"
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 9. desktop_type_shell into a NON-tier target is REFUSED — it must not become a
+//    general typing bypass around desktop_type's ordinary gating.
+// ======================================================================
+{
+  const c = await client({ AGENT_ON_MAC_STATE_DIR: stateDir() });
+  const r = await c.toolErr("desktop_type_shell", { ...APP, text: "shellnope" });
+  check(
+    "desktop_type_shell REFUSES a non-shell target (not a general bypass)",
+    /not_shell_target/.test(r.error || ""),
+    JSON.stringify(r).slice(0, 200)
+  );
+  c.kill();
+}
+
+fixture.kill();
+console.log(`\n${failures()} failure(s), ${skips()} skipped`);
+process.exit(failures() > 0 ? 1 : 0);

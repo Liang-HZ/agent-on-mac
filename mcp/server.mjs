@@ -99,6 +99,19 @@ const ECOSYSTEM_NOTE =
   " (they see the DOM and carry the user's login state); desktop_* tools are for" +
   " native apps and the native chrome around pages (dialogs, sheets, pickers, menus).";
 
+// Appended to the ordinary text-injection tools. Terminals are default-denied
+// because typing into them runs shell commands; the user decides per-app in a
+// config file the agent cannot touch.
+const TERMINAL_NOTE =
+  " TERMINALS: refused (blocked_shell_input) against a terminal — typing there runs" +
+  " shell commands that bypass your shell tool's approval. To run a command, use your" +
+  " own shell/Bash tool; to drive a terminal's UI when you must, use desktop_type_shell" +
+  " (a separate tool the host permission-prompts for on its own). The USER controls this" +
+  " per-app by hand-editing <stateDir>/config.json (~/.agent-on-mac/config.json):" +
+  ' {"textInput":{"allow":["Warp"],"block":["ZCode","@ides"]}} — matched vs app name or' +
+  " bundle id; an exact allow beats a @group block, an exact block beats an exact allow." +
+  " IDEs and browsers are NOT blocked by default.";
+
 const TOOLS = [
   {
     name: "desktop_health",
@@ -195,7 +208,8 @@ const TOOLS = [
     description:
       "Set a control's value directly via AX (instant, no keystrokes): strings for" +
       " text fields/combo boxes, numbers for sliders/steppers." +
-      " Falls back error tells you when to use desktop_click + desktop_type instead.",
+      " Falls back error tells you when to use desktop_click + desktop_type instead." +
+      TERMINAL_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -210,7 +224,8 @@ const TOOLS = [
     description:
       "Type text into an app by injecting keyboard events into ITS event queue only" +
       " (the user's focus elsewhere is untouched). Full unicode incl. emoji. The app's own" +
-      " focused field receives the text — click the field first if needed." + ECOSYSTEM_NOTE,
+      " focused field receives the text — click the field first if needed." +
+      TERMINAL_NOTE + ECOSYSTEM_NOTE,
     inputSchema: {
       type: "object",
       properties: { ...TARGET_PROPS, text: { type: "string" } },
@@ -224,7 +239,8 @@ const TOOLS = [
       " only to the target app's event queue. Plain keys and app-level shortcuts (cmd+n," +
       " cmd+q) work on background apps; DOCUMENT-level shortcuts (cmd+s, cmd+w, cmd+p)" +
       " validate against the key window, which background apps lack — pass activate:true" +
-      " for those (micro-activation: focus flips to the app for ~0.4s, then returns).",
+      " for those (micro-activation: focus flips to the app for ~0.4s, then returns)." +
+      TERMINAL_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -236,6 +252,34 @@ const TOOLS = [
         },
       },
       required: ["key"],
+    },
+  },
+  {
+    // A deliberately SEPARATE tool name, not a flag on desktop_type, because the
+    // host's permission system gates MCP calls by tool NAME. Splitting the
+    // shell-capable path out lets the host prompt for "type into a terminal"
+    // independently of ordinary typing — a user who allowed desktop_type for
+    // filling forms never silently granted command execution in their terminal.
+    name: "desktop_type_shell",
+    description:
+      "Inject text (and optionally a key) into a TERMINAL or other shell-capable target —" +
+      " the ONLY tool allowed to do so. WARNING: typing here EXECUTES commands with the" +
+      " user's full privileges; it is equivalent to running a shell command. Prefer your own" +
+      " dedicated shell/Bash tool when you have one — reach for this only to drive a terminal" +
+      " UI you cannot reach any other way. Refuses (not_shell_target) on non-terminal apps, so" +
+      " it is not a general typing bypass; conversely ordinary desktop_type refuses on" +
+      " terminals. Pass `key` (e.g. \"return\", \"ctrl+c\") to submit or signal; give `text`" +
+      " and `key` together to type a line and run it." + ECOSYSTEM_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        text: { type: "string", description: "Text to type (optional if `key` is given)." },
+        key: {
+          type: "string",
+          description: "Key/shortcut to press after typing, e.g. \"return\", \"ctrl+c\".",
+        },
+      },
     },
   },
   {
@@ -513,6 +557,7 @@ const TOOL_TO_CMD = {
   desktop_click: "click",
   desktop_set_value: "set_value",
   desktop_type: "type",
+  desktop_type_shell: "type_shell",
   desktop_key: "key",
   desktop_activate: "activate",
   desktop_open: "open",

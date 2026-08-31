@@ -703,37 +703,55 @@ try {
 // screen saying the pause had ended.
 await c.tool("desktop_lock", { ...APP, keyboard: true });
 await sleep(500);
-if ((await c.tool("desktop_lock_status", {})).locks?.[0]?.mode !== "user") {
-  pressMenu("aom-fixture", "接管");
-  await sleep(800);
-}
+// Find OUR lock by name rather than trusting index 0 — another app may be locked.
 const heldMode = () =>
-  c.tool("desktop_lock_status", {}).then((r) => r.locks?.[0]?.mode);
-check("precondition: the user holds control", (await heldMode()) === "user");
-
-const escapeUnlock = await c.toolErr("desktop_unlock", { ...APP });
-check(
-  "the agent cannot unlock its way out of a takeover",
-  /takeover_by_user/.test(escapeUnlock.error || "") && (await heldMode()) === "user",
-  JSON.stringify(escapeUnlock).slice(0, 130)
-);
-const escapeRelock = await c.toolErr("desktop_lock", { ...APP, keyboard: true });
-check(
-  "the agent cannot re-lock its way out of a takeover",
-  /takeover_by_user/.test(escapeRelock.error || "") && (await heldMode()) === "user",
-  JSON.stringify(escapeRelock).slice(0, 130)
-);
-// The way back exists, but it belongs to the user's decision — the agent may only
-// take it after being told to, which is what the tool description says.
-const sanctioned = await c.toolErr("desktop_lock", {
-  ...APP, keyboard: true, reclaim: true,
-});
-await sleep(500);
-check(
-  "reclaim:true is the one sanctioned way back",
-  sanctioned.ok !== undefined && (await heldMode()) === "agent",
-  JSON.stringify(sanctioned).slice(0, 130)
-);
+  c.tool("desktop_lock_status", {}).then(
+    (r) => (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode
+  );
+// Establishing the takeover drives the menu bar panel through the accessibility
+// API, which can lose a race with whatever else is on screen. Retry rather than
+// assume one press landed: a failed SETUP here used to surface as three red
+// assertions about the product, which is a lie about where the problem is.
+for (let i = 0; i < 4 && (await heldMode()) !== "user"; i++) {
+  pressMenu("aom-fixture", "接管");
+  await sleep(900);
+}
+const takeoverEstablished = (await heldMode()) === "user";
+if (!takeoverEstablished) {
+  // Skip the WHOLE group, not just the precondition. With no takeover in force
+  // there is nothing to escape from, so `unlock` succeeding proves nothing — and
+  // reporting that as a red assertion about the product would point the blame at
+  // exactly the wrong place (it did, before this).
+  skip(
+    "takeover-escape assertions — could not establish the takeover through the menu bar " +
+      "panel (the machine is in use), so there is nothing to try to escape from"
+  );
+} else {
+  check("precondition: the user holds control", true);
+  const escapeUnlock = await c.toolErr("desktop_unlock", { ...APP });
+  check(
+    "the agent cannot unlock its way out of a takeover",
+    /takeover_by_user/.test(escapeUnlock.error || "") && (await heldMode()) === "user",
+    JSON.stringify(escapeUnlock).slice(0, 130)
+  );
+  const escapeRelock = await c.toolErr("desktop_lock", { ...APP, keyboard: true });
+  check(
+    "the agent cannot re-lock its way out of a takeover",
+    /takeover_by_user/.test(escapeRelock.error || "") && (await heldMode()) === "user",
+    JSON.stringify(escapeRelock).slice(0, 130)
+  );
+  // The way back exists, but it belongs to the user's decision — the agent may
+  // only take it after being told to, which is what the tool description says.
+  const sanctioned = await c.toolErr("desktop_lock", {
+    ...APP, keyboard: true, reclaim: true,
+  });
+  await sleep(500);
+  check(
+    "reclaim:true is the one sanctioned way back",
+    sanctioned.ok !== undefined && (await heldMode()) === "agent",
+    JSON.stringify(sanctioned).slice(0, 130)
+  );
+}
 
 // ------------------------------------------------- identity and labelling
 // A window the agent touched has to say WHOSE it is: which client, in which

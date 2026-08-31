@@ -23,6 +23,37 @@ let BROWSER_BUNDLES: Set<String> = [
   "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "com.duckduckgo.macos.browser",
 ]
 
+// Text-input tier — apps that host a shell. Injecting keystrokes into a TERMINAL
+// is arbitrary command execution that never passes the approval the agent's own
+// shell/exec tool applies; that is the one input-injection risk the desktop
+// channel adds. IDEs host a shell too (the integrated terminal), but they are NOT
+// default-denied: people legitimately want the agent to type into their editor,
+// and whether an app on THIS machine may be typed into is the user's call, not a
+// hardcoded policy. So terminals are the ONLY built-in default deny; IDEs are just
+// a named group (@ides) the user can opt into blocking, and browsers are never
+// blocked. All of it is overridable both ways by the user's config file — see
+// textInputRefused / the config.json read below. Membership is matched
+// case-insensitively against bundle id AND localized name (some apps expose only
+// one), so these sets are lowercased.
+let TERMINAL_BUNDLES: Set<String> = [
+  "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable",
+  "com.mitchellh.ghostty", "io.alacritty", "net.kovidgoyal.kitty",
+  "com.github.wez.wezterm", "org.tabby",
+]
+let TERMINAL_NAMES: Set<String> = [
+  "terminal", "iterm2", "warp", "ghostty", "alacritty", "kitty", "wezterm", "tabby",
+]
+let IDE_BUNDLES: Set<String> = [
+  "com.microsoft.vscode", "com.exafunction.windsurf", "dev.zed.zed",
+]
+let IDE_NAMES: Set<String> = [
+  "visual studio code", "code", "webstorm", "intellij idea", "pycharm",
+  "pycharm ce", "intellij idea ce", "zed",
+]
+// JetBrains ships every IDE under com.jetbrains.<product> (Toolbox installs append
+// a suffix), so the family is matched by bundle-id prefix rather than enumerated.
+let JETBRAINS_BUNDLE_PREFIX = "com.jetbrains."
+
 let INTERACTIVE_ROLES: Set<String> = [
   "AXButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXTextField",
   "AXTextArea", "AXComboBox", "AXSlider", "AXLink", "AXMenuItem", "AXMenuBarItem",
@@ -312,7 +343,7 @@ func actionVerb(_ cmd: String) -> String? {
   switch cmd {
   case "read", "find", "wait_for", "wait_stable", "windows", "menu", "screenshot": return "查看"
   case "click", "click_at": return "点击"
-  case "type", "set_value": return "输入"
+  case "type", "set_value", "type_shell": return "输入"
   case "key": return "按键"
   case "scroll": return "滚动"
   case "drag": return "拖拽"
@@ -1008,6 +1039,26 @@ func cmdType(_ params: [String: Any]) throws -> [String: Any] {
     usleep(12_000)
   }
   return ["typed": text.count]
+}
+
+/// desktop_type_shell — the ONE tool permitted to inject into a shell-capable
+/// target (see SHELL_INJECTION_COMMANDS / guardTextInputAllowed). Same injection
+/// as desktop_type, plus an optional `key` so a terminal can actually be driven
+/// (type a line, then press Return) without a second, separately-permissioned
+/// tool. It delegates to cmdType/cmdKey, which resolve the target and so pass
+/// through the gate — with currentCommand == "type_shell", the gate permits
+/// tier targets and refuses non-tier ones. set_value has no shell variant: it is
+/// an AX value write, not a keystroke, and is not how a terminal is driven.
+func cmdTypeShell(_ params: [String: Any]) throws -> [String: Any] {
+  let hasText = params["text"] as? String != nil
+  let hasKey = params["key"] as? String != nil
+  guard hasText || hasKey else {
+    throw HelperError("desktop_type_shell needs `text` to type and/or `key` to press")
+  }
+  var out: [String: Any] = [:]
+  if hasText { out.merge(try cmdType(params)) { _, new in new } }
+  if hasKey { out.merge(try cmdKey(params)) { _, new in new } }
+  return out
 }
 
 func findMenuItem(pid: pid_t, char: String, flags: CGEventFlags) -> AXUIElement? {
@@ -2209,9 +2260,162 @@ func guardNotUserControlled(_ pid: pid_t) throws {
 /// let an agent LOOK at a window it does not control would leave it unable to
 /// find out what is going on, and looking harms nothing.
 let MUTATING_COMMANDS: Set<String> = [
-  "click", "click_at", "set_value", "type", "key", "scroll", "drag", "open", "quit",
-  "activate",
+  "click", "click_at", "set_value", "type", "key", "type_shell", "scroll", "drag",
+  "open", "quit", "activate",
 ]
+
+// MARK: - text-input tier gate
+//
+// The three commands that inject text or keys. Everything else — read, find,
+// click, click_at, scroll, drag, menu, windows, activate, open, screenshot, quit
+// — is deliberately NOT subject to this gate: observation and plain interaction
+// are not the risk; injecting shell commands is.
+let INPUT_INJECTION_COMMANDS: Set<String> = ["type", "key", "set_value"]
+
+func parseCsvList(_ s: String?) -> [String] {
+  (s ?? "").split(separator: ",").map {
+    $0.trimmingCharacters(in: .whitespaces).lowercased()
+  }.filter { !$0.isEmpty }
+}
+
+// Env hooks, read once (the env is fixed for the helper's lifetime).
+//   _TEXT_INPUT_BLOCK / _ALLOW  add entries at the SAME precedence as the config
+//                               file's block/allow (exact tokens or @group aliases)
+//   _TERMINALS_EXTRA / _IDES_EXTRA  extend built-in @terminals/@ides membership,
+//                               so a terminal/IDE the built-in list doesn't know —
+//                               or a test fixture standing in for one — classifies
+//                               correctly. These are primarily test/automation hooks.
+let ENV_TEXT_INPUT_BLOCK = parseCsvList(ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEXT_INPUT_BLOCK"])
+let ENV_TEXT_INPUT_ALLOW = parseCsvList(ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEXT_INPUT_ALLOW"])
+let ENV_TERMINALS_EXTRA = parseCsvList(ProcessInfo.processInfo.environment["AGENT_ON_MAC_TERMINALS_EXTRA"])
+let ENV_IDES_EXTRA = parseCsvList(ProcessInfo.processInfo.environment["AGENT_ON_MAC_IDES_EXTRA"])
+
+/// Built-in @terminals membership (plus the env extension). bid/nm are lowercased.
+func isTerminalApp(_ bid: String, _ nm: String) -> Bool {
+  if !bid.isEmpty && (TERMINAL_BUNDLES.contains(bid) || ENV_TERMINALS_EXTRA.contains(bid)) { return true }
+  if !nm.isEmpty && (TERMINAL_NAMES.contains(nm) || ENV_TERMINALS_EXTRA.contains(nm)) { return true }
+  return false
+}
+
+/// Built-in @ides membership (plus the JetBrains prefix and the env extension).
+func isIDEApp(_ bid: String, _ nm: String) -> Bool {
+  if !bid.isEmpty
+    && (IDE_BUNDLES.contains(bid) || bid.hasPrefix(JETBRAINS_BUNDLE_PREFIX) || ENV_IDES_EXTRA.contains(bid))
+  {
+    return true
+  }
+  if !nm.isEmpty && (IDE_NAMES.contains(nm) || ENV_IDES_EXTRA.contains(nm)) { return true }
+  return false
+}
+
+/// The user's hand-edited policy from <stateDir>/config.json:
+///   { "textInput": { "allow": ["Warp", "com.x.y"], "block": ["ZCode", "@ides"] } }
+/// Missing, unreadable, or MALFORMED → ([], []): fall back to built-in defaults,
+/// silently. Never crash, never block everything. Returns lowercased entry lists.
+/// Read fresh each call so the user's hand-edit takes effect without a restart;
+/// this runs only on type/key/set_value, so the read cost is negligible.
+func configTextInputLists() -> (block: [String], allow: [String]) {
+  guard let data = try? Data(contentsOf: configFileURL()) else { return ([], []) }
+  guard
+    let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+    let ti = root["textInput"] as? [String: Any]
+  else { return ([], []) }
+  func list(_ key: String) -> [String] {
+    ((ti[key] as? [Any]) ?? []).compactMap {
+      ($0 as? String)?.trimmingCharacters(in: .whitespaces).lowercased()
+    }.filter { !$0.isEmpty }
+  }
+  return (list("block"), list("allow"))
+}
+
+func entryIsGroupAlias(_ e: String) -> Bool { e.hasPrefix("@") }
+
+func groupAliasMatches(_ alias: String, _ bid: String, _ nm: String) -> Bool {
+  switch alias {
+  case "@terminals": return isTerminalApp(bid, nm)
+  case "@ides": return isIDEApp(bid, nm)
+  default: return false  // unknown alias: ignored, not an error
+  }
+}
+
+/// Is text injection into this app refused? Precedence — FIRST match wins, and
+/// this exact order is the contract (block beats allow at equal specificity, so
+/// the failure is closed; exact beats @group, so a user can carve one app out of
+/// a blocked group):
+///   a. exact entry in `block`      -> refuse
+///   b. exact entry in `allow`      -> permit
+///   c. @group alias in `block`     -> refuse
+///   d. @group alias in `allow`     -> permit
+///   e. built-in @terminals member  -> refuse   (the ONLY built-in default deny)
+///   f. otherwise                   -> permit
+/// Env entries sit at the same precedence as the config file's, merged in.
+func textInputRefused(_ bid: String, _ nm: String) -> Bool {
+  let cfg = configTextInputLists()
+  let block = cfg.block + ENV_TEXT_INPUT_BLOCK
+  let allow = cfg.allow + ENV_TEXT_INPUT_ALLOW
+  func exactHit(_ list: [String]) -> Bool {
+    list.contains { !entryIsGroupAlias($0) && ($0 == bid || $0 == nm) }
+  }
+  func groupHit(_ list: [String]) -> Bool {
+    list.contains { entryIsGroupAlias($0) && groupAliasMatches($0, bid, nm) }
+  }
+  if exactHit(block) { return true }   // a
+  if exactHit(allow) { return false }  // b
+  if groupHit(block) { return true }   // c
+  if groupHit(allow) { return false }  // d
+  if isTerminalApp(bid, nm) { return true }  // e — the built-in default deny
+  return false  // f
+}
+
+/// The dangerous capability — injecting into a shell-capable target — lives
+/// behind its OWN tool name, desktop_type_shell (cmd "type_shell"), so the HOST's
+/// permission system (which matches rules on TOOL NAME) can prompt for "type into
+/// a shell" independently of ordinary typing. It is deliberately a separate tool,
+/// not a flag or parameter: a flag is invisible to a name-based gate, and a user
+/// who approved desktop_type was thinking "fill in my form", not "run commands in
+/// my terminal". Only WE know the target app, so only we can split the two.
+let SHELL_INJECTION_COMMANDS: Set<String> = ["type_shell"]
+
+/// The text-input tier gate, both directions. The error IS the UX (it is what the
+/// agent sees and what the host may surface), so each names the app, the reason,
+/// and the correct path forward:
+///   - ordinary type/key/set_value on a shell-tier target -> refuse, and point at
+///     desktop_type_shell (and at the config allow list for the user).
+///   - type_shell on a NON-tier target -> refuse: it is not a general-purpose
+///     alias, or the agent could route everything through the less-restricted name.
+func guardTextInputAllowed(_ pid: pid_t) throws {
+  let ordinary = INPUT_INJECTION_COMMANDS.contains(currentCommand)
+  let shell = SHELL_INJECTION_COMMANDS.contains(currentCommand)
+  guard ordinary || shell else { return }
+  guard let app = NSRunningApplication(processIdentifier: pid) else { return }
+  let bid = (app.bundleIdentifier ?? "").lowercased()
+  let nm = (app.localizedName ?? "").lowercased()
+  let refused = textInputRefused(bid, nm)
+  let who = app.localizedName ?? app.bundleIdentifier ?? "this app"
+  if ordinary && refused {
+    let token = app.localizedName ?? app.bundleIdentifier ?? "the app"
+    throw HelperError(
+      "blocked_shell_input: \"\(who)\" is a terminal/shell-capable app, so text injection "
+        + "(type / key / set_value) is refused here — typing into it runs shell commands with "
+        + "the user's full privileges, bypassing the approval your own shell/exec tool applies. "
+        + "Do NOT work around this refusal by other means. If you genuinely need to drive this "
+        + "terminal's UI, use the desktop_type_shell tool — the host permission-prompts for it "
+        + "separately, for exactly this reason; to RUN a command, prefer your own shell/Bash tool. "
+        + "Reading, clicking, scrolling, menus and screenshots still work here. To make ORDINARY "
+        + "typing into this app work on this machine, the USER (not the agent — the agent cannot "
+        + "edit this file) adds it to the allow list in \(configFileURL().path):  "
+        + "{\"textInput\":{\"allow\":[\"\(token)\"]}}  — matched against app name or bundle id, "
+        + "case-insensitive. Precedence: an exact allow beats a @group block (e.g. \"@ides\"); an "
+        + "exact block beats an exact allow.")
+  }
+  if shell && !refused {
+    throw HelperError(
+      "not_shell_target: \"\(who)\" is not a terminal/shell-capable target, so desktop_type_shell "
+        + "is refused — it exists ONLY for terminals and apps the user has blocked (block/@ides), so "
+        + "the host can permission that dangerous capability on its own. Use the ordinary "
+        + "desktop_type / desktop_key / desktop_set_value for this app.")
+  }
+}
 
 /// The single funnel every command's target passes through.
 ///
@@ -2223,6 +2427,7 @@ let MUTATING_COMMANDS: Set<String> = [
 /// it. Here every command resolves its target through `resolveApp` or
 /// `refs.lookup`, so both call this and there is no third road.
 func enforceBoundaries(pid: pid_t) throws {
+  try guardTextInputAllowed(pid)  // text-input tier: type/key/set_value/type_shell
   guard MUTATING_COMMANDS.contains(currentCommand) else { return }
   try guardNotUserControlled(pid)
   try guardNotOtherAgentsApp(pid)
@@ -2313,6 +2518,19 @@ let agentsDirURL: URL = {
 }()
 
 func agentsDir() -> URL { agentsDirURL }
+
+/// The state-dir ROOT — one level ABOVE agents/. `agentsDirURL` already resolved
+/// AGENT_ON_MAC_STATE_DIR vs ~/.agent-on-mac and secured the tree, so derive from
+/// it rather than re-resolving and risking drift.
+let stateDirURL: URL = agentsDirURL.deletingLastPathComponent()
+
+/// The user's hand-edited text-input policy lives directly in the state dir.
+///
+/// SECURITY INVARIANT: this file is READ-ONLY to the helper and is never exposed,
+/// read, or written by ANY desktop_* command — a gate the agent can edit through
+/// its own tool surface is not a gate. The only reader is textInputRefused (the
+/// gate itself); the user edits it by hand. Do not add a tool that touches it.
+func configFileURL() -> URL { stateDirURL.appendingPathComponent("config.json") }
 
 /// Write owner-only. `Data.write(to:)` obeys the umask (0644 on a default macOS
 /// account), so the mode has to be set rather than assumed.
@@ -2701,8 +2919,40 @@ final class SharedState {
         return
       }
     }
-    writeOwner()
-    isOwner = true
+    // Nobody holds it, or the holder is gone. Claim it with an EXCLUSIVE create so
+    // that simultaneous starters cannot all decide they won: read-then-write leaves
+    // a window where six helpers booting together each find no owner and each write
+    // their own pid, and every one of them then draws a menu bar panel. (Measured:
+    // two panels out of six starts, intermittently.) The filesystem arbitrates here
+    // for the same reason it does for app custody.
+    let path = ownerFile.path
+    let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+    if fd >= 0 {
+      close(fd)
+      writeOwner()
+      isOwner = true
+      return
+    }
+    // The file reappeared between our read and our claim — someone beat us to it.
+    // Re-read once and believe what is there rather than overwriting it.
+    if let data = try? Data(contentsOf: ownerFile),
+      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let pid = obj["pid"] as? Int
+    {
+      if pid == Int(me) {
+        writeOwner()
+        isOwner = true
+        return
+      }
+      let alive = !(NSRunningApplication(processIdentifier: pid_t(pid))?.isTerminated ?? true)
+      if alive {
+        isOwner = false
+        return
+      }
+    }
+    // Held by a dead owner: clear it and let the next tick race for it cleanly.
+    try? FileManager.default.removeItem(at: ownerFile)
+    isOwner = false
   }
 
   private func writeOwner() {
@@ -3306,6 +3556,7 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "click": return try cmdClick(params)
   case "set_value": return try cmdSetValue(params)
   case "type": return try cmdType(params)
+  case "type_shell": return try cmdTypeShell(params)
   case "key": return try cmdKey(params)
   case "activate": return try cmdActivate(params)
   case "open": return try cmdOpen(params)

@@ -24,7 +24,7 @@ desktop_read { app: "Numbers", diff: true }            // 只回报「刚才那�
 desktop_wait_stable { app: "Numbers" }                 // 等界面不再变，别猜 sleep 多久
 ```
 
-25 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
+26 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
 screenshot / apps / health）、动作（click / click_at / set_value / type / key /
 scroll / drag）、生命周期（open / quit / activate）、托管（lock / unlock /
 lock_status / set_label）、组合（batch）、留痕（trace）。
@@ -128,7 +128,7 @@ Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`d
 ## 测试
 
 ```bash
-npm test              # 十一个套件、204 项断言，含套件间清理
+npm test              # 十二个套件、223 项断言，含套件间清理
 ```
 
 单跑：`test/smoke.mjs`（协议层）、`test/e2e.mjs`（TextEdit + 计算器）、
@@ -140,7 +140,8 @@ npm test              # 十一个套件、204 项断言，含套件间清理
 身份标注）、`test/tapstall.mjs`（主线程被拖住/卡死时，拦截该守住的守住、该松开的松开）、
 `test/contention.mjs`（多 agent 抢同一台机器：面板唯一性、托管互斥、崩溃回收、
 状态文件权限）、`test/continuity.mjs`（server 被回收重启后，会话身份与用户的接管
-都还在）。
+都还在）、`test/tiering.mjs`（终端默认拒绝文本注入、配置能双向覆盖、
+`desktop_type_shell` 不可当万能绕过）。
 除 smoke 外都需要 Accessibility 授权。
 
 `takeover` 套件里最要紧的一组断言是**受控对照**：同一个键、同一次点击、同一个
@@ -169,6 +170,14 @@ Cmd 快捷键，锁上时不该落，解锁后必须落——单看任何一半�
 - **只有人能结束人的接管**：agent 的 unlock / 重新 lock 一律拒绝，
   `reclaim:true` 是唯一的回头路且只在用户开口后才允许；这些闸挂在**目标解析**上
   而不是逐个命令上，加新命令绕不过去
+- **终端默认拒绝文本注入**：往终端里打字等于以你的全部权限执行命令，绕开 agent
+  自己那套命令审批——所以 `type`/`key`/`set_value` 对终端类应用一律拒绝，读、点、
+  菜单、截图照常。要驱动终端 UI 只能走**单独的工具名** `desktop_type_shell`，
+  宿主(如 Claude Code)按工具名授权，于是它会为这一项**单独问你一次**；
+  bypass 模式的用户不受打扰——**执行者是宿主，不是我们去猜它的权限模式**
+- 谁能打字由**你**说了算：`~/.agent-on-mac/config.json` 里
+  `textInput.allow` / `block` 双向覆盖（支持 `@terminals` / `@ides` 组），
+  精确条目 > 组 > 内置默认；**任何 desktop_* 工具都不许读写这个文件**
 - 共享状态目录 0700、文件 0600（不靠父目录的权限兜底）
 - 无网络访问、无遥测
 
