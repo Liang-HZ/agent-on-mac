@@ -11,6 +11,17 @@ import AppKit
 /// depends on this app never taking focus and never changing its layout.
 let regularMode = ProcessInfo.processInfo.environment["AOM_FIXTURE_REGULAR"] == "1"
 
+/// The destructive-confirmation suite needs a control the helper's label
+/// vocabulary will classify as destructive, plus a DECOY it must not ("Deleted
+/// Items" — the exact false positive that would make the dialog fire on ordinary
+/// navigation). Behind its own env gate, and the controls are appended to the END
+/// of the first HORIZONTAL row: the layout note further down records that adding a
+/// vertical row shifts every control below it and tipped a race in the controls
+/// suite, so nothing here may move a single existing control. The window is
+/// widened in this mode only, so the extra buttons cannot squeeze the three that
+/// were already there.
+let destructiveMode = ProcessInfo.processInfo.environment["AOM_FIXTURE_DESTRUCTIVE"] == "1"
+
 final class DragRecorder: NSView {
   var onEvent: (String) -> Void = { _ in }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -66,6 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   }
 
   @objc func plainClick(_ s: Any) { set("clicked:plain") }
+  @objc func deleteClick(_ s: Any) { set("clicked:delete") }
+  @objc func decoyClick(_ s: Any) { set("clicked:deleted-items") }
+  @objc func blankClick(_ s: Any) { set("clicked:blank") }
+  @objc func deleteMenuAction(_ s: Any) { set("menu:delete-thing") }
   @objc func disabledClick(_ s: Any) { set("clicked:disabled-SHOULD-NEVER-HAPPEN") }
   @objc func checkToggled(_ s: NSButton) { set("check:\(s.state == .on ? "on" : "off")") }
   @objc func radioPicked(_ s: NSButton) { set("radio:\(s.title)") }
@@ -111,11 +126,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     let doThing = NSMenuItem(title: "Do Thing", action: #selector(menuAction(_:)), keyEquivalent: "d")
     doThing.target = self
     actions.addItem(doThing)
+    // Menu items are the commonest destructive path in real apps (File > Move to
+    // Trash), and they reach the driver through the same ref registry as buttons —
+    // so the suite needs one to prove the gate covers both.
+    if destructiveMode {
+      let del = NSMenuItem(
+        title: "Delete Thing", action: #selector(deleteMenuAction(_:)), keyEquivalent: "")
+      del.target = self
+      actions.addItem(del)
+    }
     actionsItem.submenu = actions
     NSApp.mainMenu = menubar
 
     window = NSWindow(
-      contentRect: NSRect(x: 40, y: 60, width: 560, height: 640),
+      contentRect: NSRect(x: 40, y: 60, width: destructiveMode ? 820 : 560, height: 640),
       styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
     window.title = "AOM Fixture"
 
@@ -133,6 +157,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     disabled.isEnabled = false
     let sheetBtn = NSButton(title: "Open Sheet", target: self, action: #selector(openSheet(_:)))
     let row1 = NSStackView(views: [plain, disabled, sheetBtn])
+    if destructiveMode {
+      // "Delete Fixture Item" must be caught; "Deleted Items" must NOT be — the
+      // vocabulary is prefix-anchored at a word boundary precisely so a label that
+      // merely CONTAINS a destructive word does not fire the dialog.
+      row1.addArrangedSubview(
+        NSButton(title: "Delete Fixture Item", target: self, action: #selector(deleteClick(_:))))
+      row1.addArrangedSubview(
+        NSButton(title: "Deleted Items", target: self, action: #selector(decoyClick(_:))))
+      // A control with NO usable label at all — no title, no description. The
+      // coordinate path decides what a destructive operation is by hit-testing the
+      // pixel and reading the label it finds, so "there is no label to read" is a
+      // real branch that needs a real control to exercise. An icon-only 🗑 button
+      // that its author never gave an accessibility label looks exactly like this.
+      let blank = NSButton(title: "", target: self, action: #selector(blankClick(_:)))
+      blank.widthAnchor.constraint(equalToConstant: 44).isActive = true
+      blank.setAccessibilityLabel("")
+      row1.addArrangedSubview(blank)
+    }
     content.addArrangedSubview(row1)
 
     check.target = self

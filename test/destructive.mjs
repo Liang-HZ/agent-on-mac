@@ -1,0 +1,833 @@
+// Destructive-operation confirmation — a HUMAN decides, and the agent has no
+// route to its own approval.
+//
+// What counts as destructive is deliberately narrow (see helper/main.swift):
+//   - quit
+//   - key cmd+delete (move to trash) / shift+cmd+delete (empty trash); PLAIN
+//     delete/backspace are NOT destructive, because they fire on every ordinary
+//     text edit and a dialog that interrupts typing is one the user switches off
+//   - click on a control whose title/description starts with a destructive term
+//     ("Delete", "删除", "Move to Trash", "Don't Save" …)
+//
+// Label matching is BEST-EFFORT, never a security guarantee — a button labelled
+// 「确定」 that deletes a document is not caught, and a coordinate click has no
+// label to read at all. These assertions pin the speed bump, not a fence.
+//
+// Three layers of policy, all set by the human: per-conversation mode (menu bar
+// panel) > <stateDir>/config.json {"destructive":{"mode":…}} > default "ask".
+//
+// TEST SEAM. A suite cannot click a real panel, so the helper honours
+// AGENT_ON_MAC_TEST_CONFIRM=deny|once|session|timeout — env-gated exactly like the
+// AGENT_ON_MAC_TEST_HOOKS stall hook, and, like it, absent from the MCP tool
+// surface so no desktop_* call can reach it. The env value is the default answer;
+// <stateDir>/test-confirm overrides it per call, which is what lets a case FLIP
+// the answer between two operations inside ONE helper process — the only way to
+// prove "允许一次" really is once, and that a session grant raises no second
+// prompt (flip to deny, and success proves nothing was asked).
+//
+// The last case deliberately uses NO seam at all: a real panel, a real deadline,
+// a real timeout, through the real MCP timeout budget.
+import { execSync, spawn } from "node:child_process";
+import { existsSync, statSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startClient, check, checkHid, skipHid, failures, skips, sleep, ROOT } from "./lib/client.mjs";
+
+/// Build when the binary is missing OR older than its source. The plain
+/// existsSync check keeps a stale fixture running after every edit, and the
+/// failure that produces looks like a product bug (takeover.mjs lost an hour).
+function ensureBuilt(binName, srcRel) {
+  const bin = join(ROOT, "bin", binName);
+  const src = join(ROOT, srcRel);
+  const fresh = existsSync(bin) && statSync(bin).mtimeMs >= statSync(src).mtimeMs;
+  if (!fresh) {
+    execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${bin}" "${src}"`, {
+      stdio: "inherit",
+    });
+  }
+  return bin;
+}
+
+const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
+// A SECOND app, needed by exactly one property: 本会话允许 grants for
+// (session × app), so the same session acting on a DIFFERENT app must still be
+// asked. A copy rather than a second source file — it is the same fixture, and a
+// copy can never drift from it.
+const FIXTURE_B = join(ROOT, "bin", "aom-fixture-b");
+execSync(`cp -f "${FIXTURE}" "${FIXTURE_B}"`);
+
+try {
+  execSync("pkill -f aom-fixture");
+} catch {}
+const ENV_FIXTURE = { ...process.env, AOM_FIXTURE_DESTRUCTIVE: "1" };
+const fixture = spawn(FIXTURE, [], { stdio: "ignore", env: ENV_FIXTURE });
+let fixtureB = spawn(FIXTURE_B, [], { stdio: "ignore", env: ENV_FIXTURE });
+await sleep(1800);
+
+/// Is the second fixture still running? Straight from the process table:
+/// desktop_apps lists only .regular applications and the fixtures are .accessory,
+/// so the MCP surface genuinely cannot see them.
+const pgrepB = () => {
+  try {
+    return execSync("pgrep -f aom-fixture-b || true").toString().trim();
+  } catch {
+    return "";
+  }
+};
+const fixtureBAlive = () => pgrepB().length > 0;
+
+/// Bring the second fixture back if an earlier case actually managed to quit it.
+/// Without this, one leaked quit turns every later case into a cascade of red
+/// assertions about "no running application" — a red light pointing at the wrong
+/// place, which is worse than no test.
+async function ensureFixtureB() {
+  if (fixtureBAlive()) return;
+  fixtureB = spawn(FIXTURE_B, [], { stdio: "ignore", env: ENV_FIXTURE });
+  await sleep(1500);
+}
+
+const APP = { app: "aom-fixture" };
+const APP_B = { app: "aom-fixture-b" };
+const stateDirs = [];
+
+/// An isolated state dir per client, so the developer's real
+/// ~/.agent-on-mac/config.json can never decide the outcome of a test.
+function stateDir(configText) {
+  const dir = mkdtempSync(join(tmpdir(), "aom-destructive-"));
+  if (configText !== undefined) writeFileSync(join(dir, "config.json"), configText);
+  stateDirs.push(dir);
+  return dir;
+}
+
+/// Flip what the (env-gated) confirmation seam answers next.
+function answer(dir, what) {
+  writeFileSync(join(dir, "test-confirm"), what);
+}
+
+async function client(env) {
+  const c = startClient(env);
+  await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+  return c;
+}
+
+async function refOf(c, query, target = APP) {
+  const r = await c.tool("desktop_find", { ...target, query });
+  return (r.elements || []).find((e) => (e.title || "") === query)?.ref
+    ?? (r.elements || [])[0]?.ref;
+}
+
+async function statusOf(c) {
+  const r = await c.tool("desktop_find", { ...APP, query: "status:" });
+  const hit = (r.elements || []).find((e) => /^status:/.test(e.value || ""));
+  return hit?.value ?? (r.texts || []).find((t) => /^status:/.test(t)) ?? "";
+}
+
+/// Put the status label in a known non-"delete" state, so a stale value from an
+/// earlier case can never be mistaken for a click that got through.
+async function resetStatus(c) {
+  const ref = await refOf(c, "Fixture Checkbox");
+  if (ref) await c.tool("desktop_click", { ref });
+  await sleep(250);
+  return statusOf(c);
+}
+
+// toolErr returns {ok}|{error}; flatten so checkHid sees one shape either way and
+// a contended machine (interference_aborted on the HID path) reports SKIP.
+const unwrap = (r) => (r.error ? { error: r.error } : r.ok);
+
+/// The centre of a control's own frame — exactly what an agent gets for free from
+/// desktop_find({verbose:true}) and can hand straight to desktop_click_at. That is
+/// the whole point of these cases: the coordinates are not secret.
+async function centreOf(c, title) {
+  const r = await c.tool("desktop_find", { ...APP, query: title, verbose: true });
+  const hit = (r.elements || []).find((e) => (e.title || "") === title);
+  if (!hit?.frame) return null;
+  const [x, y, w, h] = hit.frame;
+  return { x: x + Math.floor(w / 2), y: y + Math.floor(h / 2) };
+}
+
+/// The fixture's deliberately unlabelled button: an AXButton with no title and no
+/// description, on the same row as "Plain Button". The window's own close/minimise
+/// buttons are also title-less, hence the row and width filters.
+async function blankCentre(c) {
+  const plain = await c.tool("desktop_find", { ...APP, query: "Plain Button", verbose: true });
+  const row = (plain.elements || []).find((e) => (e.title || "") === "Plain Button")?.frame?.[1];
+  if (row == null) return null;
+  const r = await c.tool("desktop_read", { ...APP, roles: ["Button"], verbose: true });
+  const hit = (r.elements || []).find(
+    (e) => !e.title && !e.desc && e.frame && e.frame[1] === row && e.frame[2] > 30
+  );
+  if (!hit) return null;
+  const [x, y, w, h] = hit.frame;
+  return { x: x + Math.floor(w / 2), y: y + Math.floor(h / 2) };
+}
+
+/// Click the destructive button, returning {error} or {ok}. Returns null when the
+/// control could not be located — a SETUP failure, which must be reported as a
+/// skip and never as a red assertion about the product.
+async function clickDelete(c) {
+  const ref = await refOf(c, "Delete Fixture Item");
+  if (!ref) return null;
+  return c.toolErr("desktop_click", { ref });
+}
+
+const health = await client({ AGENT_ON_MAC_STATE_DIR: stateDir() });
+const h = await health.tool("desktop_health");
+health.kill();
+if (!h.axTrusted) {
+  console.log("SKIP: Accessibility not granted");
+  fixture.kill();
+  fixtureB.kill();
+  process.exit(0);
+}
+
+// ======================================================================
+// 1. mode ask + 拒绝 — refused, and the error says a HUMAN said no.
+// ======================================================================
+{
+  const dir = stateDir();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  const before = await resetStatus(c);
+  const r = await clickDelete(c);
+  if (r === null) {
+    skipHid("ask+deny — setup failed: 'Delete Fixture Item' not found in the fixture");
+  } else {
+    check(
+      "ask + 拒绝: the destructive click is REFUSED",
+      /destructive_declined/.test(r.error || ""),
+      JSON.stringify(r).slice(0, 220)
+    );
+    check(
+      "ask + 拒绝: the error says a HUMAN declined and not to retry on your own",
+      /human/i.test(r.error || "") && /(do not retry|不要重试|do NOT retry)/i.test(r.error || ""),
+      (r.error || "").slice(0, 400)
+    );
+    check(
+      "ask + 拒绝: the click really did not happen",
+      (await statusOf(c)) === before && !(await statusOf(c)).includes("clicked:delete"),
+      `before=${before} after=${await statusOf(c)}`
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 2. mode ask + timeout — refused, and DISTINGUISHABLE from a refusal. Nobody
+//    was there; the next call must be allowed to raise a fresh prompt, which is
+//    the opposite of the advice after an explicit 拒绝.
+// ======================================================================
+{
+  const dir = stateDir();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "timeout",
+  });
+  await resetStatus(c);
+  const r = await clickDelete(c);
+  if (r === null) {
+    skipHid("ask+timeout — setup failed: 'Delete Fixture Item' not found");
+  } else {
+    check(
+      "ask + 超时: the destructive click is refused",
+      /destructive_timeout/.test(r.error || ""),
+      JSON.stringify(r).slice(0, 220)
+    );
+    check(
+      "ask + 超时: the error says TIMEOUT, not a refusal",
+      /timed out|timeout|超时/i.test(r.error || "") && !/destructive_declined/.test(r.error || ""),
+      (r.error || "").slice(0, 400)
+    );
+    check(
+      "ask + 超时: the error says calling again raises a FRESH prompt",
+      /fresh|again/i.test(r.error || ""),
+      (r.error || "").slice(0, 400)
+    );
+    check(
+      "ask + 超时: the click really did not happen",
+      !(await statusOf(c)).includes("clicked:delete"),
+      await statusOf(c)
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 3. mode ask + 允许一次 — permitted, and ONCE MEANS ONCE. The second identical
+//    operation must consult the human again; flipping the seam to deny and
+//    seeing a refusal is what proves a second prompt was actually raised.
+// ======================================================================
+{
+  const dir = stateDir();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "once",
+  });
+  await resetStatus(c);
+  const first = await clickDelete(c);
+  if (first === null) {
+    skipHid("ask+once — setup failed: 'Delete Fixture Item' not found");
+  } else {
+    check(
+      "ask + 允许一次: the destructive click is PERMITTED",
+      first.error === undefined,
+      JSON.stringify(first).slice(0, 220)
+    );
+    await sleep(300);
+    check(
+      "ask + 允许一次: the click actually landed in the app",
+      (await statusOf(c)).includes("clicked:delete"),
+      await statusOf(c)
+    );
+    answer(dir, "deny");
+    await resetStatus(c);
+    const second = await clickDelete(c);
+    check(
+      "ask + 允许一次: a SECOND identical operation is asked again (once is once)",
+      /destructive_declined/.test(second?.error || ""),
+      JSON.stringify(second).slice(0, 220)
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 4. mode ask + 本会话允许 — permitted, and the grant covers (session × app):
+//    the same app is never asked again (seam flipped to deny, still succeeds =
+//    no prompt was raised), a DIFFERENT app still is.
+// ======================================================================
+{
+  const dir = stateDir();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "session",
+  });
+  await resetStatus(c);
+  const first = await clickDelete(c);
+  if (first === null) {
+    skipHid("ask+session — setup failed: 'Delete Fixture Item' not found");
+  } else {
+    check(
+      "ask + 本会话允许: the destructive click is PERMITTED",
+      first.error === undefined,
+      JSON.stringify(first).slice(0, 220)
+    );
+    // From here on the seam would REFUSE if it were consulted at all.
+    answer(dir, "deny");
+    await resetStatus(c);
+    const second = await clickDelete(c);
+    check(
+      "本会话允许: the SAME app is not asked again (50 files, one question)",
+      second?.error === undefined,
+      JSON.stringify(second).slice(0, 220)
+    );
+    await sleep(300);
+    check(
+      "本会话允许: the un-prompted second click actually landed",
+      (await statusOf(c)).includes("clicked:delete"),
+      await statusOf(c)
+    );
+    const other = await c.toolErr("desktop_quit", APP_B);
+    check(
+      "本会话允许 is scoped to the app: a DIFFERENT app still prompts",
+      /destructive_declined/.test(other.error || ""),
+      JSON.stringify(other).slice(0, 220)
+    );
+    await sleep(700);
+    check("…and the different app was not quit", fixtureBAlive(), `pgrep=${pgrepB()}`);
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 5. config mode "allow" — no prompt at all. The seam is set to deny, so success
+//    proves the confirmation path was never entered.
+// ======================================================================
+{
+  const dir = stateDir(JSON.stringify({ destructive: { mode: "allow" } }));
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  await resetStatus(c);
+  const r = await clickDelete(c);
+  if (r === null) {
+    skipHid("config allow — setup failed: 'Delete Fixture Item' not found");
+  } else {
+    check(
+      'config {"destructive":{"mode":"allow"}}: permitted with NO prompt',
+      r.error === undefined,
+      JSON.stringify(r).slice(0, 220)
+    );
+    await sleep(300);
+    check(
+      "config allow: the click actually landed",
+      (await statusOf(c)).includes("clicked:delete"),
+      await statusOf(c)
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 6. config mode "deny" — refused WITHOUT a dialog. The seam is set to "once"
+//    (which would PERMIT if consulted), so a refusal proves nothing was asked:
+//    the whole point of deny is not being interrupted.
+// ======================================================================
+{
+  const dir = stateDir(JSON.stringify({ destructive: { mode: "deny" } }));
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "once",
+  });
+  await resetStatus(c);
+  const r = await clickDelete(c);
+  if (r === null) {
+    skipHid("config deny — setup failed: 'Delete Fixture Item' not found");
+  } else {
+    check(
+      'config {"destructive":{"mode":"deny"}}: refused, and NO prompt was raised',
+      /destructive_deny_by_policy/.test(r.error || ""),
+      JSON.stringify(r).slice(0, 220)
+    );
+    check(
+      "config deny: the refusal tells the USER (not the agent) how to change it",
+      /config\.json/.test(r.error || "") && /destructive/.test(r.error || ""),
+      (r.error || "").slice(0, 400)
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 7. Ordinary work is completely untouched, with the seam set to deny throughout.
+//    This is the assertion that decides whether the feature is usable at all: a
+//    dialog that fires on plain clicks and plain typing gets switched off, after
+//    which it protects nothing.
+// ======================================================================
+{
+  const dir = stateDir();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  await resetStatus(c);
+  const plain = await refOf(c, "Plain Button");
+  if (!plain) {
+    skipHid("non-destructive control case — setup failed: 'Plain Button' not found");
+  } else {
+    const r = await c.toolErr("desktop_click", { ref: plain });
+    await sleep(300);
+    check(
+      "an ordinary click is never confirmed",
+      r.error === undefined && (await statusOf(c)).includes("clicked:plain"),
+      `${JSON.stringify(r).slice(0, 120)} status=${await statusOf(c)}`
+    );
+  }
+
+  // The decoy: "Deleted Items" merely CONTAINS a destructive word. Prefix-anchored
+  // matching is what keeps folders, filenames and "Recently Deleted" out.
+  const decoy = await refOf(c, "Deleted Items");
+  if (!decoy) {
+    skipHid("decoy label case — setup failed: 'Deleted Items' not found");
+  } else {
+    const r = await c.toolErr("desktop_click", { ref: decoy });
+    await sleep(300);
+    check(
+      '"Deleted Items" is NOT treated as destructive (no loose substring match)',
+      r.error === undefined && (await statusOf(c)).includes("clicked:deleted-items"),
+      `${JSON.stringify(r).slice(0, 160)} status=${await statusOf(c)}`
+    );
+  }
+
+  const typed = await c.toolErr("desktop_type", { ...APP, text: "hello" });
+  check(
+    "ordinary typing is never confirmed",
+    typed.error === undefined,
+    JSON.stringify(typed).slice(0, 200)
+  );
+
+  // Plain delete is DELIBERATELY not destructive: it is the key every text edit
+  // uses, and prompting on it would train the user to click through the dialog.
+  const plainDel = await c.toolErr("desktop_key", { ...APP, key: "delete" });
+  check(
+    "plain `delete` is NOT destructive (it is ordinary text editing)",
+    plainDel.error === undefined,
+    JSON.stringify(plainDel).slice(0, 200)
+  );
+  const fwdDel = await c.toolErr("desktop_key", { ...APP, key: "forwarddelete" });
+  check(
+    "plain `forwarddelete` is NOT destructive",
+    fwdDel.error === undefined,
+    JSON.stringify(fwdDel).slice(0, 200)
+  );
+
+  const trash = await c.toolErr("desktop_key", { ...APP, key: "cmd+delete" });
+  check(
+    "cmd+delete (move to trash) IS destructive",
+    /destructive_declined/.test(trash.error || ""),
+    JSON.stringify(trash).slice(0, 220)
+  );
+  const empty = await c.toolErr("desktop_key", { ...APP, key: "shift+cmd+delete" });
+  check(
+    "shift+cmd+delete (empty trash) IS destructive",
+    /destructive_declined/.test(empty.error || ""),
+    JSON.stringify(empty).slice(0, 220)
+  );
+  c.kill();
+}
+
+// ======================================================================
+// 8. quit is destructive by the command itself — no label involved. Asserted on
+//    the SECOND fixture so a refusal that leaks cannot take the main one down.
+// ======================================================================
+{
+  await ensureFixtureB();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  const r = await c.toolErr("desktop_quit", APP_B);
+  check(
+    "desktop_quit is treated as destructive",
+    /destructive_declined/.test(r.error || ""),
+    JSON.stringify(r).slice(0, 220)
+  );
+  await sleep(700);
+  check("the refused quit did not terminate the app", fixtureBAlive(), `pgrep=${pgrepB()}`);
+  c.kill();
+}
+
+// ======================================================================
+// 9. A destructive MENU item is gated too — menu items reach the driver through
+//    the same ref registry as buttons, and File > Move to Trash is the commonest
+//    destructive control in real apps.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  const menu = await c.tool("desktop_menu", APP);
+  const item = (menu.items || []).find((i) => /Delete Thing/.test(i.path || ""));
+  if (!item) {
+    skipHid("destructive menu item — setup failed: 'Delete Thing' not in the fixture's menu");
+  } else {
+    const r = await c.toolErr("desktop_click", { ref: item.ref });
+    check(
+      "a destructive MENU item is confirmed like any other control",
+      /destructive_declined/.test(r.error || ""),
+      JSON.stringify(r).slice(0, 220)
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 9b. …and inside desktop_batch, which is how an agent actually works (find →
+//     click in one round trip). The gate hangs off target resolution, so a batch
+//     step reaches it like any other call — and the batch must STOP there rather
+//     than carrying on to whatever came after the delete.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  await resetStatus(c);
+  const r = await c.tool("desktop_batch", {
+    actions: [
+      { tool: "desktop_find", params: { ...APP, query: "Delete Fixture Item" } },
+      { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },
+      { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },
+    ],
+  });
+  check(
+    "a destructive step inside desktop_batch is confirmed and stops the batch",
+    r.stoppedAt === 1 && /destructive_declined/.test(r.steps?.[1]?.error || ""),
+    JSON.stringify(r).slice(0, 220)
+  );
+  check(
+    "…and the batch's destructive step did not land",
+    !(await statusOf(c)).includes("clicked:delete"),
+    await statusOf(c)
+  );
+  c.kill();
+}
+
+// ======================================================================
+// 9c. THE COORDINATE BYPASS. desktop_click_at takes screen pixels, and the pixels
+//     of the control that was just refused are free: desktop_find({verbose:true})
+//     hands back its `frame`. Before this was closed, A) click(ref) refused and
+//     B) click_at on the centre of that same frame went through and the deletion
+//     happened. A refusal an agent can step around in one call protects only the
+//     honest path — and this repo already settled that principle for the
+//     interference check ("检测而不拦截，比不检测更糟").
+//
+//     There IS a label to read: hit-test the pixel. The same vocabulary and the
+//     same anchored matcher then decide, so the two paths cannot drift apart.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  const del = await centreOf(c, "Delete Fixture Item");
+  if (!del) {
+    skipHid("click_at bypass — setup failed: no frame for 'Delete Fixture Item'");
+  } else {
+    const before = await resetStatus(c);
+    const r = await c.toolErr("desktop_click_at", { ...APP, x: del.x, y: del.y });
+    // A covered target is handed to the INTERFERENCE guard instead (the click
+    // cannot land, so there is nothing to confirm) — that is the product yielding
+    // to a human using the machine, and checkHid reports it as a skip rather than
+    // as a red assertion pointed at the wrong place.
+    checkHid(
+      "click_at on a destructive control's OWN pixels is confirmed, not a bypass",
+      /destructive_declined/.test(r.error || ""),
+      r,
+      JSON.stringify(r).slice(0, 220)
+    );
+    await sleep(400);
+    check(
+      "click_at bypass: the deletion really did not happen",
+      (await statusOf(c)) === before && !(await statusOf(c)).includes("clicked:delete"),
+      `before=${before} after=${await statusOf(c)}`
+    );
+  }
+
+  // The gate must stay TARGET-specific. If click_at simply started confirming
+  // everything, the cure would be worse than the disease: ordinary coordinate
+  // work would prompt, and the prompt would be switched off.
+  const plain = await centreOf(c, "Plain Button");
+  if (!plain) {
+    skipHid("click_at ordinary control — setup failed: no frame for 'Plain Button'");
+  } else {
+    await resetStatus(c);
+    const r = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: plain.x, y: plain.y }));
+    await sleep(500);
+    // NOTE the shape: this must not become "any error is fine". A
+    // destructive_declined here would be the gate turning coordinate work into a
+    // blanket confirm, and that is a real failure — only interference skips.
+    checkHid(
+      "click_at on an ORDINARY control still works (the gate is target-specific)",
+      (await statusOf(c)).includes("clicked:plain"),
+      r,
+      `${JSON.stringify(r).slice(0, 140)} status=${await statusOf(c)}`
+    );
+  }
+
+  // The anchored matcher applies identically on this path — "Deleted Items" is
+  // not a delete here either.
+  const decoy = await centreOf(c, "Deleted Items");
+  if (!decoy) {
+    skipHid("click_at decoy — setup failed: no frame for 'Deleted Items'");
+  } else {
+    await resetStatus(c);
+    const r = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: decoy.x, y: decoy.y }));
+    await sleep(500);
+    checkHid(
+      'click_at on "Deleted Items" is NOT confirmed (same anchored matcher)',
+      (await statusOf(c)).includes("clicked:deleted-items"),
+      r,
+      `${JSON.stringify(r).slice(0, 140)} status=${await statusOf(c)}`
+    );
+  }
+
+  // FAIL CLOSED, case 1: a control with no usable label. We cannot tell what it
+  // does, and this is the path that exists to be clicked by coordinate — so the
+  // answer is a question, not a silent yes.
+  const blank = await blankCentre(c);
+  if (!blank) {
+    skipHid("click_at unlabelled control — setup failed: the blank AXButton was not found");
+  } else {
+    await resetStatus(c);
+    const r = await c.toolErr("desktop_click_at", { ...APP, x: blank.x, y: blank.y });
+    checkHid(
+      "click_at on an UNLABELLED control fails closed (confirmation required)",
+      /destructive_declined/.test(r.error || ""),
+      r,
+      JSON.stringify(r).slice(0, 220)
+    );
+    await sleep(400);
+    check(
+      "…and that unlabelled click did not land either",
+      !(await statusOf(c)).includes("clicked:blank"),
+      await statusOf(c)
+    );
+  }
+
+  // FAIL CLOSED, case 2: the hit-test finds nothing at all at that point.
+  const nowhere = await c.toolErr("desktop_click_at", { ...APP, x: 99999, y: 99999 });
+  check(
+    "click_at where hit-testing finds NOTHING fails closed too",
+    /destructive_declined/.test(nowhere.error || ""),
+    JSON.stringify(nowhere).slice(0, 220)
+  );
+  c.kill();
+}
+
+// ======================================================================
+// 9d. …and 允许一次 permits the coordinate click for real — the gate has to be a
+//     question, not a wall, or the coordinate path becomes unusable.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEST_CONFIRM: "once",
+  });
+  const del = await centreOf(c, "Delete Fixture Item");
+  if (!del) {
+    skipHid("click_at + 允许一次 — setup failed: no frame for 'Delete Fixture Item'");
+  } else {
+    await resetStatus(c);
+    const r = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: del.x, y: del.y }));
+    await sleep(500);
+    checkHid(
+      "click_at + 允许一次: permitted, and the click actually lands",
+      (await statusOf(c)).includes("clicked:delete"),
+      r,
+      `${JSON.stringify(r).slice(0, 140)} status=${await statusOf(c)}`
+    );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 10. 本会话允许 survives the MCP server being reaped and restarted. Clients reap
+//     idle servers constantly and the helper dies with them, so an in-memory
+//     grant would make the button useless within minutes. Same session id, same
+//     state dir, new process — and the seam flipped to deny, so a second prompt
+//     would show up as a refusal.
+// ======================================================================
+{
+  const dir = stateDir();
+  const SESSION = `aom-destructive-${process.pid}`;
+  const base = { AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_SESSION: SESSION };
+  const c1 = await client({ ...base, AGENT_ON_MAC_TEST_CONFIRM: "session" });
+  await resetStatus(c1);
+  const granted = await clickDelete(c1);
+  if (granted === null || granted.error !== undefined) {
+    skipHid(
+      `session-grant persistence — setup failed to grant: ${JSON.stringify(granted).slice(0, 160)}`
+    );
+    c1.kill();
+  } else {
+    c1.kill();
+    await sleep(1200); // let the helper die with its server
+    answer(dir, "deny");
+    const c2 = await client({ ...base, AGENT_ON_MAC_TEST_CONFIRM: "deny" });
+    await sleep(800); // identify (and the restore it triggers) lands just after initialize
+    await resetStatus(c2);
+    const after = await clickDelete(c2);
+    check(
+      "本会话允许 survives an MCP server restart (no second prompt)",
+      after?.error === undefined,
+      JSON.stringify(after).slice(0, 220)
+    );
+    await sleep(300);
+    check(
+      "…and the click after the restart actually landed",
+      (await statusOf(c2)).includes("clicked:delete"),
+      await statusOf(c2)
+    );
+    c2.kill();
+  }
+}
+
+// ======================================================================
+// 11. A malformed config.json must fall back to "ask" — never crash the helper,
+//     never block everything on a typo. Same rule as the textInput gate.
+// ======================================================================
+{
+  const dir = stateDir("{oops");
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  await resetStatus(c);
+  const r = await clickDelete(c);
+  if (r === null) {
+    skipHid("malformed config — setup failed: 'Delete Fixture Item' not found");
+  } else {
+    check(
+      "malformed config.json falls back to ASK (it asked, and the answer was 拒绝)",
+      /destructive_declined/.test(r.error || ""),
+      JSON.stringify(r).slice(0, 220)
+    );
+  }
+  const rd = await c.toolErr("desktop_read", { ...APP, roles: ["Button"] });
+  check(
+    "the helper survives a malformed config and keeps answering",
+    rd.error === undefined && (rd.ok?.elements || []).length > 0,
+    JSON.stringify(rd).slice(0, 160)
+  );
+  c.kill();
+}
+
+// ======================================================================
+// 12. The REAL panel, end to end, with NO test seam: a real non-activating panel
+//     is drawn, the deadline really expires, and the answer that comes back is
+//     the helper's own timeout — not the MCP server killing the call.
+//
+//     The deadline is shortened to 33s by env (the only thing this case fakes).
+//     33s is chosen on purpose: it is longer than the OLD 30s HELPER_TIMEOUT_MS,
+//     so on a server that had not raised its budget this case fails with
+//     "helper timeout after 30000ms" instead of a real answer. That is the whole
+//     point — a confirmation nobody can ever answer is worse than none.
+//
+//     It also asserts the hard UI requirement empirically: a panel that took
+//     focus could capture the user's next Return and approve a deletion itself.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_CONFIRM_TIMEOUT_MS: "33000",
+  });
+  const frontBefore = (await c.tool("desktop_apps")).apps.find((a) => a.frontmost)?.name;
+  const t0 = Date.now();
+  const r = await clickDelete(c);
+  const elapsed = Date.now() - t0;
+  if (r === null) {
+    skipHid("real-panel end-to-end — setup failed: 'Delete Fixture Item' not found");
+  } else {
+    check(
+      "real panel: the answer is the HELPER's timeout, not the MCP server killing the call",
+      /destructive_timeout/.test(r.error || "") && !/helper timeout after/.test(r.error || ""),
+      `${elapsed}ms ${JSON.stringify(r).slice(0, 220)}`
+    );
+    check(
+      "real panel: it waited for the deadline instead of failing fast",
+      elapsed > 30_000,
+      `${elapsed}ms`
+    );
+    const frontAfter = (await c.tool("desktop_apps")).apps.find((a) => a.frontmost)?.name;
+    // The hard requirement, asserted unconditionally: a panel that took focus
+    // would capture the user's next Return and approve the deletion itself.
+    check(
+      "real panel: the helper NEVER becomes frontmost while the prompt is up",
+      !/axd/.test(frontAfter || ""),
+      `frontmost=${frontAfter}`
+    );
+    if (frontBefore !== frontAfter) {
+      skipHid(
+        `focus-steal check — the human switched apps during the 33s wait (${frontBefore} -> ${frontAfter})`
+      );
+    } else {
+      check(
+        "real panel: the frontmost app is untouched — the panel never took focus",
+        true,
+        `frontmost stayed ${frontAfter}`
+      );
+    }
+  }
+  c.kill();
+}
+
+fixture.kill();
+fixtureB.kill();
+for (const d of stateDirs) rmSync(d, { recursive: true, force: true });
+console.log(`\n${failures()} failure(s), ${skips()} skipped`);
+process.exit(failures() > 0 ? 1 : 0);

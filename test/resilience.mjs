@@ -4,6 +4,20 @@ import { spawn, execSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, sleep, check, failures, ROOT } from "./lib/client.mjs";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+
+// These suites quit apps as cleanup, with nobody at the keyboard. desktop_quit
+// is a destructive operation and its default policy is "ask", so on the real
+// state dir every run would raise a confirmation panel and sit on it until the
+// 60s deadline — a hang, not a test. An isolated state dir carrying the machine
+// owner's own setting is the honest answer: {"destructive":{"mode":"allow"}} is
+// exactly what an unattended machine is configured with, and it keeps the
+// developer's real ~/.agent-on-mac (config AND persisted session grants) from
+// deciding what these assertions do — the same isolation tiering.mjs already uses.
+const STATE = mkdtempSync(join(tmpdir(), "aom-resilience-"));
+writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: "allow" } }));
+const ENV = { AGENT_ON_MAC_STATE_DIR: STATE };
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 if (!existsSync(FIXTURE)) {
@@ -21,7 +35,7 @@ try {
 const fixture = spawn(FIXTURE, [], { stdio: "ignore" });
 await sleep(1500);
 
-const c = startClient();
+const c = startClient(ENV);
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
 const APP = { app: "aom-fixture" };
 const health = await c.tool("desktop_health");
@@ -51,7 +65,7 @@ check(
 );
 
 // 3. two concurrent MCP sessions, interleaved operations, no cross-talk
-const c2 = startClient();
+const c2 = startClient(ENV);
 await c2.rpc("initialize", { protocolVersion: "2024-11-05" });
 const [f1, f2] = await Promise.all([
   c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }),

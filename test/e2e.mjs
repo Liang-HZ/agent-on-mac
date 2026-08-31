@@ -9,8 +9,19 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+// These suites quit apps as cleanup, with nobody at the keyboard. desktop_quit
+// is a destructive operation and its default policy is "ask", so on the real
+// state dir every run would raise a confirmation panel and sit on it until the
+// 60s deadline — a hang, not a test. An isolated state dir carrying the machine
+// owner's own setting is the honest answer: {"destructive":{"mode":"allow"}} is
+// exactly what an unattended machine is configured with, and it keeps the
+// developer's real ~/.agent-on-mac (config AND persisted session grants) from
+// deciding what these assertions do — the same isolation tiering.mjs already uses.
+const STATE = mkdtempSync(join(tmpdir(), "aom-e2e-state-"));
+writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: "allow" } }));
 const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
   stdio: ["pipe", "pipe", "inherit"],
+  env: { ...process.env, AGENT_ON_MAC_STATE_DIR: STATE },
 });
 const rl = createInterface({ input: server.stdout });
 const waiters = new Map();

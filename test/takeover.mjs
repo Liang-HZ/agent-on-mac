@@ -11,7 +11,8 @@
 // neither — only the asymmetry is worth asserting.
 import { execSync } from "node:child_process";
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startClient, check, failures, sleep, ROOT } from "./lib/client.mjs";
 
@@ -81,7 +82,13 @@ const fixture = spawn(FIXTURE, [], {
 });
 await sleep(1500);
 
-const c = startClient();
+// Same isolation as above: this suite calls desktop_quit to prove a takeover
+// refuses it, and if the takeover setup ever fails that call would fall through
+// to a real 60-second confirmation panel instead of returning an answer. The
+// policy here is not what is under test.
+const STATE = mkdtempSync(join(tmpdir(), "aom-takeover-state-"));
+writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: "allow" } }));
+const c = startClient({ AGENT_ON_MAC_STATE_DIR: STATE });
 await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
 const APP = { app: "aom-fixture" };
 

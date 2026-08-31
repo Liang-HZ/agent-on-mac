@@ -30,6 +30,27 @@ const SERVER_INFO_VERSION = "0.1.0";
 const HELPER = process.env.AGENT_ON_MAC_HELPER || join(ROOT, "bin", "axd");
 const HELPER_TIMEOUT_MS = 30_000;
 
+// Commands that can raise the destructive-operation confirmation panel BLOCK in
+// the helper until a person answers or its own 60s deadline expires. At 30s the
+// call would be killed while the panel was still on screen: the agent would be
+// told "timeout" for an operation the user was in the middle of allowing, and a
+// retry would stack a second panel on the first. So these get a budget longer
+// than the helper's own deadline, and the helper's answer — including its own
+// timeout-means-拒绝 — is always what comes back. A confirmation nobody can ever
+// answer is worse than no confirmation at all.
+const CONFIRMABLE_CMDS = new Set(["click", "click_at", "key", "quit"]);
+// Derived from the helper's own deadline (same default and same clamp as
+// CONFIRM_TIMEOUT_MS in helper/main.swift) rather than hardcoded, so tuning that
+// deadline cannot silently put it ABOVE this budget and hand the agent a
+// server-side kill instead of the helper's honest answer.
+const HELPER_CONFIRM_MS = Math.min(
+  Math.max(Number(process.env.AGENT_ON_MAC_CONFIRM_TIMEOUT_MS) || 60_000, 1_000),
+  300_000
+);
+const CONFIRM_TIMEOUT_MS = HELPER_CONFIRM_MS + 30_000;
+const timeoutFor = (cmd) =>
+  CONFIRMABLE_CMDS.has(cmd) ? CONFIRM_TIMEOUT_MS : HELPER_TIMEOUT_MS;
+
 // ---------------------------------------------------------------- helper child
 
 let child = null;
@@ -73,11 +94,12 @@ function ensureHelper() {
 function helperCall(cmd, params = {}) {
   ensureHelper();
   const id = nextHelperId++;
+  const budget = timeoutFor(cmd);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`helper timeout after ${HELPER_TIMEOUT_MS}ms on "${cmd}"`));
-    }, HELPER_TIMEOUT_MS);
+      reject(new Error(`helper timeout after ${budget}ms on "${cmd}"`));
+    }, budget);
     pending.set(id, { resolve, reject, timer });
     child.stdin.write(JSON.stringify({ id, cmd, params }) + "\n");
   });
@@ -98,6 +120,22 @@ const ECOSYSTEM_NOTE =
   " For anything INSIDE a web page use agent-in-chrome's browser_* tools instead" +
   " (they see the DOM and carry the user's login state); desktop_* tools are for" +
   " native apps and the native chrome around pages (dialogs, sheets, pickers, menus).";
+
+// Appended to the three tools that can trip the destructive-operation
+// confirmation. The agent has to be able to tell the three refusals apart on its
+// own, because the right next move is different for each one.
+const DESTRUCTIVE_NOTE =
+  " CONFIRMATION: operations that cannot be undone (quit; cmd+delete / shift+cmd+delete;" +
+  " clicking a control labelled Delete / 删除 / Move to Trash / Don't Save …) are put to the" +
+  " USER, who answers 拒绝 / 允许一次 / 本会话允许 in a panel that never takes focus." +
+  " destructive_declined = a human said no: do NOT retry and do not seek another route to the" +
+  " same effect; tell them what you were doing and wait for them to ask you to continue." +
+  " destructive_timeout = nobody answered in time (NOT a refusal); ask the user, and calling" +
+  " again raises a fresh prompt. destructive_deny_by_policy = the user set this conversation" +
+  " or machine to refuse without prompting; only they can change it. The label check is" +
+  " best-effort, so it is NOT a substitute for your own judgement: still ask the user before" +
+  " anything irreversible it would not catch — a button labelled 确定, or a desktop_drag onto" +
+  " a trash target (drag is NOT covered by this check).";
 
 // Appended to the ordinary text-injection tools. Terminals are default-denied
 // because typing into them runs shell commands; the user decides per-app in a
@@ -181,7 +219,8 @@ const TOOLS = [
       " selected, everything else gets the Press action — no mouse, no focus change." +
       " Only when no AX path exists (canvas UIs, mouse:true, right-click) does it fall back" +
       " to a real mouse click via brief activation (~0.5s, focus and cursor restored;" +
-      " result reports method:hid_activated). Refs go stale after the next read.",
+      " result reports method:hid_activated). Refs go stale after the next read." +
+      DESTRUCTIVE_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -240,7 +279,7 @@ const TOOLS = [
       " cmd+q) work on background apps; DOCUMENT-level shortcuts (cmd+s, cmd+w, cmd+p)" +
       " validate against the key window, which background apps lack — pass activate:true" +
       " for those (micro-activation: focus flips to the app for ~0.4s, then returns)." +
-      TERMINAL_NOTE,
+      TERMINAL_NOTE + DESTRUCTIVE_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -301,7 +340,8 @@ const TOOLS = [
     name: "desktop_quit",
     description:
       "Ask an app to quit gracefully (never force-kills; the app may show a save dialog —" +
-      " desktop_read will see it). The app must be named explicitly.",
+      " desktop_read will see it). The app must be named explicitly." +
+      DESTRUCTIVE_NOTE,
     inputSchema: { type: "object", properties: { ...TARGET_PROPS } },
   },
   {
@@ -402,7 +442,13 @@ const TOOLS = [
     description:
       "Click at screen coordinates with a real mouse click via brief activation" +
       " (~0.5s; focus and cursor restored). Fallback for when the AX tree lacks the" +
-      " element (canvas UIs); prefer desktop_click with a ref. clicks:2 double-clicks.",
+      " element (canvas UIs); prefer desktop_click with a ref. clicks:2 double-clicks." +
+      " The point is hit-tested before the click, so this path is gated exactly like" +
+      " desktop_click on whatever is actually there — clicking a refused control's own" +
+      " coordinates is not a way around the refusal. It FAILS CLOSED: a point where" +
+      " nothing can be identified, or a control carrying no label at all, asks the user" +
+      " rather than proceeding. One 本会话允许 covers the app for the session." +
+      DESTRUCTIVE_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -989,7 +1035,7 @@ function shutdown() {
 rl.on("close", () => {
   stdinClosed = true;
   if (inFlight === 0) shutdown();
-  else setTimeout(shutdown, HELPER_TIMEOUT_MS + 1000).unref();
+  else setTimeout(shutdown, CONFIRM_TIMEOUT_MS + 1000).unref();
 });
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

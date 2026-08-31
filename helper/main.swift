@@ -139,10 +139,15 @@ final class RefRegistry {
   /// Ref-addressed commands never go through resolveApp, so this is the other
   /// half of the funnel — see enforceBoundaries. Throwing out of a lookup is what
   /// makes the gate unbypassable rather than merely usually-applied.
+  ///
+  /// The ELEMENT goes through too, not just its pid: whether a click is
+  /// destructive is a property of the control's label, and this is the only place
+  /// that has it. Passing it here keeps the gate at the one choke point instead of
+  /// growing a second copy inside cmdClick.
   func lookup(_ ref: String) throws -> (AXUIElement, pid_t)? {
     guard let el = map[ref], let pid = pidOf[ref] else { return nil }
     noteAction(pid: pid)
-    try enforceBoundaries(pid: pid)
+    try enforceBoundaries(pid: pid, element: el)
     return (el, pid)
   }
 }
@@ -335,6 +340,13 @@ var lastActionByPid: [pid_t: (verb: String, at: Date)] = [:]
 
 /// Set by the dispatcher so the recorders below know which command is running.
 var currentCommand = ""
+
+/// The params of the command in flight, set by the same dispatcher. The
+/// destructive gate needs them: `key` is destructive or not depending on the
+/// COMBO (⌘⌫ moves to the trash, a bare ⌫ deletes a character), and the gate hangs
+/// off target resolution, which is reached before the command function has parsed
+/// anything. Same shape as currentCommand so there is one place to look.
+var currentParams: [String: Any] = [:]
 
 /// Commands grouped into something a person would recognize at a glance. The raw
 /// command name is the wrong altitude here — "wait_stable" means nothing to the
@@ -2417,6 +2429,533 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
   }
 }
 
+// MARK: - destructive operations: a human confirms, the agent cannot self-approve
+//
+// Some operations cannot be undone by looking again: quitting an app, moving
+// files to the trash, pressing a button labelled 删除. For those a HUMAN answers
+// 拒绝 / 允许一次 / 本会话允许, and there is no path by which the agent can answer
+// for them — the panel is drawn by this process, the answer is a real mouse click
+// on it, and the only non-UI channel is an env-gated test seam that no desktop_*
+// command can read or write (same shape as the AGENT_ON_MAC_TEST_HOOKS stall hook).
+//
+// SCOPE — read this before trusting it with anything:
+//
+//   Label matching is BEST-EFFORT and is NOT a security guarantee. It reads the
+//   control's own title/description, which is all we have. A button labelled
+//   「确定」 that deletes a document is not caught; neither is a coordinate click
+//   (desktop_click_at has no label to read), nor a delete performed by a script
+//   the agent typed somewhere else. This is a SPEED BUMP on the most common
+//   irreversible actions, not a fence. Anything that must be un-bypassable
+//   belongs in the app or the filesystem, not here. No comment, error string or
+//   tool description in this project may imply otherwise.
+//
+// The one part that IS a hard guarantee is the direction of consent: nothing the
+// agent can send over the MCP surface answers a prompt, and a timeout counts as
+// 拒绝 rather than as approval.
+
+enum DestructiveMode: String { case ask, allow, deny }
+enum ConfirmOutcome: String { case deny, once, session, timeout }
+
+/// The vocabulary. Deliberately TIGHT — a dialog that fires during ordinary work
+/// gets switched off within the hour, and a permanently dismissed dialog protects
+/// nothing at all, so a false positive costs more here than a miss. Every entry is
+/// a label a person would read, on its own, as "this destroys something".
+let DESTRUCTIVE_TERMS: [String] = [
+  "delete", "move to trash", "remove", "discard", "don't save", "dont save",
+  "erase", "empty trash",
+  "删除", "移到废纸篓", "移除", "丢弃", "不保存", "抹掉", "清空废纸篓",
+]
+
+/// Does this label name a destructive action?
+///
+/// A label counts when it EQUALS a term or STARTS with one at a word boundary.
+/// Prefix-anchored on purpose: controls name their action first ("Delete",
+/// "Delete Note", "Move to Trash…"), while prose and names merely mention it
+/// anywhere. That is what keeps "Deleted Items", "Recently Deleted", "Undelete"
+/// and a filename containing "remove" out of the dialog — the false positives
+/// that would make it fire during ordinary navigation.
+///
+/// CJK terms have no word boundaries, so a prefix is enough there: 删除笔记 is a
+/// delete, 已删除项目 is a folder and does not start with the term.
+func labelIsDestructive(_ raw: String) -> Bool {
+  var s = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+  s = s.replacingOccurrences(of: "\u{2019}", with: "'")  // "Don’t Save" uses a curly one
+  // A trailing ellipsis only means "asks something first"; the action is the same.
+  while let last = s.last, "….:∙ ".contains(last) {
+    s = String(s.dropLast()).trimmingCharacters(in: .whitespaces)
+  }
+  // A paragraph is not a button label. Descriptions can be long, and matching a
+  // sentence that happens to open with "Remove" is the loose behaviour this
+  // function exists to avoid.
+  guard !s.isEmpty, s.count <= 48 else { return false }
+  for term in DESTRUCTIVE_TERMS {
+    if s == term { return true }
+    guard s.hasPrefix(term), s.count > term.count else { continue }
+    if !(term.first?.isASCII ?? true) { return true }  // CJK: prefix is the boundary
+    let next = s[s.index(s.startIndex, offsetBy: term.count)]
+    if !(next.isLetter || next.isNumber) { return true }
+  }
+  return false
+}
+
+func axElementPid(_ el: AXUIElement) -> pid_t {
+  var p: pid_t = -1
+  return AXUIElementGetPid(el, &p) == .success ? p : -1
+}
+
+/// Is ANOTHER application's window the topmost thing at this point?
+///
+/// Read-only twin of the front-to-back scan in `targetIsUnderPointer`, which owns
+/// the interference verdict and sets `lastInterference` as a side effect — this
+/// one only answers the question, because the destructive gate runs BEFORE the
+/// click and must not pre-load a verdict for it. Deliberately a POSITIVE test: it
+/// returns true only when a foreign window is demonstrably on top, so "I could not
+/// establish that" falls through to the fail-closed side rather than out of it.
+/// Our own overlay windows are not foreign — same exemption, same reason.
+func foreignWindowOnTop(at point: CGPoint, pid: pid_t) -> Bool {
+  guard
+    let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+      as? [[String: Any]]
+  else { return false }
+  for w in infos {
+    guard ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0,
+      let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+    else { continue }
+    let rect = CGRect(
+      x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+    guard rect.contains(point) else { continue }
+    let owner = w[kCGWindowOwnerPID as String] as? Int
+    if owner == Int(ProcessInfo.processInfo.processIdentifier) { continue }
+    return owner != Int(pid)
+  }
+  return false
+}
+
+/// What the accessibility API says is under a screen point.
+///
+/// This is what makes the COORDINATE path checkable at all. A label check that
+/// only covers `click(ref)` is not a gate, it is a gate with a door next to it:
+/// `desktop_find({verbose:true})` hands the agent the refused control's `frame`,
+/// and `desktop_click_at` on the centre of that frame is the same press. Measured
+/// on this build before the fix: click(ref) refused with destructive_declined,
+/// click_at on [446,427] returned ok and the fixture's status read `clicked:delete`.
+/// This repo already settled the principle for the interference check — detecting
+/// a hazard and proceeding anyway is worse than not detecting it.
+///
+/// `AXUIElementCopyElementAtPosition` takes TOP-LEFT origin screen coordinates,
+/// the same convention `click_at` and the `frame` field already use, so the number
+/// the agent passed is the number we test — no conversion to get wrong.
+///
+/// One correction is needed: when the target app is locked, OUR OWN scrim covers
+/// it and the hit-test would find the scrim instead of the control. The real click
+/// never hits the scrim (it is ordered out for the duration), so when the first
+/// answer is one of our windows, look again the way the click will actually run.
+func elementAtScreenPoint(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
+  let system = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(system, 1.0)
+  func hit() -> AXUIElement? {
+    var el: AXUIElement?
+    guard
+      AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &el) == .success
+    else { return nil }
+    return el
+  }
+  let found = hit()
+  if let e = found, axElementPid(e) == ProcessInfo.processInfo.processIdentifier {
+    return withOverlaySuppressed(pid) { hit() }
+  }
+  return found
+}
+
+/// What — if anything — is irreversible about the command in flight. Returns a
+/// short line for the panel plus the label that triggered it, or nil.
+func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label: String)? {
+  switch currentCommand {
+  case "quit":
+    return ("退出应用 / quit the app", "")
+  case "key":
+    // ⌘⌫ moves the selection to the trash; ⇧⌘⌫ empties it. Plain delete /
+    // backspace / forwarddelete are DELIBERATELY excluded: they fire on every
+    // ordinary text edit, so prompting on them would turn this into noise and
+    // train the user to click through the dialog — after which the prompt that
+    // matters gets clicked through too. Narrow enough that every prompt is worth
+    // reading is the whole design goal.
+    let combo = (currentParams["key"] as? String ?? "").lowercased()
+    let parts = Set(combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) })
+    let hasCmd = !parts.isDisjoint(with: ["cmd", "command", "meta"])
+    let isDelete = !parts.isDisjoint(with: ["delete", "backspace"])
+    guard hasCmd, isDelete else { return nil }
+    return parts.contains("shift")
+      ? ("清空废纸篓 / empty trash (⇧⌘⌫)", combo)
+      : ("移到废纸篓 / move to trash (⌘⌫)", combo)
+  case "click":
+    guard let el = element else { return nil }
+    return labelledIntent(el)
+  case "click_at":
+    // The coordinate path. Same vocabulary, same matcher, same answer as
+    // click(ref) on whatever is actually at that pixel — reusing them is the point,
+    // because two copies of this rule would drift and the looser one would become
+    // the way around the stricter one.
+    guard let x = currentParams["x"] as? Double, let y = currentParams["y"] as? Double
+    else { return nil }
+    let point = CGPoint(x: x, y: y)
+    guard let el = elementAtScreenPoint(point, pid: pid) else {
+      // Nothing could be identified there. Before failing closed, ask whether this
+      // click could even land: if somebody else's window is demonstrably on top,
+      // the interference guard is about to refuse it, and asking a human to approve
+      // a click that cannot happen is pure noise — the kind that teaches people to
+      // click the dialog away. (Measured: with Chrome covering the fixture, EVERY
+      // coordinate click started raising a prompt for a click that then aborted.)
+      if foreignWindowOnTop(at: point, pid: pid) { return nil }
+      // FAIL CLOSED. The click could land, and there is no evidence either way —
+      // on precisely the path that exists to be aimed by raw coordinate. Absence
+      // of a label is not absence of consequence. The cost is bounded: one
+      // 本会话允许 covers the whole app for the rest of the conversation.
+      return (
+        "在 (\(Int(x)),\(Int(y))) 按坐标点击，那个位置读不到任何控件 / "
+          + "click at a point where nothing could be identified", "")
+    }
+    if let hit = labelledIntent(el) { return hit }
+    // A foreign owner means someone else's window is over that point — that is the
+    // INTERFERENCE case, which already refuses the click and says so much more
+    // usefully than a confirmation would. We still ran the label check above, so a
+    // destructive control in another app is caught rather than waved through on a
+    // technicality; what we do NOT do is prompt about an unlabelled pixel in a
+    // click that is about to be aborted anyway.
+    let owner = axElementPid(el)
+    if owner != -1, owner != pid { return nil }
+    let title = (axString(el, kAXTitleAttribute as String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let desc = (axString(el, kAXDescriptionAttribute as String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard title.isEmpty, desc.isEmpty else { return nil }
+    // FAIL CLOSED, the other half: a real control that carries no label at all —
+    // an icon-only 🗑 whose author never gave it an accessibility label looks
+    // exactly like this, and it is unreadable by exactly the check that would have
+    // caught it. Ask.
+    return (
+      "在 (\(Int(x)),\(Int(y))) 按坐标点击一个没有任何标签的控件 / "
+        + "click a control at that point that carries no label", "")
+  // desktop_drag is deliberately NOT covered here, and that is a KNOWN GAP, not an
+  // oversight: dragging a file onto a Trash target is destructive and the drop
+  // point usually has no label to read, so the same hit-test would fail closed on
+  // essentially every legitimate drop (reordering a list, dropping into a canvas)
+  // and turn the prompt into noise. Closing it needs a rule that is right about
+  // drops, which this is not. Written down so nobody reads the coverage above as
+  // covering drag.
+  default:
+    return nil
+  }
+}
+
+/// The label check shared by the ref path and the coordinate path. One copy, on
+/// purpose — see the comment in the click_at case.
+func labelledIntent(_ el: AXUIElement) -> (op: String, label: String)? {
+  for cand in [
+    axString(el, kAXTitleAttribute as String) ?? "",
+    axString(el, kAXDescriptionAttribute as String) ?? "",
+  ] where labelIsDestructive(cand) {
+    return ("点击「\(cand)」/ press a control labelled \"\(cand)\"", cand)
+  }
+  return nil
+}
+
+/// The user's global default, from <stateDir>/config.json:
+///   { "destructive": { "mode": "ask" } }      "ask" (default) | "allow" | "deny"
+/// Missing, unreadable or malformed => .ask — the same rule the textInput gate
+/// follows, for the same reason: a typo in a hand-edited file must never crash the
+/// helper and must never block everything. Read fresh each time so an edit takes
+/// effect without a restart; this only runs once an operation has already been
+/// classified destructive, so the read costs nothing measurable.
+///
+/// SECURITY INVARIANT (inherited from configFileURL): no desktop_* command reads
+/// or writes this file. A gate the agent can edit is not a gate.
+func configDestructiveMode() -> DestructiveMode {
+  guard let data = try? Data(contentsOf: configFileURL()),
+    let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+    let d = root["destructive"] as? [String: Any],
+    let raw = d["mode"] as? String,
+    let m = DestructiveMode(
+      rawValue: raw.lowercased().trimmingCharacters(in: .whitespaces))
+  else { return .ask }
+  return m
+}
+
+/// Precedence: what the user set for THIS conversation in the menu bar panel wins
+/// over the machine-wide config file, which wins over the built-in "ask". The
+/// per-conversation control is the equivalent of a TUI permission mode, and the
+/// panel is its right home because it is the fixed anchor that already exists.
+func effectiveDestructiveMode() -> DestructiveMode {
+  // The per-conversation mode is written on main (the menu bar panel, and the
+  // cross-agent inbox) and read here on the stdin thread, so the read is bounced
+  // through main the way every other cross-thread read in this file is. It is only
+  // reached once an operation has already been classified destructive, so it is
+  // never on a hot path. The config file is deliberately NOT read on main: that is
+  // disk I/O, and main runs the overlay timer.
+  if let m = DestructiveMode(rawValue: onMain({ identity.destructiveMode })) { return m }
+  return configDestructiveMode()
+}
+
+/// How a 本会话允许 grant is keyed. Bundle id first because the pid changes every
+/// time the helper (or the app) restarts, and surviving a restart is the entire
+/// point of persisting the grant; the name is the fallback for the bundle-less
+/// binaries the test fixtures are.
+func destructiveAppKey(_ pid: pid_t) -> String {
+  guard let app = NSRunningApplication(processIdentifier: pid) else { return "pid\(pid)" }
+  if let b = app.bundleIdentifier, !b.isEmpty { return b.lowercased() }
+  if let n = app.localizedName, !n.isEmpty { return "name:" + n.lowercased() }
+  return "pid\(pid)"
+}
+
+/// How long a 本会话允许 grant (and an "allow" conversation mode) stays good.
+///
+/// Four hours. The user granting it is answering about the task they are watching
+/// right now — "clean up these 50 files", not "this app is fine forever". A
+/// conversation still open four hours later is a different sitting, quite possibly
+/// with nobody in front of it, and a grant that outlives the person who gave it is
+/// the thing this feature exists to prevent. Long enough that no real task is
+/// interrupted twice; short enough that a forgotten window does not carry consent
+/// into tomorrow. A "deny" mode is deliberately NOT expired — see restoreDestructive.
+let DESTRUCTIVE_GRANT_TTL: TimeInterval = 4 * 3600
+
+/// 60 seconds, then the answer is 拒绝. Nobody was there, and absence is not
+/// consent — least of all for something that cannot be undone. Env-overridable as
+/// a test/tuning hook only; no desktop_* command can reach it, and it is clamped
+/// so a stray value cannot disable the deadline or wedge a command for an hour.
+let CONFIRM_TIMEOUT_MS: Int = {
+  let raw = Int(ProcessInfo.processInfo.environment["AGENT_ON_MAC_CONFIRM_TIMEOUT_MS"] ?? "")
+  return min(max(raw ?? 60_000, 1_000), 300_000)
+}()
+
+/// Test seam. Gated on AGENT_ON_MAC_TEST_CONFIRM being present in the environment,
+/// exactly like AGENT_ON_MAC_TEST_HOOKS gates cmdTestStallMain — and like it, it
+/// is absent from the MCP tool surface, so there is no desktop_* call that reaches
+/// it. An agent cannot enable it, cannot set it and cannot read it.
+///
+/// The env value is the default answer. `<stateDir>/test-confirm` overrides it per
+/// call, which is what lets a suite FLIP the answer between two operations inside
+/// ONE helper process — the only way to prove that 允许一次 really is once, and
+/// that a session grant raises no second prompt (flip to deny; success then proves
+/// nothing was asked). Still fully gated: without the env var the file is ignored.
+func testConfirmAnswer() -> ConfirmOutcome? {
+  guard let env = ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_CONFIRM"],
+    !env.isEmpty
+  else { return nil }
+  let override = (try? String(
+    contentsOf: stateDirURL.appendingPathComponent("test-confirm"), encoding: .utf8))?
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  let raw = (override?.isEmpty == false ? override! : env).lowercased()
+  return ConfirmOutcome(rawValue: raw) ?? .deny
+}
+
+/// The confirmation panel.
+///
+/// NEVER key, NEVER activating, and NO default button — this is a hard
+/// requirement, not a style choice. A modal that grabs focus while the user is
+/// typing captures their next Return or Space and APPROVES THE DELETION ITSELF;
+/// the agent would not even have to try. For an irreversible action that is the
+/// worst failure available, so: `.nonactivatingPanel`, canBecomeKey/Main false,
+/// and not one of the three buttons carries a keyEquivalent (no default button, no
+/// ⏎ binding, no ⎋ binding). The only way to answer is a deliberate mouse click on
+/// the button you meant. It costs the user one click; it costs a stray keystroke
+/// everything.
+///
+/// It DOES float, unlike the takeover scrim. The scrim belongs to one window and
+/// must stay under whatever the user is actually looking at; this is a
+/// machine-wide question with a 60-second deadline, and a prompt sitting behind
+/// the user's window is a prompt that always times out.
+final class ConfirmPanel: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
+/// One confirmation at a time. The stdin thread is single and serialized, so a
+/// second destructive command cannot even start while the first is waiting — this
+/// is a property of the protocol, not an assumption.
+final class ConfirmationCenter: NSObject {
+  struct Pending {
+    let app: String
+    let operation: String
+    let label: String
+    let at: Date
+  }
+
+  private let lock = NSLock()
+  private var outcome: ConfirmOutcome?
+  private var sem: DispatchSemaphore?
+  private var panel: ConfirmPanel?
+  private var timeoutWork: DispatchWorkItem?
+  /// Read by the status item and by publish(), both on main.
+  private(set) var pending: Pending?
+
+  /// Called on the STDIN thread, and blocks THAT thread only.
+  ///
+  /// Main is deliberately left running: the overlay timer, the panel itself, the
+  /// cross-agent bookkeeping and the status item all live there, and a helper that
+  /// cannot draw its own 接管 button for a minute is worse than one that cannot
+  /// ask a question. So this is a semaphore plus a run-loop-scheduled deadline,
+  /// never NSApp.runModal — which would wedge main for the whole wait.
+  func ask(app: String, operation: String, label: String) -> ConfirmOutcome {
+    if let forced = testConfirmAnswer() { return forced }  // env-gated seam, no UI
+    let sem = DispatchSemaphore(value: 0)
+    lock.lock()
+    outcome = nil
+    self.sem = sem
+    lock.unlock()
+    let seconds = Double(CONFIRM_TIMEOUT_MS) / 1000.0
+    DispatchQueue.main.async {
+      self.present(app: app, operation: operation, label: label, seconds: seconds)
+    }
+    // The +5s is a backstop for main being wedged: the deadline lives on main, so
+    // if main never runs nothing would ever signal and the stdin thread would hang
+    // for good. Either way the absence of an answer is a denial, so both roads end
+    // at .timeout.
+    let waited = sem.wait(timeout: .now() + seconds + 5)
+    DispatchQueue.main.async { self.dismiss() }  // never block stdin on main
+    lock.lock()
+    let answered = outcome
+    self.sem = nil
+    lock.unlock()
+    if waited == .timedOut { return .timeout }
+    return answered ?? .timeout
+  }
+
+  /// From the panel's buttons and from the menu bar panel. Main thread.
+  func answer(_ o: ConfirmOutcome) {
+    lock.lock()
+    if outcome == nil { outcome = o }
+    let s = sem
+    sem = nil
+    lock.unlock()
+    s?.signal()
+    dismiss()
+  }
+
+  // ---- main-thread UI ----
+
+  private func present(app: String, operation: String, label: String, seconds: Double) {
+    dismiss()
+    pending = Pending(app: app, operation: operation, label: label, at: Date())
+    let width: CGFloat = 380
+    let panel = ConfirmPanel(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: 152),
+      styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: false)
+    panel.title = "需要你确认 / Confirm"
+    panel.isFloatingPanel = true
+    panel.becomesKeyOnlyIfNeeded = true
+    panel.hidesOnDeactivate = false
+    panel.level = .floating
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+
+    let body = NSTextField(
+      wrappingLabelWithString:
+        "「\(app)」\n\(operation)\n\n这一步不可撤销。\(Int(seconds)) 秒内无人回应＝拒绝。")
+    body.font = .systemFont(ofSize: 12)
+    body.frame = NSRect(x: 16, y: 52, width: width - 32, height: 84)
+    panel.contentView?.addSubview(body)
+
+    // Three buttons, no keyEquivalent on any of them. See the class comment: a
+    // default button is exactly how a stray Return approves a deletion.
+    let titles: [(String, ConfirmOutcome)] = [
+      ("拒绝", .deny), ("允许一次", .once), ("本会话允许", .session),
+    ]
+    var x: CGFloat = 12
+    for (t, o) in titles {
+      let b = FirstMouseButton(frame: NSRect(x: x, y: 12, width: 116, height: 30))
+      b.title = t
+      b.bezelStyle = .rounded
+      b.keyEquivalent = ""  // explicit: nothing on this panel answers to a keystroke
+      b.target = self
+      b.tag = [ConfirmOutcome.deny, .once, .session].firstIndex(of: o) ?? 0
+      b.action = #selector(buttonPressed(_:))
+      panel.contentView?.addSubview(b)
+      x += 120
+    }
+    // Top-right, under the menu bar: next to the status item, which is the
+    // always-visible anchor pointing at this panel.
+    if let screen = NSScreen.main {
+      let f = screen.visibleFrame
+      panel.setFrameTopLeftPoint(NSPoint(x: f.maxX - width - 16, y: f.maxY - 12))
+    }
+    panel.orderFrontRegardless()  // visible without activating this app
+    self.panel = panel
+
+    let work = DispatchWorkItem { [weak self] in self?.answer(.timeout) }
+    timeoutWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    statusBar.refreshTitle()  // the badge is the anchor; it has to change now
+    shared.publish()  // …and so other agents' panels can point at it too
+  }
+
+  @objc private func buttonPressed(_ sender: NSButton) {
+    let all: [ConfirmOutcome] = [.deny, .once, .session]
+    answer(all[min(max(sender.tag, 0), all.count - 1)])
+  }
+
+  private func dismiss() {
+    timeoutWork?.cancel()
+    timeoutWork = nil
+    panel?.orderOut(nil)
+    panel = nil
+    guard pending != nil else { return }
+    pending = nil
+    statusBar.refreshTitle()
+    shared.publish()
+  }
+}
+
+let confirmations = ConfirmationCenter()
+
+/// The gate itself, hung on target resolution with every other boundary check.
+///
+/// Order matters: the takeover and custody checks run first, so an operation that
+/// is going to be refused anyway never puts a question in front of the user.
+func guardDestructiveConfirmed(pid: pid_t, element: AXUIElement?) throws {
+  guard let intent = destructiveIntent(pid: pid, element: element) else { return }
+  let app = NSRunningApplication(processIdentifier: pid)
+  let who = app?.localizedName ?? app?.bundleIdentifier ?? "pid \(pid)"
+  switch effectiveDestructiveMode() {
+  case .allow:
+    return
+  case .deny:
+    throw HelperError(
+      "destructive_deny_by_policy: destructive operations are set to \"deny\" for this "
+        + "conversation or this machine, so \(intent.op) in \"\(who)\" was refused WITHOUT "
+        + "showing anything — not being interrupted is the whole point of that setting. Do "
+        + "not retry and do not look for another route to the same effect. Only the USER can "
+        + "change it: the 「危险操作」 item for this conversation in the menu bar panel, or "
+        + "\"destructive\":{\"mode\":\"ask\"} in \(configFileURL().path). The agent cannot "
+        + "edit either. Tell them what you were trying to do and let them decide.")
+  case .ask:
+    break
+  }
+  let key = destructiveAppKey(pid)
+  if shared.destructiveGranted(key) { return }  // 本会话允许, already given for this app
+  switch confirmations.ask(app: who, operation: intent.op, label: intent.label) {
+  case .once:
+    return
+  case .session:
+    shared.grantDestructive(key)
+    return
+  case .deny:
+    throw HelperError(
+      "destructive_declined: a person answered 拒绝 to \(intent.op) in \"\(who)\". This was a "
+        + "HUMAN decision made at the keyboard — not a policy, not a bug, and not something to "
+        + "work around. Do NOT retry it, and do not reach the same effect another way (a "
+        + "different button, a menu item, a keyboard shortcut). Nothing was done. Tell the user "
+        + "plainly what you were about to do and why, then wait. If THEY ask you to go ahead, "
+        + "calling again raises a fresh prompt for them to answer.")
+  case .timeout:
+    throw HelperError(
+      "destructive_timeout: nobody answered the confirmation for \(intent.op) in \"\(who)\" "
+        + "within \(CONFIRM_TIMEOUT_MS / 1000)s, so it was refused. This is a TIMEOUT, NOT a "
+        + "refusal — the prompt never steals focus (by design, so it cannot capture a keystroke "
+        + "and approve itself), which also means it is easy to miss when nobody is at the "
+        + "machine. Nothing was done. Say what you were about to do and ask whether to go "
+        + "ahead; if they say yes, calling again raises a fresh prompt they can answer.")
+  }
+}
+
 /// The single funnel every command's target passes through.
 ///
 /// The guards used to hang off each command function, one call at a time. That
@@ -2426,11 +2965,17 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
 /// RESOLUTION, not on tool names, so nothing can reach a target without passing
 /// it. Here every command resolves its target through `resolveApp` or
 /// `refs.lookup`, so both call this and there is no third road.
-func enforceBoundaries(pid: pid_t) throws {
+/// `element` is supplied only by the ref-addressed half (RefRegistry.lookup) and
+/// only matters to the destructive gate, which decides from a control's LABEL.
+func enforceBoundaries(pid: pid_t, element: AXUIElement? = nil) throws {
   try guardTextInputAllowed(pid)  // text-input tier: type/key/set_value/type_shell
   guard MUTATING_COMMANDS.contains(currentCommand) else { return }
   try guardNotUserControlled(pid)
   try guardNotOtherAgentsApp(pid)
+  // Last, so an operation already destined to be refused never asks the user a
+  // question about it. This one can BLOCK the stdin thread for up to a minute
+  // while a person answers — see ConfirmationCenter.ask.
+  try guardDestructiveConfirmed(pid: pid, element: element)
 }
 
 /// Hide a locked app's overlay across an agent HID op so the click does not land
@@ -2468,6 +3013,17 @@ struct AgentIdentity {
   var session = ""                // one MCP server process == one conversation
   var label = ""                  // what the agent says it is working on right now
   var startedAt = Date()
+  /// The per-conversation destructive-operation mode the USER picked in the menu
+  /// bar panel: "" (follow the global config), "ask", "allow" or "deny". Policy
+  /// rather than identity, but it travels with the conversation and the panel
+  /// reads it per conversation group — including other helpers', which arrive
+  /// through the same published file. Kept here so there is one shape to parse.
+  var destructiveMode = ""
+  /// A one-line summary of a confirmation this conversation is waiting on. Read
+  /// from other helpers' published files so the single panel can surface theirs;
+  /// our own comes straight from `confirmations.pending`, which is not a timer
+  /// tick behind.
+  var pendingConfirm = ""
 
   /// How the conversation is named in the panel. The agent's own task label wins
   /// (it is the most specific), then the conversation's real title; the raw
@@ -2604,6 +3160,11 @@ final class SharedState {
       "label": identity.label,
       "conversation": identity.conversation,
       "origin": identity.origin,
+      "destructiveMode": identity.destructiveMode,
+      // So whichever helper draws the panel can point at a confirmation waiting in
+      // ANY conversation, not just its own. The panel deliberately never takes
+      // focus, so the fixed anchor is how it gets found.
+      "pendingConfirm": confirmations.pending.map { "\($0.app)：\($0.operation)" } ?? "",
       "startedAt": ISO8601DateFormatter().string(from: identity.startedAt),
       "entries": rows,
     ]
@@ -2822,6 +3383,94 @@ final class SharedState {
     overlays.updateTap()
   }
 
+  // ---- destructive policy that outlives this process ----
+  //
+  // Same problem as the locks above, and it bites harder: clients reap idle MCP
+  // servers constantly and the helper dies with them, so a 本会话允许 held only in
+  // memory would evaporate within minutes and the user would be asked again about
+  // the very app they just approved — which is exactly the "the dialog fires
+  // constantly" failure that gets features like this switched off for good.
+  //
+  // Two things persist per session: the grants 本会话允许 handed out (keyed by
+  // app), and the per-conversation mode the user picked in the menu bar panel.
+  private let policyLock = NSLock()  // read on the stdin thread, written on main
+  private var destructiveGrants: [String: Date] = [:]
+
+  private var destructiveFile: URL {
+    agentsDir().appendingPathComponent("\(safeSession).destructive.json")
+  }
+
+  /// The same read-before-write invariant as persistLocks, for the same reason: a
+  /// fresh helper starts with no grants and no mode, so ANY write before the
+  /// restore would erase the file that records them — deleting the state moments
+  /// before the restore goes looking for it. That is how the first version of
+  /// persistLocks lost what it existed to keep; it is an invariant here, not a hope.
+  private var destructiveRestoreAttempted = false
+
+  func destructiveGranted(_ key: String) -> Bool {
+    policyLock.lock()
+    defer { policyLock.unlock() }
+    guard let at = destructiveGrants[key] else { return false }
+    if Date().timeIntervalSince(at) > DESTRUCTIVE_GRANT_TTL {
+      destructiveGrants.removeValue(forKey: key)
+      return false
+    }
+    return true
+  }
+
+  func grantDestructive(_ key: String) {
+    policyLock.lock()
+    destructiveGrants[key] = Date()
+    policyLock.unlock()
+    // Called from the stdin thread; persisting reads `identity` and writes a file,
+    // both of which every other caller does from main. Keep it single-threaded.
+    onMain { self.persistDestructive() }
+  }
+
+  func persistDestructive() {
+    guard !identity.session.isEmpty, destructiveRestoreAttempted else { return }
+    policyLock.lock()
+    let grants = destructiveGrants
+    policyLock.unlock()
+    let mode = identity.destructiveMode
+    if grants.isEmpty && mode.isEmpty {
+      try? FileManager.default.removeItem(at: destructiveFile)
+      return
+    }
+    let iso = ISO8601DateFormatter()
+    var rows: [String: String] = [:]
+    for (k, v) in grants { rows[k] = iso.string(from: v) }
+    let payload: [String: Any] = ["at": iso.string(from: Date()), "mode": mode, "grants": rows]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    writePrivate(data, to: destructiveFile)
+  }
+
+  func restoreDestructive() {
+    guard !identity.session.isEmpty, !destructiveRestoreAttempted else { return }
+    defer { destructiveRestoreAttempted = true }  // unblocks persisting — read first
+    guard let data = try? Data(contentsOf: destructiveFile),
+      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    else { return }
+    let iso = ISO8601DateFormatter()
+    // A "deny" mode is restored unconditionally; everything permissive expires.
+    // Loosening on a timer would be the one direction of drift that cannot be
+    // defended — a user who told this conversation to refuse must not find it
+    // asking again (or worse, allowing) because four hours went by.
+    let mode = (obj["mode"] as? String) ?? ""
+    let stale = (obj["at"] as? String).flatMap { iso.date(from: $0) }
+      .map { Date().timeIntervalSince($0) > DESTRUCTIVE_GRANT_TTL } ?? true
+    if mode == "deny" || !stale { identity.destructiveMode = mode }
+    guard !stale else { return }
+    policyLock.lock()
+    for (k, v) in (obj["grants"] as? [String: String]) ?? [:] {
+      guard let at = iso.date(from: v),
+        Date().timeIntervalSince(at) <= DESTRUCTIVE_GRANT_TTL
+      else { continue }
+      destructiveGrants[k] = at
+    }
+    policyLock.unlock()
+  }
+
   func releaseApp(_ pid: pid_t) {
     guard claimed.contains(pid) else { return }
     try? FileManager.default.removeItem(at: claimFile(pid))
@@ -2876,6 +3525,8 @@ final class SharedState {
       id.conversationTitle = obj["conversationTitle"] as? String ?? ""
       id.session = obj["session"] as? String ?? ""
       id.label = obj["label"] as? String ?? ""
+      id.destructiveMode = obj["destructiveMode"] as? String ?? ""
+      id.pendingConfirm = obj["pendingConfirm"] as? String ?? ""
       if let s = obj["startedAt"] as? String,
         let d = ISO8601DateFormatter().date(from: s)
       { id.startedAt = d }
@@ -2967,10 +3618,11 @@ final class SharedState {
 
   // ---- inbox: acting on a window another helper owns ----
 
-  func send(_ command: String, session: String, pid: pid_t) {
+  func send(_ command: String, session: String, pid: pid_t, extra: [String: Any] = [:]) {
     let file = agentsDir().appendingPathComponent(
       "\(session.replacingOccurrences(of: "/", with: "_")).cmd")
-    let line = ["cmd": command, "pid": Int(pid)] as [String: Any]
+    var line = ["cmd": command, "pid": Int(pid)] as [String: Any]
+    for (k, v) in extra { line[k] = v }
     guard let data = try? JSONSerialization.data(withJSONObject: line),
       var text = String(data: data, encoding: .utf8)
     else { return }
@@ -3010,6 +3662,17 @@ final class SharedState {
         overlays.unlock(pid)
       case "forget":
         agentOpenedPids.remove(pid)
+      // The panel is drawn by ONE helper for the whole machine, so setting another
+      // conversation's destructive mode — or answering its confirmation — is a
+      // line in its inbox; the state and the panel both belong to that process.
+      case "destructive_mode":
+        identity.destructiveMode = (obj["mode"] as? String) ?? ""
+        persistDestructive()
+        publish()
+      case "confirm_answer":
+        guard let a = (obj["answer"] as? String).flatMap(ConfirmOutcome.init(rawValue:))
+        else { continue }
+        confirmations.answer(a)
       default: continue
       }
     }
@@ -3031,6 +3694,7 @@ func cmdIdentify(_ params: [String: Any]) -> [String: Any] {
   // Only now do we know which session's belongings are ours to reclaim.
   onMain {
     shared.restoreLocks()
+    shared.restoreDestructive()
     shared.publish()
   }
   return [
@@ -3066,12 +3730,28 @@ func cmdSetLabel(_ params: [String: Any]) throws -> [String: Any] {
 final class StatusBarController: NSObject, NSMenuDelegate {
   private var item: NSStatusItem?
 
+  /// Built once, not per refresh. refreshTitle runs on the same main-thread tick
+  /// that publishes the keyboard-block snapshot, and the block FAILS OPEN if that
+  /// snapshot goes stale for two seconds — so anything recurring here is charged
+  /// against a safety guarantee, not just against smoothness. Symbol lookups are
+  /// cheap, but "cheap on a timer next to the tap" is exactly the reasoning that
+  /// went wrong once already (see the note in tick()).
+  private lazy var idleImage: NSImage? = {
+    let i = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Agent on Mac")
+    i?.isTemplate = true
+    return i
+  }()
+  private lazy var pendingImage: NSImage? = {
+    let i = NSImage(
+      systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "待确认")
+    i?.isTemplate = true
+    return i
+  }()
+
   func install() {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     if let button = item.button {
-      button.image = NSImage(
-        systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Agent on Mac")
-      button.image?.isTemplate = true
+      button.image = idleImage
       button.imagePosition = .imageLeading
     }
     let menu = NSMenu()
@@ -3086,6 +3766,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   /// this helper's, because that is the number the user actually cares about.
   func refreshTitle() {
     guard let item = item, let button = item.button else { return }
+    // A confirmation waiting for an answer overrides everything below, INCLUDING
+    // "this helper does not draw the panel". The prompt deliberately never takes
+    // focus, so the status item is the only always-visible thing pointing at it —
+    // hiding it because some other helper owns the panel would leave a 60-second
+    // deadline with nothing on screen to find.
+    if let p = confirmations.pending {
+      item.isVisible = true
+      if button.image !== pendingImage { button.image = pendingImage }
+      button.title = " 待确认"
+      button.toolTip = "「\(p.app)」\(p.operation) — 等待你确认；无人回应即拒绝"
+      return
+    }
+    // Back to the ordinary icon: it may have been swapped while a prompt was up.
+    if button.image !== idleImage { button.image = idleImage }
     // Exactly one panel on the machine. Without this every agent client would add
     // its own icon, each able to answer only for itself.
     guard shared.isOwner else {
@@ -3149,6 +3843,22 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     let all = shared.everything()
     let total = all.reduce(0) { $0 + $1.entries.count }
 
+    // Anything waiting on a human goes FIRST and cannot be scrolled past: it has a
+    // deadline, and the panel it belongs to never takes focus on purpose, so this
+    // is the anchor that has to point at it. Ours comes from memory (a published
+    // file is up to a tick stale); everyone else's from their published state.
+    var pendingRows = 0
+    if let p = confirmations.pending {
+      menu.addItem(confirmRow(app: p.app, operation: p.operation, session: identity.session))
+      pendingRows += 1
+    }
+    for (id, _) in all
+    where !id.pendingConfirm.isEmpty && id.session != identity.session && !id.session.isEmpty {
+      menu.addItem(confirmRow(app: id.origin, operation: id.pendingConfirm, session: id.session))
+      pendingRows += 1
+    }
+    if pendingRows > 0 { menu.addItem(.separator()) }
+
     if total == 0 {
       menu.addItem(row("没有 agent 在操作任何应用", "agent 开始操作时会出现在这里"))
       return
@@ -3173,6 +3883,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
       convo.representedObject = id.session
       convo.indentationLevel = 1
       menu.addItem(convo)
+      menu.addItem(destructiveModeItem(id))
     }
 
     menu.addItem(.separator())
@@ -3285,6 +3996,72 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     sub.addItem(infoRow("来自 \(e.origin)"))
     sub.addItem(infoRow("对话：\(e.conversation)"))
     return sub
+  }
+
+  /// The per-conversation destructive-operation mode — this project's equivalent
+  /// of a TUI permission mode, and the panel is its right home because it is the
+  /// fixed anchor that already exists. It is set by a PERSON here; nothing on the
+  /// MCP surface can read or write it.
+  private func destructiveModeItem(_ id: AgentIdentity) -> NSMenuItem {
+    let mi = NSMenuItem(title: "危险操作（删除 / 退出）…", action: nil, keyEquivalent: "")
+    mi.indentationLevel = 1
+    let sub = NSMenu()
+    let choices: [(String, String)] = [
+      ("跟随全局设置（当前：\(configDestructiveMode().rawValue)）", ""),
+      ("每次询问", "ask"),
+      ("本会话允许", "allow"),
+      ("本会话拒绝", "deny"),
+    ]
+    for (label, value) in choices {
+      let item = NSMenuItem(
+        title: label, action: #selector(setDestructiveMode(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = ["session": id.session, "mode": value]
+      item.state = id.destructiveMode == value ? .on : .off
+      sub.addItem(item)
+    }
+    mi.submenu = sub
+    return mi
+  }
+
+  /// A confirmation waiting for an answer, answerable right here. The floating
+  /// panel is the primary surface, but it can be missed (it never steals focus,
+  /// and it can end up on another Space), and the deadline runs either way.
+  private func confirmRow(app: String, operation: String, session: String) -> NSMenuItem {
+    let mi = row("⚠️  等待你确认：\(app)", operation)
+    let sub = NSMenu()
+    for (label, outcome) in [("拒绝", "deny"), ("允许一次", "once"), ("本会话允许", "session")] {
+      let item = NSMenuItem(title: label, action: #selector(answerConfirm(_:)), keyEquivalent: "")
+      item.target = self
+      item.representedObject = ["session": session, "answer": outcome]
+      sub.addItem(item)
+    }
+    mi.submenu = sub
+    return mi
+  }
+
+  @objc private func setDestructiveMode(_ sender: NSMenuItem) {
+    guard let d = sender.representedObject as? [String: String],
+      let session = d["session"], let mode = d["mode"]
+    else { return }
+    if session == identity.session {
+      identity.destructiveMode = mode
+      shared.persistDestructive()
+      shared.publish()  // republish now, or the tick makes the menu look unchanged
+    } else {
+      shared.send("destructive_mode", session: session, pid: 0, extra: ["mode": mode])
+    }
+  }
+
+  @objc private func answerConfirm(_ sender: NSMenuItem) {
+    guard let d = sender.representedObject as? [String: String],
+      let session = d["session"], let a = d["answer"]
+    else { return }
+    if session == identity.session {
+      confirmations.answer(ConfirmOutcome(rawValue: a) ?? .deny)
+    } else {
+      shared.send("confirm_answer", session: session, pid: 0, extra: ["answer": a])
+    }
   }
 
   private func infoRow(_ s: String) -> NSMenuItem {
@@ -3542,6 +4319,7 @@ func cmdTestStallMain(_ params: [String: Any]) throws -> [String: Any] {
 
 func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   currentCommand = cmd  // read by noteAction, via resolveApp / refs.lookup
+  currentParams = params  // read by the destructive gate, same funnel
   switch cmd {
   case "health": return cmdHealth(params)
   case "lock": return try cmdLock(params)
