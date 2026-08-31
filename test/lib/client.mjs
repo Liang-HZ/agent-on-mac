@@ -57,6 +57,96 @@ export function startClient(env = {}) {
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------------------------------------------------------------------------
+// Foreground sessions for the suites whose assertions NEED the front (takeover,
+// tapstall, e2e's cmd+s micro-activations). Three layers, all sharing the same
+// goal: an attended machine is left alone.
+//
+//   idle gate     - aom-hidkey idle reads seconds since the last human input
+//                   from the HID system state. The suite asks before entering a
+//                   foreground section and skips (loudly, counted) if the person
+//                   is at the keyboard. CGEventPostToPid does not feed that
+//                   state, so the agent channel cannot make an attended machine
+//                   look idle.
+//   expect-front  - aom-hidkey --expect-front refuses (exit 2, posts nothing)
+//                   unless the named app is frontmost at the instant of posting.
+//                   The caller's own frontmost check runs 1-2s earlier and the
+//                   race in between is exactly how an injected Escape once
+//                   reached the terminal running the suite, which read it as a
+//                   user interrupt and killed the run.
+//   focus restore - snapshot the person's frontmost app before taking the front
+//                   and activate it back after, so a brief absence comes home to
+//                   an unchanged screen.
+import { execSync } from "node:child_process";
+
+export const HIDKEY = join(ROOT, "bin", "aom-hidkey");
+
+export function humanIdleSeconds() {
+  return Number(execSync(`"${HIDKEY}" idle`).toString().trim());
+}
+
+/// True when the person is away: no key, click, move or scroll for IDLE_SECS.
+/// Exported so a suite can warn once ("fg assertions will wait for idle") and a
+/// caller can decide to sleep-and-retry instead of skipping outright.
+export const IDLE_SECS = 8;
+export const machineIdle = () => humanIdleSeconds() >= IDLE_SECS;
+
+/// How long a foreground section may wait for the machine to go idle before
+/// giving up and skipping (default 30s). Idle-wait turns "person is typing" from
+/// a hard skip into "run when they leave", which is the whole point.
+export const FG_WAIT_MS = Number(process.env.AOM_FG_WAIT_MS || 30_000);
+
+export async function waitMachineIdle(ms = FG_WAIT_MS, everyMs = 500) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (machineIdle()) return true;
+    await sleep(everyMs);
+  }
+  return machineIdle();
+}
+
+/// The person's app before a suite takes the foreground. Null = nothing to
+/// restore (also the answer while they are away, when frontmost is whatever
+/// they left open - still worth restoring, so null only on lookup failure).
+export function frontmostName() {
+  return execSync(
+    `osascript -e 'tell application "System Events" to get name of first application process whose frontmost is true'`
+  ).toString().trim();
+}
+
+/// Snapshot the frontmost app, then run `body`, then put it back. The restore is
+/// best-effort: activate() is asynchronous and the person may have taken the
+/// focus back themselves mid-body (in which case restoring would steal THEIR
+/// focus - so only restore if we still hold the front via the fixture).
+/// `isOurs` is the suite's own "the fixture is frontmost right now" check.
+export async function withForegroundRestored(snapshotName, isOurs, body) {
+  try {
+    await body();
+  } finally {
+    if (snapshotName && (await isOurs())) {
+      try {
+        execSync(`osascript -e 'tell application "${snapshotName}" to activate'`);
+      } catch {}
+    }
+  }
+}
+
+/// Post a "user" HID event through aom-hidkey with both guards armed. Returns
+/// true if the event was posted, false if a guard refused (caller decides to
+/// skip the dependent assertion). `front` is the app name the event must land
+/// in, e.g. "aom-fixture" for the locked-fixture assertions.
+export function postUserEvent(args, front) {
+  const guarded = front ? `--expect-front "${front}" ` : "";
+  try {
+    execSync(`"${HIDKEY}" ${guarded}${args}`);
+    return true;
+  } catch (e) {
+    const out = String(e.stdout || e.stderr || e.message);
+    if (e.status === 2 && /GUARD/.test(out)) return false; // refused, not failed
+    throw e; // a real posting failure - the suite must hear about it
+  }
+}
+
 let failed = 0;
 let skipped = 0;
 export function check(name, cond, extra = "") {

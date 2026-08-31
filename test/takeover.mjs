@@ -14,7 +14,7 @@ import { spawn } from "node:child_process";
 import { existsSync, statSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startClient, check, failures, sleep, ROOT } from "./lib/client.mjs";
+import { startClient, check, failures, sleep, ROOT, machineIdle, waitMachineIdle, frontmostName, postUserEvent, humanIdleSeconds } from "./lib/client.mjs";
 
 // Almost every assertion here needs the fixture to be frontmost, which cannot be
 // forced while a human is using the machine. Skipping then is right — but a run
@@ -78,14 +78,43 @@ const frontToBack = () =>
 try {
   execSync("pkill -f aom-fixture");
 } catch {}
-// regular (not accessory) so it can actually be frontmost — the input block is
-// scoped to the locked app being in front, so that is the only real scenario
+
+// The suite is about to hold the foreground for ~10s. Two promises to the person
+// at the keyboard, in their order of importance:
+//   1. if they are HERE (input in the last IDLE_SECS), skip every foreground
+//      section loudly rather than fight them for the focus - an attended machine
+//      is the exact scenario the HID guards exist for;
+//   2. if they are away, remember their frontmost app and hand it back at the
+//      end, so a brief absence comes home to an unchanged screen.
+// The wait in between (AOM_FG_WAIT_MS, default 30s) turns "person is typing"
+// into "run when they leave" instead of a hard skip.
+let USER_APP = null; // their frontmost app at entry, for the focus restore
+let FG_HELD = false; // true while this suite owes them the front back
+if (await waitMachineIdle()) {
+  USER_APP = frontmostName();
+} else {
+  skip(
+    `ALL foreground assertions - 人在用机器（最近输入 ${humanIdleSeconds().toFixed(1)}s 前）。` +
+      `前台断言需要独占键盘焦点；人在场时不抢。AOM_FG_WAIT_MS 可加长等待。`
+  );
+}
+
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   detached: false,
   env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
 });
 await sleep(1500);
+
+// The user was away at entry, but they may have come back while the fixture was
+// starting. Re-check before taking the front: the idle gate above is a gate on
+// ENTRY, this is the gate on USE.
+if (USER_APP !== null && !machineIdle()) {
+  skip(
+    `ALL foreground assertions - 人回来了（启动 fixture 期间有输入）。不抢前台，跳过。`
+  );
+  USER_APP = null;
+}
 
 // Same isolation as above: this suite calls desktop_quit to prove a takeover
 // refuses it, and if the takeover setup ever fails that call would fall through
@@ -110,12 +139,16 @@ async function fixtureIsFront() {
 
 /// Wait until the fixture is really frontmost. Activation is asynchronous, and
 /// posting a "user" keystroke before it lands sends it to whatever is still in
-/// front — which shows up as a phantom failure of the control case.
+/// front - which shows up as a phantom failure of the control case.
+/// When the gate closed (FG_GATE=null), this never activates: the person is at
+/// the keyboard, and every dependent assertion is skipped instead.
 async function waitFront(ms = 3000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     if (await fixtureIsFront()) return true;
-    await sleep(150);
+    if (USER_APP === null) return false; // gate closed - do not fight them
+    await c.tool("desktop_activate", APP);
+    await sleep(300);
   }
   return false;
 }
@@ -203,7 +236,7 @@ check(
 
 // the asymmetry that makes the whole feature worth having: the SAME keyboard
 // block that swallows the user's keys must leave the agent's typing untouched
-await c.tool("desktop_activate", APP);
+if (USER_APP !== null) await c.tool("desktop_activate", APP);
 await sleep(600);
 const field = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
   .elements?.[0]?.ref;
@@ -220,7 +253,7 @@ if (field) {
 }
 
 // ------------------------------------------------- the user's keys are blocked
-await c.tool("desktop_activate", APP);
+if (USER_APP !== null) await c.tool("desktop_activate", APP);
 if (await waitFront()) {
   // clear the field, then fire a REAL hid keystroke as the user would
   const f2 = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
@@ -228,10 +261,13 @@ if (await waitFront()) {
   await c.tool("desktop_set_value", { ref: f2, value: "" });
   await c.tool("desktop_click", { ref: f2 });
   await sleep(250);
-  execSync(`"${POSTER}" key Z`);
+  const landed = postUserEvent("key Z", "aom-fixture");
   await sleep(900); // generous: an unblocked keystroke lands well inside this
   const afterBlocked = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
   const blockedText = JSON.stringify(afterBlocked.elements || []);
+  if (!landed) {
+    skip("user HID keystroke is suppressed while locked - guard refused (front changed)");
+  } else
   check(
     "user HID keystroke is suppressed while locked",
     !blockedText.includes('"Z"'),
@@ -242,15 +278,21 @@ if (await waitFront()) {
   // the one that matters most: Cmd-Option-Esc is the OS's own Force Quit, and
   // losing it means the user's last resort is gone exactly when they want it.
   // Asserted against the fixture's key log because Escape types no character.
-  execSync(`"${POSTER}" code 53`); // Escape
+  const escLanded = postUserEvent("code 53", "aom-fixture"); // Escape
   await sleep(700);
+  if (!escLanded) {
+    skip("Escape passes through the keyboard block - guard refused (front changed)");
+  } else
   check(
     "Escape passes through the keyboard block",
     /53/.test(await keyLog()),
     await keyLog()
   );
-  execSync(`"${POSTER}" code 6`); // z — an ordinary key, must NOT get through
+  const ordLanded = postUserEvent("code 6", "aom-fixture"); // z - an ordinary key, must NOT get through
   await sleep(700);
+  if (!ordLanded) {
+    skip("an ordinary key is still blocked right after Escape passed - guard refused");
+  } else
   check(
     "an ordinary key is still blocked right after Escape passed",
     !/\b6\b/.test(await keyLog()),
@@ -261,8 +303,11 @@ if (await waitFront()) {
   // Cmd-Q from the user would close or quit the window the agent is working in.
   // Cmd-D is the fixture's own "Do Thing" menu item, so its arrival is visible.
   const beforeCmdD = await statusText();
-  execSync(`"${POSTER}" code 2 cmd`);
+  const cmdDLanded = postUserEvent("code 2 cmd", "aom-fixture");
   await sleep(800);
+  if (!cmdDLanded) {
+    skip("a Cmd- menu shortcut is blocked as well - guard refused (front changed)");
+  } else
   check(
     "a Cmd- menu shortcut is blocked as well",
     (await statusText()) === beforeCmdD && !/menu:do-thing/.test(await statusText()),
@@ -271,19 +316,25 @@ if (await waitFront()) {
 
   // unlock, same keystroke must now land — proves the block, not a broken poster
   await c.tool("desktop_unlock", APP);
-  await c.tool("desktop_activate", APP);
+  if (USER_APP !== null) await c.tool("desktop_activate", APP);
   if (await waitFront()) {
     // every read invalidates refs, and the assertion above did one — re-find
     const f3 = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
       .elements?.[0]?.ref;
     await c.tool("desktop_click", { ref: f3 });
     await sleep(250);
-    execSync(`"${POSTER}" key Z`);
+    const z2 = postUserEvent("key Z", "aom-fixture");
+    if (!z2) {
+      skip("same keystroke lands once unlocked (control) - guard refused");
+    } else
     check("same keystroke lands once unlocked (control)", await waitFieldValue("Z"));
     // and the same for the menu shortcut, so "blocked" above means blocked and
     // not merely "this fixture ignores Cmd-D"
-    execSync(`"${POSTER}" code 2 cmd`);
+    const cd2 = postUserEvent("code 2 cmd", "aom-fixture");
     await sleep(800);
+    if (!cd2) {
+      skip("same Cmd- shortcut lands once unlocked (control) - guard refused");
+    } else
     check(
       "same Cmd- shortcut lands once unlocked (control)",
       /menu:do-thing/.test(await statusText()),
@@ -309,7 +360,7 @@ async function plainButtonPoint() {
   return fr ? [fr[0] + Math.floor(fr[2] / 2), fr[1] + Math.floor(fr[3] / 2)] : null;
 }
 await c.tool("desktop_lock", { ...APP, keyboard: true });
-await c.tool("desktop_activate", APP);
+if (USER_APP !== null) await c.tool("desktop_activate", APP);
 if (await waitFront()) {
   // put the status label in a known state that a click would change
   const sheetRef = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }))
@@ -321,8 +372,11 @@ if (await waitFront()) {
   if (!pt) {
     skip("user-click assertion — could not locate Plain Button's frame");
   } else {
-    execSync(`"${POSTER}" click ${pt[0]} ${pt[1]}`);
+    const clickLanded = postUserEvent(`click ${pt[0]} ${pt[1]}`, "aom-fixture");
     await sleep(700);
+    if (!clickLanded) {
+      skip("user HID click is blocked by the scrim while locked - guard refused (front changed)");
+    } else
     check(
       "user HID click is blocked by the scrim while locked",
       (await statusText()) === before,
@@ -334,11 +388,14 @@ if (await waitFront()) {
     // while the scrim blocked nothing at all.
     await c.tool("desktop_unlock", APP);
     await sleep(400);
-    await c.tool("desktop_activate", APP);
+    if (USER_APP !== null) await c.tool("desktop_activate", APP);
     if (await waitFront()) {
       const pt2 = await plainButtonPoint();
-      execSync(`"${POSTER}" click ${pt2[0]} ${pt2[1]}`);
+      const ctlClick = postUserEvent(`click ${pt2[0]} ${pt2[1]}`, "aom-fixture");
       await sleep(800);
+      if (!ctlClick) {
+        skip("same click lands once unlocked (control) - guard refused");
+      } else
       check(
         "same click lands once unlocked (control)",
         /clicked:plain/.test(await statusText()),
@@ -368,7 +425,10 @@ let lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
 const chip = lockEntry?.chip;
 check("lock_status reports the chip position", Array.isArray(chip), JSON.stringify(lockEntry));
 if (chip && (await fixtureIsFront())) {
-  execSync(`"${POSTER}" click ${chip[0] + Math.floor(chip[2] / 2)} ${chip[1] + Math.floor(chip[3] / 2)}`);
+  const chipClicked = postUserEvent(
+    `click ${chip[0] + Math.floor(chip[2] / 2)} ${chip[1] + Math.floor(chip[3] / 2)}`,
+    "aom-fixture"
+  );
   await sleep(600);
   r = await c.tool("desktop_lock_status", {});
   lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
@@ -431,8 +491,11 @@ if (chip && (await fixtureIsFront())) {
   // user can never hand control back. So work in the app first, THEN hand back.
   const padPt = await plainButtonPoint();
   if (padPt) {
-    execSync(`"${POSTER}" click ${padPt[0]} ${padPt[1]}`);
+    const padClicked = postUserEvent(`click ${padPt[0]} ${padPt[1]}`, "aom-fixture");
     await sleep(800);
+    if (!padClicked) {
+      skip("the user's clicks reach the app while they hold control - guard refused");
+    } else
     check(
       "the user's clicks reach the app while they hold control",
       /clicked:plain/.test(await statusText()),
@@ -444,10 +507,11 @@ if (chip && (await fixtureIsFront())) {
   r = await c.tool("desktop_lock_status", {});
   const chip2 = (r.locks || []).find((l) => /fixture/i.test(l.name))?.chip;
   if (!chip2) {
-    skip("give-back — no chip position reported");
+    skip("give-back - no chip position reported");
   } else {
-    execSync(
-      `"${POSTER}" click ${chip2[0] + Math.floor(chip2[2] / 2)} ${chip2[1] + Math.floor(chip2[3] / 2)}`
+    const chip2Clicked = postUserEvent(
+      `click ${chip2[0] + Math.floor(chip2[2] / 2)} ${chip2[1] + Math.floor(chip2[3] / 2)}`,
+      "aom-fixture"
     );
     await sleep(700);
     r = await c.tool("desktop_lock_status", {});
@@ -565,26 +629,43 @@ await c.tool("desktop_lock", APP); // restore for the assertions below
 // block is scoped to "the locked app is frontmost"; if that scoping ever breaks,
 // the user loses their keyboard system-wide, which is the worst bug this feature
 // could have. Keep the fixture LOCKED and type into a different app as the user.
-await c.tool("desktop_open", { app: "TextEdit", activate: true });
+// The spill-over assertion needs TextEdit frontmost, which is a foreground
+// hold like any other: gated, not forced, when the person is at the keyboard.
+const spilloverOpened = USER_APP !== null
+  ? await c.tool("desktop_open", { app: "TextEdit", activate: true })
+  : null;
+const spilloverGate = !!spilloverOpened?.app;
 await sleep(1500);
-await c.tool("desktop_key", { app: "TextEdit", key: "cmd+n", activate: true });
+if (spilloverGate)
+  await c.tool("desktop_key", { app: "TextEdit", key: "cmd+n", activate: true });
 await sleep(1500);
-const ta = (await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] }))
-  .elements?.[0]?.ref;
+const ta = spilloverGate
+  ? (await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] }))
+      .elements?.[0]?.ref
+  : null;
 if (ta) {
   await c.tool("desktop_click", { ref: ta });
-  await c.tool("desktop_activate", { app: "TextEdit" });
+  if (USER_APP !== null) await c.tool("desktop_activate", { app: "TextEdit" });
   await sleep(900);
   const front = ((await c.tool("desktop_apps", {})).apps || []).find((a) => a.frontmost);
   if (/TextEdit/i.test(front?.name || "")) {
-    execSync(`"${POSTER}" key Q`);
+    // Q must land in TextEdit - while the fixture is locked in the background,
+    // proving the block does not spill into other apps. Expect-front also
+    // refuses if the person took the focus mid-assertion, which is the honest
+    // outcome here: a stray Q in their app would be exactly the spill this
+    // assertion says cannot happen.
+    const qLanded = postUserEvent("key Q", "TextEdit");
     await sleep(900);
-    const te = await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] });
-    check(
-      "a lock on one app leaves the user's keyboard working in another",
-      JSON.stringify(te.elements || []).includes("Q"),
-      JSON.stringify(te.elements || []).slice(0, 160)
-    );
+    if (!qLanded) {
+      skip("a lock on one app leaves the user's keyboard working in another - guard refused");
+    } else {
+      const te = await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] });
+      check(
+        "a lock on one app leaves the user's keyboard working in another",
+        JSON.stringify(te.elements || []).includes("Q"),
+        JSON.stringify(te.elements || []).slice(0, 160)
+      );
+    }
     // The fixture is still locked while the user works in TextEdit: its overlay
     // must have fallen behind TextEdit. If it floats, the agent driving anything
     // in the background covers the user's screen — the exact failure this design
@@ -806,7 +887,7 @@ check(
 // the helper gives the user their keyboard back. Nothing else asserts it, and it
 // is the last line of defence behind every other guard here.
 await c.tool("desktop_lock", { ...APP, keyboard: true });
-await c.tool("desktop_activate", APP);
+if (USER_APP !== null) await c.tool("desktop_activate", APP);
 if (await waitFront()) {
   // Kill OUR helper only — see helperPid above for why never "all of them".
   if (HELPER_PID) {
@@ -822,7 +903,10 @@ if (await waitFront()) {
       .elements?.[0]?.ref;
     await c.tool("desktop_click", { ref: fld });
     await sleep(250);
-    execSync(`"${POSTER}" key K`);
+    const kLanded = postUserEvent("key K", "aom-fixture");
+    if (!kLanded) {
+      skip("the user's keyboard works again after the helper dies - guard refused");
+    } else
     check("the user's keyboard works again after the helper dies", await waitFieldValue("K"));
     check(
       "no lock survives the helper's death",
@@ -848,6 +932,18 @@ r = await c.tool("desktop_lock_status", {});
 check("lock is dropped when the locked app exits", (r.locks || []).length === 0, JSON.stringify(r.locks));
 
 c.kill();
+
+// Give the front back. Only if we still hold it (fixture frontmost): if the
+// person took over mid-run, activating their app would STEAL it from them -
+// the restore must never be the theft. USER_APP is null exactly when the idle
+// gate closed, and then we never held the front at all.
+try {
+  if (USER_APP && (await fixtureIsFront())) {
+    execSync(`osascript -e 'tell application "${USER_APP}" to activate'`);
+    await sleep(300);
+  }
+} catch {}
+
 console.log(`\n${failures()} failure(s), ${skipped} skipped`);
 if (skipped > 0) {
   console.log(

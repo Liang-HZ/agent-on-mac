@@ -8,15 +8,65 @@
 //        aom-hidkey code <keycode> [mods] (a raw key, e.g. 53 = Escape;
 //                                          mods: comma list of cmd,shift,alt,ctrl)
 //        aom-hidkey click <x> <y>         (screen coords, top-left origin)
+//        aom-hidkey idle                  (print seconds since the last human
+//                                          input; posts nothing)
+//        --expect-front <name> before any mode: refuse (exit 2, nothing posted)
+//                                          unless `name` is the frontmost app
+//                                          at the moment of posting
 //
-// `code` exists because the interesting keys for the takeover block — Escape and
-// the escape-hatch combos — type no character, so a unicode-payload event cannot
+// `code` exists because the interesting keys for the takeover block - Escape and
+// the escape-hatch combos - type no character, so a unicode-payload event cannot
 // express them and their arrival cannot be observed as text.
+//
+// The two guards exist because a "user" event is a real keypress in the real
+// world. `idle` reads the HID system state, which real input and cghidEventTap
+// posts feed but CGEventPostToPid does not - so the agent's own channel can
+// never make an attended machine look idle. `--expect-front` closes the gap
+// between the caller's frontmost check and this post: the original incident was
+// exactly that gap, an injected Escape reaching the terminal that was running
+// the suite, which read it as a user interrupt and killed the run.
 import AppKit
 
-let args = CommandLine.arguments
+/// Seconds since the person last touched keyboard or mouse.
+func secondsSinceHumanInput() -> CFTimeInterval {
+  let types: [CGEventType] = [
+    .keyDown, .keyUp, .flagsChanged,
+    .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+    .otherMouseDown, .otherMouseUp,
+    .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+    .scrollWheel,
+  ]
+  return types
+    .compactMap { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
+    .min() ?? 0
+}
+
+// --expect-front is pulled out of the argument list before mode dispatch, so it
+// can prefix any mode.
+var args = CommandLine.arguments
+var expectFront: String? = nil
+if let i = args.firstIndex(of: "--expect-front"), i + 1 < args.count {
+  expectFront = args[i + 1]
+  args.removeSubrange(i...i + 1)
+}
 let mode = args.count > 1 ? args[1] : "key"
 let src = CGEventSource(stateID: .hidSystemState)
+
+if mode == "idle" {
+  print(String(format: "%.1f", secondsSinceHumanInput()))
+  exit(0)
+}
+
+// The last-moment guard: confirm the app that would receive the event is the one
+// the caller named. A refusal costs the caller a skip; posting into the wrong
+// window costs the person their keystrokes.
+if let expect = expectFront {
+  let front = NSWorkspace.shared.frontmostApplication
+  if front?.localizedName != expect && front?.bundleIdentifier != expect {
+    print("GUARD frontmost=\(front?.localizedName ?? "none") expected=\(expect)")
+    exit(2)
+  }
+}
 
 if mode == "click", args.count >= 4, let x = Double(args[2]), let y = Double(args[3]) {
   let pt = CGPoint(x: x, y: y)

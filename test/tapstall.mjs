@@ -29,7 +29,10 @@
 import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { check, failures, sleep, ROOT } from "./lib/client.mjs";
+import {
+  check, failures, sleep, ROOT,
+  machineIdle, waitMachineIdle, humanIdleSeconds, postUserEvent,
+} from "./lib/client.mjs";
 
 let skipped = 0;
 const skip = (why) => {
@@ -125,16 +128,30 @@ async function focusField() {
 }
 
 const locked = await call("lock", { app: "aom-fixture", keyboard: true });
+// The stall assertions need the fixture frontmost and the keyboard quiet: a key
+// posted while the person is typing lands in THEIR app, which is both a lie
+// about the block and a stray keystroke in their work. Same contract as the
+// takeover suite: attended machine -> loud skip, not a fight for the focus.
+const idleGate = await waitMachineIdle();
+if (!idleGate) {
+  skip(
+    `stall assertions - 人在用机器（最近输入 ${humanIdleSeconds().toFixed(1)}s 前），` +
+      `不抢前台。AOM_FG_WAIT_MS 可加长等待。`
+  );
+}
 // Activation is asynchronous and can lose a race with whatever the person at the
 // keyboard is doing, so wait for it rather than assuming one sleep is enough.
+// Skipped entirely when the gate closed - those retries would fight them for it.
 let front = null;
-for (let i = 0; i < 16; i++) {
-  await call("activate", { app: "aom-fixture" });
-  await sleep(400);
-  front = (await call("apps")).data?.apps?.find((a) => a.frontmost);
-  if (/fixture/i.test(front?.name || "")) break;
+if (idleGate) {
+  for (let i = 0; i < 16; i++) {
+    await call("activate", { app: "aom-fixture" });
+    await sleep(400);
+    front = (await call("apps")).data?.apps?.find((a) => a.frontmost);
+    if (/fixture/i.test(front?.name || "")) break;
+  }
 }
-const ready = locked.ok && /fixture/i.test(front?.name || "");
+const ready = idleGate && locked.ok && /fixture/i.test(front?.name || "");
 
 if (!ready) {
   skip(
@@ -146,17 +163,20 @@ if (!ready) {
   if (await focusField()) {
     await call("test_stall_main", { ms: 1200 });
     await sleep(150); // let the stall actually begin
-    execSync(`"${POSTER}" key W`);
+    const wPosted = postUserEvent("key W", "aom-fixture");
     await sleep(1700); // outlast the stall before reading back
     const after = await fieldState();
     check("the field is readable after the stall (precondition)", after !== null);
+    if (!wPosted) {
+      skip("the block holds while the main thread is stalled - guard refused (front changed)");
+    } else
     check(
       "the block holds while the main thread is stalled",
       after !== null && !after.value.includes("W"),
       JSON.stringify(after)
     );
   } else {
-    skip("short-stall assertion — could not focus the fixture's text field");
+    skip("short-stall assertion - could not focus the fixture's text field");
   }
 
   // 1b) INVARIANT, under the load shape the incident actually had: a stream of
@@ -171,14 +191,18 @@ if (!ready) {
       }
     })();
     await sleep(300);
+    let churnPosts = 0;
     for (let i = 0; i < 6; i++) {
-      execSync(`"${POSTER}" key R`);
+      if (postUserEvent("key R", "aom-fixture")) churnPosts++;
       await sleep(320);
     }
     await churn;
     await sleep(900);
     const churned = await fieldState();
     check("the field is readable after sustained churn (precondition)", churned !== null);
+    if (churnPosts === 0) {
+      skip("the block survives sustained main-thread churn - guard refused on every post");
+    } else
     check(
       "the block survives sustained main-thread churn",
       churned !== null && !churned.value.includes("R"),
@@ -205,14 +229,18 @@ if (!ready) {
     // of time for a person to switch apps, and a key posted after that lands
     // wherever they went — which would look exactly like the block holding on.
     const aimed = fixtureIsTopmost();
-    execSync(`"${POSTER}" key E`);
+    // E must land IN THE FIXTURE after the helper releases the keyboard - the
+    // guard refuses rather than post into whatever the person switched to.
+    const ePosted = postUserEvent("key E", "aom-fixture");
     await sleep(2500);
     const after2 = await fieldState();
     if (!aimed) {
       skip(
-        "long-stall assertion — the fixture was not the topmost window when the key was " +
+        "long-stall assertion - the fixture was not the topmost window when the key was " +
           "posted, so where it landed says nothing about the block"
       );
+    } else if (!ePosted) {
+      skip("long-stall assertion - guard refused (front changed at the moment of posting)");
     } else {
       check("the field is readable after the long stall (precondition)", after2 !== null);
       check(
