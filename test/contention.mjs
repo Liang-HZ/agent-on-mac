@@ -45,7 +45,15 @@ const helpers = [];
 function startHelper(session, { identify = true, agent = "Claude Code", label = null } = {}) {
   const h = spawn(join(ROOT, "bin", "axd"), [], {
     stdio: ["pipe", "pipe", "ignore"],
-    env: { ...process.env, AGENT_ON_MAC_STATE_DIR: STATE, AGENT_ON_MAC_SESSION: session },
+    env: {
+      ...process.env,
+      AGENT_ON_MAC_STATE_DIR: STATE,
+      AGENT_ON_MAC_SESSION: session,
+      // Contention is about custody and panels, not the consent gate; unanswered
+      // real prompts here would also make every helper LOOK like a panel owner
+      // (a pending confirmation forces its status item visible by design).
+      AGENT_ON_MAC_TEST_CONSENT: "session",
+    },
   });
   let id = 1;
   const waiting = new Map();

@@ -227,6 +227,26 @@ macOS 上的任意原生应用
   应用的 AX 树可以非常深）。截断时 `stats.truncated=true` 明示。
 - **表格只报行数不展开**：AXTable/AXOutline 一条元素 + `rows` 计数，要看内容
   再定向读（盲展开一个千行表格就是又一次 61KB 事故）。
+- **`_fromApp` 标注**：read/find/menu/windows/apps/截图等结果里，凡是被检应用
+  自己写的内容（窗口文字、控件标签、标题、截图像素），都在 `_fromApp` 里列出字段名，
+  与姊妹项目的 `_fromPage` 同一契约——**只标注、不改写**：注入文本原样带回，
+  模型才能引用给用户看；initialize 的 instructions 里解释这个标记的含义
+  （没人知道的标记保护不了任何人）。列表两头都要诚实：标了的字段必须真在结果里，
+  没有应用内容的结果一律不带标（处处都标等于处处没标）
+- **多屏一套坐标**：对外全部是全局 top-left（CG/AX 系）；Cocoa 换算只用一个
+  flip 常数——**原点屏**的高度，对任何一块屏都成立。`test/multidisplay.mjs`
+  在双屏实机上验证过：副屏上的窗口几何、坐标点击、遮罩覆盖、删除闸门全部正确
+  （fixture 用 `AOM_FIXTURE_ORIGIN` 落到副屏；NSWindow 的 init 约束会把 x 拽回主屏，
+  所以必须显示后 setFrameOrigin）
+- **应用级同意（app_consent）**：装上 MCP server 不等于同意 agent 操作机器上的
+  **每一个**应用。每个应用第一次被触碰（**读也算**——读邮箱本身就是伤害）时问人：
+  拒绝 / 允许一次 / 本会话允许 / 永久允许。会话档与删除类授权同一存储、同一 4h
+  TTL、同一跨重启恢复；永久档由面板按钮写进 config.json 的 `app_consent.allow`
+  （除人的点击和 env 测试缝外没有写入路径，agent 无法自己放行自己）。
+  `deny` 名单不弹窗直接拒（不骚扰是设置的意义）；`mode:"off"` 整体关闭。
+  `desktop_open` 拉起新应用同样要问；确认面板复用删除类那套（不抢焦点、无默认
+  按钮、60 秒超时＝拒绝），只是多出第四个按钮——删除类刻意**没有**永久档：
+  「永远删不问」是配置文件级的决定，不该是倒计时下点出来的按钮
 - **不抢焦点是默认，抢焦点是显式动作**：所有读写默认后台完成；`activate`
   单独存在且描述里写明"极少需要"。
 
@@ -658,7 +678,7 @@ helper 退出时清掉自己的文件（`atexit` + 信号），否则它的窗�
   失败，报错会引导用 `read`）。
 - 无网络、无遥测、无落盘状态（截图临时文件除外）。
 
-## 工具面（25 个 desktop_* 工具）
+## 工具面（26 个 desktop_* 工具）
 
 观察：health / apps / read / find / wait_for / wait_stable / windows / menu / screenshot
 动作：click / click_at / set_value / type / key / scroll / drag

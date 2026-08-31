@@ -128,7 +128,7 @@ Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`d
 ## 测试
 
 ```bash
-npm test              # 十三个套件、264 项断言，含套件间清理
+npm test              # 十六个套件，含套件间清理
 npm run test:bg       # 只跑不占前台的那些——你正在用电脑时用这个
 ```
 
@@ -154,6 +154,13 @@ npm run test:bg       # 只跑不占前台的那些——你正在用电脑时�
 状态文件权限）、`test/continuity.mjs`（server 被回收重启后，会话身份与用户的接管
 都还在）、`test/tiering.mjs`（终端默认拒绝文本注入、配置能双向覆盖、
 `desktop_type_shell` 不可当万能绕过）、
+`test/untrusted.mjs`（应用写的内容在结果里带 `_fromApp` 标注——是数据不是指令，
+注入文本原样带回供引用，绝不静默改写）、
+`test/multidisplay.mjs`（窗口真的放到副屏上：几何、坐标点击、遮罩、删除闸门；
+单屏机器整体 SKIP 并明说）、
+`test/appconsent.mjs`（应用级同意：首次触碰任何应用先问人，拒绝/允许一次/
+本会话允许/永久允许四档，永久档写进 config.json；deny 名单不弹窗直接拒；
+读也算触碰）、
 `test/destructive.mjs`（不可逆操作必须由人确认：三种答案、三层策略、超时视为拒绝、
 会话授权跨重启还在、按坐标点不能绕过、真面板不抢焦点）。
 除 smoke 外都需要 Accessibility 授权。

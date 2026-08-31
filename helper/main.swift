@@ -1247,6 +1247,12 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   _ = sem.wait(timeout: .now() + 15)
   if let err = openErr { throw HelperError("launch failed: \(err.localizedDescription)") }
   guard let app = opened else { throw HelperError("launch timed out") }
+  // The already-running path went through resolveApp and its consent gate; this
+  // path just LAUNCHED something the user may never have agreed to let an agent
+  // near, so ask now, before reporting success. On 拒绝 the app is left running
+  // (quitting it could discard someone's unsaved state) but the agent learns
+  // nothing about it and every further command is refused by the same gate.
+  try guardAppConsent(app.processIdentifier)
   // remember that this window is ours, not the user's — see agentOpenedPids
   agentOpenedPids.insert(app.processIdentifier)
   noteAction(pid: app.processIdentifier)
@@ -2454,7 +2460,28 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
 // 拒绝 rather than as approval.
 
 enum DestructiveMode: String { case ask, allow, deny }
-enum ConfirmOutcome: String { case deny, once, session, timeout }
+enum ConfirmOutcome: String { case deny, once, session, forever, timeout }
+/// What a confirmation is ABOUT decides its wording, its buttons, and which test
+/// seam answers it. Destructive prompts have no 永久允许 on purpose — "always
+/// delete without asking" is a config-file decision, not a button to hit under a
+/// 60-second deadline; consent prompts have all four.
+enum ConfirmKind: String {
+  case destructive, consent
+  var options: [(String, ConfirmOutcome)] {
+    switch self {
+    case .destructive: return [("拒绝", .deny), ("允许一次", .once), ("本会话允许", .session)]
+    case .consent:
+      return [("拒绝", .deny), ("允许一次", .once), ("本会话允许", .session), ("永久允许", .forever)]
+    }
+  }
+  func body(seconds: Int) -> String {
+    switch self {
+    case .destructive: return "这一步不可撤销。\(seconds) 秒内无人回应＝拒绝。"
+    case .consent:
+      return "一个 agent 想开始操作这个应用（包括读取内容）。\(seconds) 秒内无人回应＝拒绝。"
+    }
+  }
+}
 
 /// The vocabulary. Deliberately TIGHT — a dialog that fires during ordinary work
 /// gets switched off within the hour, and a permanently dismissed dialog protects
@@ -2748,6 +2775,21 @@ func testConfirmAnswer() -> ConfirmOutcome? {
   return ConfirmOutcome(rawValue: raw) ?? .deny
 }
 
+/// The consent gate's own seam — same gating, same override file pattern, but a
+/// SEPARATE env var (AGENT_ON_MAC_TEST_CONSENT + <stateDir>/test-consent). One
+/// suite exercising both gates must be able to answer them differently; that is
+/// also the only way to prove they are two gates and not one.
+func testConsentAnswer() -> ConfirmOutcome? {
+  guard let env = ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_CONSENT"],
+    !env.isEmpty
+  else { return nil }
+  let override = (try? String(
+    contentsOf: stateDirURL.appendingPathComponent("test-consent"), encoding: .utf8))?
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  let raw = (override?.isEmpty == false ? override! : env).lowercased()
+  return ConfirmOutcome(rawValue: raw) ?? .deny
+}
+
 /// The confirmation panel.
 ///
 /// NEVER key, NEVER activating, and NO default button — this is a hard
@@ -2778,6 +2820,7 @@ final class ConfirmationCenter: NSObject {
     let operation: String
     let label: String
     let at: Date
+    let kind: ConfirmKind
   }
 
   private let lock = NSLock()
@@ -2795,8 +2838,13 @@ final class ConfirmationCenter: NSObject {
   /// cannot draw its own 接管 button for a minute is worse than one that cannot
   /// ask a question. So this is a semaphore plus a run-loop-scheduled deadline,
   /// never NSApp.runModal — which would wedge main for the whole wait.
-  func ask(app: String, operation: String, label: String) -> ConfirmOutcome {
-    if let forced = testConfirmAnswer() { return forced }  // env-gated seam, no UI
+  func ask(
+    app: String, operation: String, label: String, kind: ConfirmKind = .destructive
+  ) -> ConfirmOutcome {
+    // env-gated seams, no UI — one per kind, so a suite can answer them apart
+    if let forced = (kind == .consent ? testConsentAnswer() : testConfirmAnswer()) {
+      return forced
+    }
     let sem = DispatchSemaphore(value: 0)
     lock.lock()
     outcome = nil
@@ -2804,7 +2852,7 @@ final class ConfirmationCenter: NSObject {
     lock.unlock()
     let seconds = Double(CONFIRM_TIMEOUT_MS) / 1000.0
     DispatchQueue.main.async {
-      self.present(app: app, operation: operation, label: label, seconds: seconds)
+      self.present(app: app, operation: operation, label: label, seconds: seconds, kind: kind)
     }
     // The +5s is a backstop for main being wedged: the deadline lives on main, so
     // if main never runs nothing would ever signal and the stdin thread would hang
@@ -2833,10 +2881,14 @@ final class ConfirmationCenter: NSObject {
 
   // ---- main-thread UI ----
 
-  private func present(app: String, operation: String, label: String, seconds: Double) {
+  private func present(
+    app: String, operation: String, label: String, seconds: Double, kind: ConfirmKind
+  ) {
     dismiss()
-    pending = Pending(app: app, operation: operation, label: label, at: Date())
-    let width: CGFloat = 380
+    pending = Pending(app: app, operation: operation, label: label, at: Date(), kind: kind)
+    let options = kind.options
+    // 3 buttons fit in 380; the consent prompt's 4th (永久允许) needs the room.
+    let width: CGFloat = CGFloat(options.count) * 120 + 140
     let panel = ConfirmPanel(
       contentRect: NSRect(x: 0, y: 0, width: width, height: 152),
       styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: false)
@@ -2849,24 +2901,21 @@ final class ConfirmationCenter: NSObject {
 
     let body = NSTextField(
       wrappingLabelWithString:
-        "「\(app)」\n\(operation)\n\n这一步不可撤销。\(Int(seconds)) 秒内无人回应＝拒绝。")
+        "「\(app)」\n\(operation)\n\n\(kind.body(seconds: Int(seconds)))")
     body.font = .systemFont(ofSize: 12)
     body.frame = NSRect(x: 16, y: 52, width: width - 32, height: 84)
     panel.contentView?.addSubview(body)
 
-    // Three buttons, no keyEquivalent on any of them. See the class comment: a
-    // default button is exactly how a stray Return approves a deletion.
-    let titles: [(String, ConfirmOutcome)] = [
-      ("拒绝", .deny), ("允许一次", .once), ("本会话允许", .session),
-    ]
+    // The kind's own buttons, no keyEquivalent on any of them. See the class
+    // comment: a default button is exactly how a stray Return approves a deletion.
     var x: CGFloat = 12
-    for (t, o) in titles {
+    for (i, (t, _)) in options.enumerated() {
       let b = FirstMouseButton(frame: NSRect(x: x, y: 12, width: 116, height: 30))
       b.title = t
       b.bezelStyle = .rounded
       b.keyEquivalent = ""  // explicit: nothing on this panel answers to a keystroke
       b.target = self
-      b.tag = [ConfirmOutcome.deny, .once, .session].firstIndex(of: o) ?? 0
+      b.tag = i
       b.action = #selector(buttonPressed(_:))
       panel.contentView?.addSubview(b)
       x += 120
@@ -2888,7 +2937,7 @@ final class ConfirmationCenter: NSObject {
   }
 
   @objc private func buttonPressed(_ sender: NSButton) {
-    let all: [ConfirmOutcome] = [.deny, .once, .session]
+    let all = (pending?.kind ?? .destructive).options.map { $0.1 }
     answer(all[min(max(sender.tag, 0), all.count - 1)])
   }
 
@@ -2905,6 +2954,115 @@ final class ConfirmationCenter: NSObject {
 }
 
 let confirmations = ConfirmationCenter()
+
+// MARK: - per-app consent
+//
+// Installing this server must not mean consenting to agent control of every app
+// on the machine. First touch of each app asks the person at the keyboard —
+// reads included, because reading a mailbox is the harm, not the click.
+
+/// The user's policy from <stateDir>/config.json:
+///   { "app_consent": { "mode": "ask", "allow": ["com.apple.TextEdit", "Numbers"],
+///                      "deny": ["Mail"] } }
+/// mode: "ask" (default) | "off". Entries match an app's bundle id or localized
+/// name, case-insensitively — the same vocabulary the textInput lists use.
+/// Missing/unreadable/malformed => ask with empty lists, same fail-safe shape as
+/// every other config read. Fresh each call so hand-edits work without restart.
+///
+/// SECURITY INVARIANT (inherited from configFileURL): no desktop_* command reads
+/// or writes this file. The one writer besides the user's editor is
+/// consentGrantForever below, and the only road there is a human's click on
+/// 永久允许 (or the env-gated test seam, which no MCP call can set).
+func configAppConsent() -> (mode: String, allow: [String], deny: [String]) {
+  guard let data = try? Data(contentsOf: configFileURL()),
+    let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+    let ac = root["app_consent"] as? [String: Any]
+  else { return ("ask", [], []) }
+  func list(_ key: String) -> [String] {
+    ((ac[key] as? [Any]) ?? []).compactMap {
+      ($0 as? String)?.trimmingCharacters(in: .whitespaces).lowercased()
+    }.filter { !$0.isEmpty }
+  }
+  let mode = ((ac["mode"] as? String) ?? "ask").lowercased()
+  return (mode == "off" ? "off" : "ask", list("allow"), list("deny"))
+}
+
+/// 永久允许: append this app to config.json's allow list, preserving every other
+/// key in the file. Main thread (it is answered from main, and every other state
+/// write happens there).
+func consentGrantForever(bid: String, nm: String) {
+  onMain {
+    let url = configFileURL()
+    var root =
+      ((try? Data(contentsOf: url)).flatMap {
+        (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any]
+      }) ?? [:]
+    var ac = (root["app_consent"] as? [String: Any]) ?? [:]
+    var allow = ((ac["allow"] as? [Any]) ?? []).compactMap { $0 as? String }
+    let entry = bid.isEmpty ? nm : bid
+    if !entry.isEmpty, !allow.contains(where: { $0.lowercased() == entry.lowercased() }) {
+      allow.append(entry)
+    }
+    ac["allow"] = allow
+    root["app_consent"] = ac
+    if let data = try? JSONSerialization.data(
+      withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+    {
+      try? data.write(to: url)
+    }
+  }
+}
+
+/// The gate. Runs for EVERY command that resolves a target app — read included.
+func guardAppConsent(_ pid: pid_t) throws {
+  let policy = configAppConsent()
+  if policy.mode == "off" { return }
+  let app = NSRunningApplication(processIdentifier: pid)
+  let bid = (app?.bundleIdentifier ?? "").lowercased()
+  let nm = (app?.localizedName ?? "").lowercased()
+  let matches = { (e: String) in !e.isEmpty && (e == bid || e == nm) }
+  if policy.deny.contains(where: matches) {
+    throw HelperError(
+      "app_consent_deny_by_policy: the user has listed \"\(nm.isEmpty ? bid : nm)\" in "
+        + "app_consent.deny in \(configFileURL().path), so this app is off limits to agents "
+        + "— refused WITHOUT prompting anyone; not being nagged about it is the point of the "
+        + "setting. Do not retry and do not reach the app another way. Only the user can "
+        + "change the file; the agent cannot. Tell them what you wanted it for.")
+  }
+  if policy.allow.contains(where: matches) { return }
+  let key = destructiveAppKey(pid)
+  if shared.consentGranted(key) { return }
+  let who = app?.localizedName ?? app?.bundleIdentifier ?? "pid \(pid)"
+  switch confirmations.ask(
+    app: who, operation: "agent 请求操作「\(who)」/ start working in this app",
+    label: "", kind: .consent)
+  {
+  case .once:
+    return
+  case .session:
+    shared.grantConsent(key)
+    return
+  case .forever:
+    consentGrantForever(bid: bid, nm: nm)
+    shared.grantConsent(key)  // covers the moments before the config write lands
+    return
+  case .deny:
+    throw HelperError(
+      "app_consent_declined: a person answered 拒绝 to the agent working in \"\(who)\". "
+        + "This was a HUMAN decision at the keyboard — not a policy and not a bug. Do NOT "
+        + "retry, and do not reach the same app another way. Nothing was read or done. Tell "
+        + "the user what you wanted the app for and wait; if THEY say go ahead, calling again "
+        + "raises a fresh prompt for them. A permanent allow lives in app_consent.allow in "
+        + "\(configFileURL().path), which only the user can edit.")
+  case .timeout:
+    throw HelperError(
+      "app_consent_timeout: nobody answered whether the agent may work in \"\(who)\" "
+        + "within \(CONFIRM_TIMEOUT_MS / 1000)s, so it was refused. This is a TIMEOUT, NOT a "
+        + "refusal — the prompt never steals focus, so it is easy to miss when nobody is at "
+        + "the machine. Nothing was read or done. Say what you need the app for and ask "
+        + "whether to go ahead; a fresh call raises a fresh prompt.")
+  }
+}
 
 /// The gate itself, hung on target resolution with every other boundary check.
 ///
@@ -2934,7 +3092,10 @@ func guardDestructiveConfirmed(pid: pid_t, element: AXUIElement?) throws {
   switch confirmations.ask(app: who, operation: intent.op, label: intent.label) {
   case .once:
     return
-  case .session:
+  case .session, .forever:
+    // .forever is unreachable from a destructive prompt (its buttons stop at
+    // 本会话允许 by design — see ConfirmKind), but a seam or a stray inbox answer
+    // could still say it; treat it as the strongest thing this gate offers.
     shared.grantDestructive(key)
     return
   case .deny:
@@ -2969,6 +3130,11 @@ func guardDestructiveConfirmed(pid: pid_t, element: AXUIElement?) throws {
 /// only matters to the destructive gate, which decides from a control's LABEL.
 func enforceBoundaries(pid: pid_t, element: AXUIElement? = nil) throws {
   try guardTextInputAllowed(pid)  // text-input tier: type/key/set_value/type_shell
+  // Consent runs for EVERYTHING, reads included — but after the text-input tier,
+  // so typing into a refused terminal never wastes a human's answer on a command
+  // that was going to be refused anyway. It can block the stdin thread for up to
+  // a minute while a person answers, exactly like the destructive gate below.
+  try guardAppConsent(pid)
   guard MUTATING_COMMANDS.contains(currentCommand) else { return }
   try guardNotUserControlled(pid)
   try guardNotOtherAgentsApp(pid)
@@ -3025,6 +3191,8 @@ struct AgentIdentity {
   /// our own comes straight from `confirmations.pending`, which is not a timer
   /// tick behind.
   var pendingConfirm = ""
+  /// destructive | consent — decides which answer buttons the panel offers.
+  var pendingKind = ""
 
   /// How the conversation is named in the panel. The agent's own task label wins
   /// (it is the most specific), then the conversation's real title; the raw
@@ -3166,6 +3334,7 @@ final class SharedState {
       // ANY conversation, not just its own. The panel deliberately never takes
       // focus, so the fixed anchor is how it gets found.
       "pendingConfirm": confirmations.pending.map { "\($0.app)：\($0.operation)" } ?? "",
+      "pendingKind": confirmations.pending.map { $0.kind.rawValue } ?? "",
       "startedAt": ISO8601DateFormatter().string(from: identity.startedAt),
       "entries": rows,
     ]
@@ -3419,6 +3588,13 @@ final class SharedState {
     return true
   }
 
+  /// Consent grants ride the same store, TTL, persistence and restore as the
+  /// destructive grants — same session, same lifetime promise, same file — under
+  /// a prefix so the two vocabularies can never collide. One store, because two
+  /// copies of the read-before-write invariant is one copy waiting to be wrong.
+  func consentGranted(_ key: String) -> Bool { destructiveGranted("consent:" + key) }
+  func grantConsent(_ key: String) { grantDestructive("consent:" + key) }
+
   func grantDestructive(_ key: String) {
     policyLock.lock()
     destructiveGrants[key] = Date()
@@ -3529,6 +3705,7 @@ final class SharedState {
       id.label = obj["label"] as? String ?? ""
       id.destructiveMode = obj["destructiveMode"] as? String ?? ""
       id.pendingConfirm = obj["pendingConfirm"] as? String ?? ""
+      id.pendingKind = obj["pendingKind"] as? String ?? ""
       if let s = obj["startedAt"] as? String,
         let d = ISO8601DateFormatter().date(from: s)
       { id.startedAt = d }
@@ -3824,12 +4001,16 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // file is up to a tick stale); everyone else's from their published state.
     var pendingRows = 0
     if let p = confirmations.pending {
-      menu.addItem(confirmRow(app: p.app, operation: p.operation, session: identity.session))
+      menu.addItem(
+        confirmRow(app: p.app, operation: p.operation, session: identity.session, kind: p.kind))
       pendingRows += 1
     }
     for (id, _) in all
     where !id.pendingConfirm.isEmpty && id.session != identity.session && !id.session.isEmpty {
-      menu.addItem(confirmRow(app: id.origin, operation: id.pendingConfirm, session: id.session))
+      menu.addItem(
+        confirmRow(
+          app: id.origin, operation: id.pendingConfirm, session: id.session,
+          kind: ConfirmKind(rawValue: id.pendingKind) ?? .destructive))
       pendingRows += 1
     }
     if pendingRows > 0 { menu.addItem(.separator()) }
@@ -4002,10 +4183,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
   /// A confirmation waiting for an answer, answerable right here. The floating
   /// panel is the primary surface, but it can be missed (it never steals focus,
   /// and it can end up on another Space), and the deadline runs either way.
-  private func confirmRow(app: String, operation: String, session: String) -> NSMenuItem {
+  private func confirmRow(
+    app: String, operation: String, session: String, kind: ConfirmKind
+  ) -> NSMenuItem {
     let mi = row("⚠️  等待你确认：\(app)", operation)
     let sub = NSMenu()
-    for (label, outcome) in [("拒绝", "deny"), ("允许一次", "once"), ("本会话允许", "session")] {
+    for (label, o) in kind.options {
+      let outcome = o.rawValue
       let item = NSMenuItem(title: label, action: #selector(answerConfirm(_:)), keyEquivalent: "")
       item.target = self
       item.representedObject = ["session": session, "answer": outcome]

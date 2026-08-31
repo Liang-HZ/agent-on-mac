@@ -9,7 +9,12 @@ export const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 export function startClient(env = {}) {
   const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
     stdio: ["pipe", "pipe", "inherit"],
-    env: { ...process.env, ...env },
+    // Every suite predating the per-app consent gate exercises everything BUT
+    // that gate, so its prompts are auto-answered 本会话允许 through the env
+    // seam — the gate's own suite (appconsent.mjs) overrides this with real
+    // answers. A default here, not in each suite, so a new suite cannot forget
+    // and hang 60s on a prompt nobody is there to see.
+    env: { AGENT_ON_MAC_TEST_CONSENT: "session", ...process.env, ...env },
   });
   const rl = createInterface({ input: server.stdout });
   const waiters = new Map();

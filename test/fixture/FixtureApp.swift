@@ -21,6 +21,18 @@ let regularMode = ProcessInfo.processInfo.environment["AOM_FIXTURE_REGULAR"] == 
 /// widened in this mode only, so the extra buttons cannot squeeze the three that
 /// were already there.
 let destructiveMode = ProcessInfo.processInfo.environment["AOM_FIXTURE_DESTRUCTIVE"] == "1"
+// AOM_FIXTURE_ORIGIN="x,y" places the window at a Cocoa (bottom-left, y-up) origin
+// instead of the default — the multi-display suite uses it to put the window on a
+// secondary screen without any AX write from the test process (which has no trust).
+let originOverride: NSRect? = {
+  let raw = ProcessInfo.processInfo.environment["AOM_FIXTURE_ORIGIN"] ?? ""
+  let parts = raw.split(separator: ",").compactMap { Double($0) }
+  guard parts.count == 2 else { return nil }
+  return NSRect(
+    x: parts[0], y: parts[1],
+    width: ProcessInfo.processInfo.environment["AOM_FIXTURE_DESTRUCTIVE"] == "1" ? 820 : 560,
+    height: 640)
+}()
 
 final class DragRecorder: NSView {
   var onEvent: (String) -> Void = { _ in }
@@ -139,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     NSApp.mainMenu = menubar
 
     window = NSWindow(
-      contentRect: NSRect(x: 40, y: 60, width: destructiveMode ? 820 : 560, height: 640),
+      contentRect: originOverride ?? NSRect(x: 40, y: 60, width: destructiveMode ? 820 : 560, height: 640),
       styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
     window.title = "AOM Fixture"
 
@@ -287,6 +299,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
       }
     }
     window.orderFrontRegardless()  // visible, but never key — no focus steal
+    // Re-assert the override AFTER the window is on screen: NSWindow.init runs a
+    // constrain pass that yanked x back onto the primary display (measured:
+    // origin 2040 landed at 920, 2400 at 160 — y untouched). setFrameOrigin on a
+    // shown window honors secondary-display coordinates.
+    if let o = originOverride { window.setFrameOrigin(NSPoint(x: o.minX, y: o.minY)) }
     // The takeover suite needs a window that can actually BE frontmost and key:
     // the user-input block is scoped to "the locked app is in front", so an
     // accessory fixture could never exercise it. Opt-in only — every other suite

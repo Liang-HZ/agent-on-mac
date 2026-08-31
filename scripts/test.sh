@@ -37,8 +37,8 @@ BG_ONLY=0
 
 # Suites that never take the foreground. Keep this list honest: if a suite starts
 # activating something, move it out rather than quietly degrading --bg.
-BG_SUITES="smoke installer e2e-controls resilience efficiency trace tiering destructive contention continuity"
-FG_SUITES="e2e takeover tapstall"
+BG_SUITES="smoke installer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent"
+FG_SUITES="e2e takeover tapstall multidisplay"
 
 if [ "$BG_ONLY" = "1" ]; then
   SUITES="$BG_SUITES"

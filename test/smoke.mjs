@@ -8,6 +8,10 @@ import { dirname, join } from "node:path";
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
   stdio: ["pipe", "pipe", "inherit"],
+  // This suite exercises the protocol, not the per-app consent gate; without the
+  // seam its first desktop_read would hang on a real prompt nobody is watching.
+  // The gate's own coverage is test/appconsent.mjs.
+  env: { AGENT_ON_MAC_TEST_CONSENT: "session", ...process.env },
 });
 const rl = createInterface({ input: server.stdout });
 const waiters = new Map();
