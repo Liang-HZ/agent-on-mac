@@ -27,6 +27,17 @@ const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
   // panel — and hung to a 30s rpc timeout the first time nobody touched it.
   env: { AGENT_ON_MAC_TEST_CONSENT: "session", ...process.env, AGENT_ON_MAC_STATE_DIR: STATE },
 });
+/// 进场前你待在哪儿。必须在驱动任何真实应用之前取，之后前台就不是你的了。
+const USER_APP = (() => {
+  try {
+    return execSync(
+      `osascript -e 'tell application "System Events" to get name of first application process whose frontmost is true'`
+    ).toString().trim();
+  } catch {
+    return null;
+  }
+})();
+
 const rl = createInterface({ input: server.stdout });
 const waiters = new Map();
 rl.on("line", (l) => {
@@ -133,6 +144,15 @@ const noapp = await rpc("tools/call", {
   arguments: { app: "NoSuchAppXYZ" },
 });
 check("unknown app error", noapp.result.isError === true);
+
+// 这套要驱动真实应用（TextEdit / 计算器），所以必然占前台；但占完就把人扔在
+// TextEdit 里是另一回事 —— 实测跑完前台停在 TextEdit，得还回去。
+// 取值在动任何应用之前，理由和 focus/intercept 一样。
+try {
+  if (USER_APP) {
+    execSync(`osascript -e 'tell application "${USER_APP}" to activate' 2>/dev/null || true`);
+  }
+} catch {}
 
 rmSync(dir, { recursive: true, force: true });
 server.kill();
