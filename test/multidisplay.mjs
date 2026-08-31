@@ -73,30 +73,30 @@ const inside = ([x, y, w, h]) =>
   x >= gx && y >= gy && x + w <= gx + gw && y + h <= gy + gh;
 
 // ---- 1. reported geometry is on the second display ----
-const wins = await c.tool("desktop_windows", APP);
+const wins = await c.tool("desktop_app", { op: "windows", ...(APP) });
 const wframe = wins.windows?.[0]?.frame;
 check(
-  "desktop_windows: the window's frame is inside the second display",
+  "app{windows}: the window's frame is inside the second display",
   Array.isArray(wframe) && inside(wframe),
   JSON.stringify({ wframe, display: second.global })
 );
-const find = await c.tool("desktop_find", { ...APP, query: "Plain Button", verbose: true });
-const btn = (find.elements || []).find((e) => e.title === "Plain Button");
+const find = await c.tool("desktop_query", { filter: { text: "Plain Button" }, fields: "frames", ...APP });
+const btn = (find.nodes || []).find((e) => e.name === "Plain Button");
 check(
-  "desktop_find: an element's frame is inside the second display",
+  "query: a node's frame is inside the second display",
   !!btn?.frame && inside(btn.frame),
   JSON.stringify(btn)
 );
 
 // ---- 2. a coordinate click actually lands there ----
 async function status() {
-  const r = await c.tool("desktop_read", APP);
+  const r = await c.tool("desktop_query", APP);
   const line = (r.texts || []).find((t) => t.startsWith("status: "));
   return line ? line.slice(8) : "<no status>";
 }
 if (btn?.frame) {
   const [bx, by, bw, bh] = btn.frame;
-  const r = await c.toolErr("desktop_click_at", {
+  const r = await c.toolErr("desktop_pointer", {
     ...APP,
     x: bx + Math.floor(bw / 2),
     y: by + Math.floor(bh / 2),
@@ -115,16 +115,16 @@ if (btn?.frame) {
 }
 
 // ---- 3. the lock overlay covers the window there ----
-await c.toolErr("desktop_activate", APP); // overlay draws only for a resolvable front window
+await c.toolErr("desktop_app", { op: "activate", ...(APP) }); // overlay draws only for a resolvable front window
 await sleep(700);
-await c.tool("desktop_lock", APP);
+await c.tool("desktop_session", { op: "hold", ...(APP) });
 await sleep(900);
-const lock = (await c.tool("desktop_lock_status", {})).locks?.find((l) =>
+const lock = (await c.tool("desktop_session", { op: "status" })).locks?.find((l) =>
   /fixture/i.test(l.name)
 );
 const near = (a, b, tol = 4) =>
   a && b && a.length === 4 && a.every((v, i) => Math.abs(v - b[i]) <= tol);
-const winNow = (await c.tool("desktop_windows", APP)).windows?.[0]?.frame;
+const winNow = (await c.tool("desktop_app", { op: "windows", ...(APP) })).windows?.[0]?.frame;
 check(
   "lock overlay: the scrim frame equals the window frame ON the second display",
   near(lock?.scrim, winNow),
@@ -135,15 +135,15 @@ check(
   Array.isArray(lock?.chip) && inside(lock.chip),
   JSON.stringify(lock?.chip)
 );
-await c.toolErr("desktop_unlock", APP);
+await c.toolErr("desktop_session", { op: "release", ...(APP) });
 await sleep(400);
 
 // ---- 4. the destructive gate's hit-test resolves elements there ----
-const df = await c.tool("desktop_find", { ...APP, query: "Delete Fixture Item", verbose: true });
-const del = (df.elements || []).find((e) => e.title === "Delete Fixture Item");
+const df = await c.tool("desktop_query", { filter: { text: "Delete Fixture Item" }, fields: "frames", ...APP });
+const del = (df.nodes || []).find((e) => e.name === "Delete Fixture Item");
 if (del?.frame) {
   const [dx, dy, dw, dh] = del.frame;
-  const r = await c.toolErr("desktop_click_at", {
+  const r = await c.toolErr("desktop_pointer", {
     ...APP,
     x: dx + Math.floor(dw / 2),
     y: dy + Math.floor(dh / 2),

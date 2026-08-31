@@ -4,6 +4,7 @@
 // Runs as an accessory app and never activates, so the user's focus is untouched.
 
 import AppKit
+import os
 
 /// The takeover suite needs a fixture that can actually be frontmost and key —
 /// the user-input block is scoped to "the locked app is in front", so an
@@ -79,6 +80,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   var field = NSTextField(string: "")
   var stepper = NSStepper()
   var table = NSTableView()
+  /// A list whose CONTENT is far taller than the box it is shown in — the shape
+  /// that broke coordinate ops in the field: the AX frame of such a table is the
+  /// size of all 40 rows, so its geometric centre lands far below the window, and
+  /// a click there hits whatever else is at that point. Rows past the fold are
+  /// also the case that proves the AX channel does not care about visibility:
+  /// selecting row 30 works while pointing at it cannot.
+  var longTable = NSTableView()
   var textView = NSTextView()
   var scrollPos = NSTextField(labelWithString: "scroll: 0")
   var keyLog = NSTextField(labelWithString: "keys: none")
@@ -88,7 +96,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     status.stringValue = "status: " + s
   }
 
-  @objc func plainClick(_ s: Any) { set("clicked:plain") }
+  /// Emitted so the log channel has something real to find: unified logging is
+  /// the desktop's answer to browser_console, and a test that only asserts "the
+  /// call returned" would pass against a stub.
+  static let log = OSLog(subsystem: "org.liangai.aom-fixture", category: "fixture")
+  @objc func plainClick(_ s: Any) {
+    os_log("%{public}@", log: AppDelegate.log, type: .default, "AOM_LOG_MARKER plain button")
+    set("clicked:plain")
+  }
   @objc func deleteClick(_ s: Any) { set("clicked:delete") }
   @objc func decoyClick(_ s: Any) { set("clicked:deleted-items") }
   @objc func blankClick(_ s: Any) { set("clicked:blank") }
@@ -102,6 +117,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   @objc func fieldChanged(_ s: Any) { set("field:\(field.stringValue)") }
   @objc func menuAction(_ s: Any) { set("menu:do-thing") }
   @objc func contextAction(_ s: Any) { set("context:action") }
+  /// 自己把自己抢到前台——正是"被操作的应用自作主张"那件事。延迟触发，好让
+  /// 触发它的那次 AX 动作先返回，测出来的才是应用的行为而不是我们的。
+  @objc func stealFront(_ s: Any) {
+    set("steal:once")
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+      NSApp.activate(ignoringOtherApps: true)
+    }
+  }
+  /// 反复抢：用来验"打不过就停手"，而不是无限拉锯。
+  @objc func stealFrontRepeatedly(_ s: Any) {
+    set("steal:repeat")
+    for i in 0..<6 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + Double(i) * 0.7) {
+        NSApp.activate(ignoringOtherApps: true)
+      }
+    }
+  }
+
   @objc func openSheet(_ s: Any) {
     let alert = NSAlert()
     alert.messageText = "Fixture Sheet"
@@ -113,12 +146,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     }
   }
 
-  func numberOfRows(in tableView: NSTableView) -> Int { 5 }
+  func numberOfRows(in tableView: NSTableView) -> Int { tableView === longTable ? 40 : 5 }
   func tableView(_ t: NSTableView, objectValueFor c: NSTableColumn?, row: Int) -> Any? {
-    "Row-\(["Alpha", "Beta", "Gamma", "Delta", "Epsilon"][row])"
+    if t === longTable { return "Long-\(row)" }
+    return "Row-\(["Alpha", "Beta", "Gamma", "Delta", "Epsilon"][row])"
   }
   func tableViewSelectionDidChange(_ n: Notification) {
-    set("table:row\(table.selectedRow)")
+    guard let t = n.object as? NSTableView else { return }
+    set(t === longTable ? "long:row\(longTable.selectedRow)" : "table:row\(table.selectedRow)")
   }
   func textDidChange(_ n: Notification) {
     set("textview:\(textView.string.count)chars")
@@ -235,6 +270,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     tScroll.heightAnchor.constraint(equalToConstant: 110).isActive = true
     tScroll.widthAnchor.constraint(equalToConstant: 220).isActive = true
     content.addArrangedSubview(tScroll)
+
+    let steal = NSButton(title: "Steal Front", target: self, action: #selector(stealFront(_:)))
+    content.addArrangedSubview(steal)
+    let stealMany = NSButton(
+      title: "Steal Front Repeatedly", target: self, action: #selector(stealFrontRepeatedly(_:)))
+    content.addArrangedSubview(stealMany)
+
+    longTable.dataSource = self
+    longTable.delegate = self
+    let lcol = NSTableColumn(identifier: .init("l"))
+    lcol.title = "Long List"
+    lcol.width = 200
+    longTable.addTableColumn(lcol)
+    longTable.headerView = nil
+    let lScroll = NSScrollView()
+    lScroll.documentView = longTable
+    lScroll.hasVerticalScroller = true
+    // deliberately far shorter than 40 rows: the point is the mismatch
+    lScroll.heightAnchor.constraint(equalToConstant: 60).isActive = true
+    lScroll.widthAnchor.constraint(equalToConstant: 220).isActive = true
+    lScroll.setAccessibilityLabel("Fixture Long List")
+    content.addArrangedSubview(lScroll)
 
     textView.minSize = NSSize(width: 300, height: 60)
     textView.maxSize = NSSize(width: 4000, height: 4000)

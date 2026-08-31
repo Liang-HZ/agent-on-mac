@@ -26,7 +26,7 @@ await sleep(1500);
 const c = startClient();
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
 const APP = { app: "aom-fixture" };
-if (!(await c.tool("desktop_health")).axTrusted) {
+if (!(await c.tool("desktop_app", { op: "status" })).axTrusted) {
   console.log("SKIP: Accessibility not granted");
   fixture.kill();
   c.kill();
@@ -34,47 +34,53 @@ if (!(await c.tool("desktop_health")).axTrusted) {
 }
 const size = (o) => JSON.stringify(o).length;
 
-// 1. default read is lean: no frames, no boring action lists
-const def = await c.tool("desktop_read", APP);
-const hasFrames = def.elements.some((e) => e.frame);
-const hasBoring = def.elements.some((e) => (e.actions || []).includes("Press"));
-check("read: default omits frames", !hasFrames);
-check("read: default omits boring actions", !hasBoring);
+// 1. the default query is lean: no frames, no boring action lists
+const def = await c.tool("desktop_query", APP);
+const hasFrames = def.nodes.some((e) => e.frame);
+const hasBoring = def.nodes.some((e) => (e.actions || []).includes("Press"));
+check("query: default omits frames", !hasFrames);
+check("query: default omits boring actions", !hasBoring);
 
-// 2. verbose brings them back (coordinate ops need frames)
-const verb = await c.tool("desktop_read", { ...APP, verbose: true });
-check("read: verbose restores frames", verb.elements.every((e) => e.frame || !e.role));
+// 2. fields:"frames" brings them back, and with them the honest one: `visible`,
+// the part of the node a pointer op could actually hit.
+const verb = await c.tool("desktop_query", { ...APP, fields: "frames" });
+check("query: fields frames restores frames", verb.nodes.every((e) => e.frame || e.offscreen));
 check(
-  "read: verbose is the expensive one",
+  "query: fields frames reports what is actually hittable",
+  verb.nodes.some((e) => e.visible),
+  JSON.stringify(verb.nodes.find((e) => e.visible) || {}).slice(0, 120)
+);
+check(
+  "query: fields frames is the expensive one",
   size(verb) > size(def),
   `${size(def)} -> ${size(verb)} chars`
 );
 
 // 3. roles filter is dramatically cheaper and drops static text
-const filtered = await c.tool("desktop_read", { ...APP, roles: ["Slider", "CheckBox"] });
+const filtered = await c.tool("desktop_query", { ...APP, filter: { roles: ["Slider", "CheckBox"] } });
 check(
-  "read: roles filter narrows to asked-for roles",
-  filtered.elements.length > 0 &&
-    filtered.elements.every((e) => ["AXSlider", "AXCheckBox"].includes(e.role)),
-  filtered.elements.map((e) => e.role).join(",")
+  "query: roles filter narrows to asked-for roles",
+  filtered.nodes.length > 0 &&
+    filtered.nodes.every((e) => ["AXSlider", "AXCheckBox"].includes(e.role)),
+  filtered.nodes.map((e) => e.role).join(",")
 );
 check(
-  "read: roles filter is much cheaper",
+  "query: roles filter is much cheaper",
   size(filtered) < size(def) / 2,
   `${size(def)} -> ${size(filtered)} chars`
 );
 
 // 4. max_texts caps static text and says how much it dropped
-const capped = await c.tool("desktop_read", { ...APP, max_texts: 2 });
+const capped = await c.tool("desktop_query", { ...APP, max_texts: 2 });
 check(
-  "read: max_texts caps and reports",
+  "query: max_texts caps and reports",
   capped.texts.length <= 2 && typeof capped.stats.textsDropped === "number",
   `${capped.texts.length} texts, dropped ${capped.stats.textsDropped}`
 );
 
 // 5. diff: unchanged UI is nearly free
-await c.tool("desktop_read", APP); // baseline
-const noChange = await c.tool("desktop_read", { ...APP, diff: true });
+await c.tool("desktop_query", APP); // baseline
+const noChange = await c.tool("desktop_query", { ...APP, diff: true });
 check("diff: reports unchanged", noChange.diff.unchanged === true);
 check(
   "diff: unchanged is cheap",
@@ -83,10 +89,10 @@ check(
 );
 
 // 6. diff: an actual change shows up as added/removed
-await c.tool("desktop_click", { ref: (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" })).elements[0].ref });
+await c.tool("desktop_do", { ref: (await c.tool("desktop_query", { filter: { text: "Fixture Checkbox" }, ...APP })).nodes[0].ref });
 await sleep(500);
-await c.tool("desktop_read", APP); // refresh baseline is NOT done — diff vs previous
-const changed = await c.tool("desktop_read", { ...APP, diff: true });
+await c.tool("desktop_query", APP); // refresh baseline is NOT done — diff vs previous
+const changed = await c.tool("desktop_query", { ...APP, diff: true });
 check(
   "diff: detects nothing after a settled read",
   changed.diff.unchanged === true,
@@ -96,24 +102,24 @@ check(
 // 7. batch ref templating: find -> click in ONE round trip
 const oneShot = await c.tool("desktop_batch", {
   actions: [
-    { tool: "desktop_find", params: { ...APP, query: "Plain Button" } },
-    { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },
+    { tool: "desktop_query", params: { ...APP, filter: { text: "Plain Button" } } },
+    { tool: "desktop_do", params: { ref: "$0.nodes[0].ref" } },
   ],
 });
 check(
   "batch: $0 ref template resolves",
-  !oneShot.stoppedAt && oneShot.steps[1].method === "ax_action",
+  !oneShot.stoppedAt && oneShot.steps[1].method === "ax_press",
   JSON.stringify(oneShot.steps[1])
 );
 
 // 8. batch templating: nested path + a full find->click->type->key chain
 const chain = await c.tool("desktop_batch", {
   actions: [
-    { tool: "desktop_find", params: { ...APP, query: "Fixture Field" } },
-    { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },
-    { tool: "desktop_type", params: { ...APP, text: "batched" } },
-    { tool: "desktop_key", params: { ...APP, key: "return" } },
-    { tool: "desktop_find", params: { ...APP, query: "status" } },
+    { tool: "desktop_query", params: { ...APP, filter: { text: "Fixture Field" } } },
+    { tool: "desktop_do", params: { ref: "$0.nodes[0].ref" } },
+    { tool: "desktop_input", params: { ...APP, text: "batched" } },
+    { tool: "desktop_input", params: { ...APP, keys: ["return"] } },
+    { tool: "desktop_query", params: { ...APP, filter: { text: "status" } } },
   ],
 });
 check(
@@ -121,14 +127,14 @@ check(
   !chain.stoppedAt && chain.steps.length === 5,
   JSON.stringify(chain.stoppedAt)
 );
-const statusNow = (await c.tool("desktop_read", APP)).texts.find((t) => t.startsWith("status:"));
+const statusNow = (await c.tool("desktop_query", APP)).texts.find((t) => t.startsWith("status:"));
 check("batch: the chain actually did the work", statusNow === "status: field:batched", statusNow);
 
 // 9. bad template is a clean error naming the problem
 const badTpl = await c.tool("desktop_batch", {
   actions: [
-    { tool: "desktop_find", params: { ...APP, query: "no-such-element-xyz" } },
-    { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },
+    { tool: "desktop_query", params: { ...APP, filter: { text: "no-such-element-xyz" } } },
+    { tool: "desktop_do", params: { ref: "$0.nodes[0].ref" } },
   ],
 });
 check(
@@ -137,7 +143,7 @@ check(
   badTpl.steps[1]?.error
 );
 const futureRef = await c.tool("desktop_batch", {
-  actions: [{ tool: "desktop_click", params: { ref: "$3.elements[0].ref" } }],
+  actions: [{ tool: "desktop_do", params: { ref: "$3.nodes[0].ref" } }],
 });
 check(
   "batch: forward reference rejected",
@@ -147,16 +153,27 @@ check(
 
 // 10. warm app: repeat reads stay fast (no cold-start retry storm)
 const t0 = Date.now();
-for (let i = 0; i < 5; i++) await c.tool("desktop_read", APP);
+for (let i = 0; i < 5; i++) await c.tool("desktop_query", APP);
 const perRead = (Date.now() - t0) / 5;
 check("warm reads stay fast", perRead < 500, `${perRead.toFixed(0)}ms per read`);
 
-// 11. wait_stable settles and reports its polls
-const ws = await c.tool("desktop_wait_stable", { ...APP, quiet_ms: 600, timeout_ms: 8000 });
+// 11. until:{stable} settles, and says whether it settled or ran out of time —
+// the difference decides whether the caller should look again or give up.
+const ws = await c.tool("desktop_query", { ...APP, until: { mode: "stable", timeout_ms: 8000 } });
 check(
-  "wait_stable: settles without timing out",
-  ws.stable && !ws.stable.timedOut && ws.stable.polls >= 2,
-  JSON.stringify(ws.stable)
+  "until stable: settles without timing out",
+  ws.until?.met === true && ws.until.attempts >= 2,
+  JSON.stringify(ws.until)
+);
+const never = await c.tool("desktop_query", {
+  ...APP,
+  filter: { text: "no such control anywhere" },
+  until: { mode: "appear", timeout_ms: 800 },
+});
+check(
+  "until appear: a timeout says so instead of looking like a match",
+  never.until?.met === false && /timed out/.test(never.until.note || ""),
+  JSON.stringify(never.until)
 );
 
 fixture.kill();

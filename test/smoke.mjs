@@ -44,30 +44,41 @@ check("initialize", init.result?.serverInfo?.name === "agent-on-mac");
 
 const list = await rpc("tools/list", {});
 const names = (list.result?.tools || []).map((t) => t.name);
-check("tools/list has 26 tools", names.length === 26, names.join(","));
+// The surface is a list, not a count: an accidental re-export of an old tool
+// name, or a primitive quietly dropped, is exactly what this should catch.
+const EXPECTED_TOOLS = [
+  "desktop_query", "desktop_do", "desktop_ax", "desktop_script", "desktop_input",
+  "desktop_pointer", "desktop_app", "desktop_session", "desktop_type_shell",
+  "desktop_screenshot", "desktop_trace", "desktop_batch",
+];
+check(
+  "tools/list is exactly the primitive set",
+  names.length === EXPECTED_TOOLS.length && EXPECTED_TOOLS.every((t) => names.includes(t)),
+  names.join(",")
+);
 
-const health = await rpc("tools/call", { name: "desktop_health", arguments: {} });
+const health = await rpc("tools/call", { name: "desktop_app", arguments: { op: "status" } });
 const h = JSON.parse(health.result.content[0].text);
-check("desktop_health", typeof h.axTrusted === "boolean", JSON.stringify(h));
+check("desktop_app{status}", typeof h.axTrusted === "boolean", JSON.stringify(h));
 
-const apps = await rpc("tools/call", { name: "desktop_apps", arguments: {} });
+const apps = await rpc("tools/call", { name: "desktop_app", arguments: { op: "list" } });
 const a = JSON.parse(apps.result.content[0].text);
 check("desktop_apps", Array.isArray(a.apps) && a.apps.length > 0, `${a.apps.length} apps`);
 
 if (h.axTrusted) {
   const read = await rpc("tools/call", {
-    name: "desktop_read",
+    name: "desktop_query",
     arguments: { app: "Finder" },
   });
   const r = JSON.parse(read.result.content[0].text);
-  check("desktop_read Finder", r.app?.name === "Finder");
+  check("desktop_query Finder", r.app?.name === "Finder");
 
   const batch = await rpc("tools/call", {
     name: "desktop_batch",
     arguments: {
       actions: [
-        { tool: "desktop_health" },
-        { tool: "desktop_read", params: { app: "Finder" } },
+        { tool: "desktop_app", params: { op: "status" } },
+        { tool: "desktop_query", params: { app: "Finder" } },
       ],
     },
   });
@@ -75,7 +86,7 @@ if (h.axTrusted) {
   check("desktop_batch", b.steps?.length === 2 && !b.stoppedAt);
 
   const bad = await rpc("tools/call", {
-    name: "desktop_click",
+    name: "desktop_do",
     arguments: { ref: "ref_9999" },
   });
   check("stale ref is a clean error", bad.result.isError === true, bad.result.content[0].text);

@@ -58,7 +58,7 @@ function check(name, cond, extra = "") {
 }
 
 await rpc("initialize", { protocolVersion: "2024-11-05" });
-const h = await tool("desktop_health");
+const h = await tool("desktop_app", { op: "status" });
 if (!h.axTrusted) {
   console.log("SKIP: Accessibility not granted");
   server.kill();
@@ -70,55 +70,66 @@ const dir = mkdtempSync(join(tmpdir(), "aom-e2e-"));
 const file = join(dir, "e2e.txt");
 writeFileSync(file, "base");
 execSync(`open -g -a TextEdit "${file}"`);
-await tool("desktop_wait_for", { app: "TextEdit", query: "e2e.txt", timeout_ms: 10000 });
+await tool("desktop_query", { filter: { text: "e2e.txt" }, until: { mode: "appear" }, app: "TextEdit", timeout_ms: 10000 });
 
-const read1 = await tool("desktop_read", { app: "TextEdit", window: "e2e.txt" });
-const area = read1.elements.find((e) => e.role === "AXTextArea");
+const read1 = await tool("desktop_query", { app: "TextEdit", window: "e2e.txt" });
+const area = read1.nodes.find((e) => e.role === "AXTextArea");
 check("textedit: text area found", !!area, JSON.stringify(read1.stats));
 
 await tool("desktop_batch", {
   actions: [
-    { tool: "desktop_type", params: { app: "TextEdit", text: "α1文🙂 " } },
-    { tool: "desktop_key", params: { app: "TextEdit", key: "cmd+s", activate: true } },
+    { tool: "desktop_input", params: { app: "TextEdit", text: "α1文🙂 " } },
+    { tool: "desktop_input", params: { app: "TextEdit", keys: ["cmd+s"], activate: true } },
   ],
 });
 await sleep(1200);
 check("textedit: typed+saved to disk", readFileSync(file, "utf8").includes("α1文🙂 base"));
 
-const read2 = await tool("desktop_find", { app: "TextEdit", query: "e2e" });
-check("textedit: find matches window content", read2.matched >= 0);
-await tool("desktop_key", { app: "TextEdit", key: "cmd+w", activate: true });
+const read2 = await tool("desktop_query", { app: "TextEdit", filter: { text: "e2e" } });
+check(
+  "textedit: the query matches window content",
+  (read2.nodes || []).length + (read2.texts || []).length > 0,
+  JSON.stringify(read2.stats)
+);
+await tool("desktop_input", { keys: ["cmd+w"], app: "TextEdit", activate: true });
 
 // ---- scenario 2: Calculator (key-equivalent input, open/quit lifecycle)
-const opened = await tool("desktop_open", { app: "Calculator" });
+const opened = await tool("desktop_app", { op: "open", app: "Calculator" });
 check("calculator: opened", !!opened.app.pid, `alreadyRunning=${opened.alreadyRunning}`);
-await tool("desktop_wait_for", { app: "Calculator", query: "clear", timeout_ms: 10000 });
+await tool("desktop_query", {
+  app: "Calculator",
+  filter: { text: "clear" },
+  until: { mode: "appear", timeout_ms: 10000 },
+});
 
-const seven = await tool("desktop_find", { app: "Calculator", query: "seven" });
-check("calculator: found 7 button", seven.matched === 1);
+const seven = await tool("desktop_query", { app: "Calculator", filter: { text: "seven" } });
+check("calculator: found the 7 key by its accessible description", seven.nodes.length === 1, JSON.stringify(seven.nodes));
 await tool("desktop_batch", {
   actions: [
-    { tool: "desktop_click", params: { ref: seven.elements[0].ref } },
-    { tool: "desktop_type", params: { app: "Calculator", text: "+35" } },
-    { tool: "desktop_key", params: { app: "Calculator", key: "return" } },
+    { tool: "desktop_do", params: { ref: seven.nodes[0].ref } },
+    { tool: "desktop_input", params: { app: "Calculator", text: "+35" } },
+    { tool: "desktop_input", params: { app: "Calculator", keys: ["return"] } },
   ],
 });
 await sleep(400);
-const result = await tool("desktop_read", { app: "Calculator" });
-check("calculator: 7+35=42", result.texts.includes("42"), JSON.stringify(result.texts));
+const result = await tool("desktop_query", { app: "Calculator" });
+// The display is a node's folded label, not loose text — a node claims the text
+// its subtree carries, which is the whole point of the folding rule.
+const shown = JSON.stringify([result.nodes || [], result.texts || []]);
+check("calculator: 7+35=42", shown.includes("42"), shown.slice(0, 160));
 
-const menus = await tool("desktop_menu", { app: "Calculator" });
+const menus = await tool("desktop_query", { scope: "menubar", app: "Calculator" });
 check("calculator: menu paths", menus.items.some((i) => i.path.includes(" > ")));
-await tool("desktop_quit", { app: "Calculator" });
+await tool("desktop_app", { op: "quit", app: "Calculator" });
 
 // ---- error semantics
 const stale = await rpc("tools/call", {
-  name: "desktop_click",
+  name: "desktop_do",
   arguments: { ref: "ref_424242" },
 });
 check("stale ref error", stale.result.isError === true);
 const noapp = await rpc("tools/call", {
-  name: "desktop_read",
+  name: "desktop_query",
   arguments: { app: "NoSuchAppXYZ" },
 });
 check("unknown app error", noapp.result.isError === true);

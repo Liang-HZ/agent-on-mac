@@ -25,7 +25,7 @@
 
 ## 联动机制（已实现）
 
-**① 正向移交：desktop_read 认得浏览器。**
+**① 正向移交：desktop_query 认得浏览器。**
 对浏览器窗口（bundle id 白名单）读树时，AXWebArea 子树被跳过，返回体带 `handoff`
 字段：告知网页内容请走 agent-in-chrome，同时说明"页面外面的原生部分就在这棵树里，
 这边能点"。agent 拿到这个字段就知道两边怎么接。
@@ -36,15 +36,15 @@
 ```
 browser_click 上传按钮            ← agent-in-chrome，页面里
   → 系统文件选择器弹出（CDP 从此失明）
-desktop_read  app:"Google Chrome" ← agent-on-mac；sheet 在 AX 树里
-desktop_type  文件路径 / desktop_key cmd+shift+g …
-desktop_click 「打开」按钮 ref
+desktop_query app:"Google Chrome" ← agent-on-mac；sheet 在 AX 树里
+desktop_input 文件路径 / desktop_input keys:["cmd+shift+g"] …
+desktop_do    「打开」按钮 ref
   → 弹窗消失
 browser_wait_for 上传完成          ← 回 agent-in-chrome
 ```
 
 同样的剧本适用于：打印弹窗、下载另存为、摄像头/麦克风授权、HTTP Auth、
-扩展 popup（AX 树里是独立 window，`desktop_windows` 能列出）。
+扩展 popup（AX 树里是独立 window，`desktop_app { op: "windows" }` 能列出）。
 
 **③ 约定层面的一致性，降低模型的使用成本：**
 
@@ -69,5 +69,5 @@ browser_wait_for 上传完成          ← 回 agent-in-chrome
 
 - agent-in-chrome 遇到 CDP 够不到的原生弹窗时（`browser_upload_file` 失败路径、
   `browser_click` 后页面无响应且 Chrome 有 sheet），错误信息里提示
-  「若装有 agent-on-mac，可用 desktop_read 处理原生弹窗」——镜像我们的 handoff 字段。
+  「若装有 agent-on-mac，可用 desktop_query 处理原生弹窗」——镜像我们的 handoff 字段。
 - 两边共用一份浏览器 bundle id 白名单（现在各维护一份）。

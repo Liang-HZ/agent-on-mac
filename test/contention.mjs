@@ -234,7 +234,7 @@ check(
 );
 // ...but looking is always allowed: refusing reads would make it impossible to
 // find out what is going on.
-const read = await other.call("read", { app: "aom-fixture", roles: ["TextField"] });
+const read = await other.call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
 check("another agent can still READ an app under custody", read.ok === true,
   JSON.stringify(read).slice(0, 120));
 

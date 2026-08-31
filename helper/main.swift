@@ -54,12 +54,6 @@ let IDE_NAMES: Set<String> = [
 // a suffix), so the family is matched by bundle-id prefix rather than enumerated.
 let JETBRAINS_BUNDLE_PREFIX = "com.jetbrains."
 
-let INTERACTIVE_ROLES: Set<String> = [
-  "AXButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXTextField",
-  "AXTextArea", "AXComboBox", "AXSlider", "AXLink", "AXMenuItem", "AXMenuBarItem",
-  "AXMenuButton", "AXIncrementor", "AXDisclosureTriangle", "AXSegmentedControl",
-  "AXColorWell", "AXDateField", "AXTimeField", "AXStepper", "AXSwitch",
-]
 
 let CONTAINER_SKIP_ROLES: Set<String> = ["AXMenuBar"]  // skipped unless include_menubar
 
@@ -107,33 +101,470 @@ func axSize(_ el: AXUIElement, _ name: String) -> CGSize? {
   return sz
 }
 
+/// The window an element belongs to, as a CGWindowID.
+///
+/// Picking the window by GEOMETRY — "the on-screen window of this pid whose bounds
+/// contain the point" — is a guess, and it guesses wrong exactly where it matters:
+/// a sheet sitting over its parent, a popover, two overlapping documents of the
+/// same app. The event then carries the wrong window number and the app routes it
+/// to the window underneath. The accessibility API knows the answer exactly;
+/// `_AXUIElementGetWindow` is how every window manager asks it. Resolved by name at
+/// runtime, so a macOS that no longer exports it degrades to the geometric guess
+/// rather than failing to build.
+typealias AXGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+let axGetWindow: AXGetWindowFn? = {
+  guard let sym = dlsym(dlopen(nil, RTLD_LAZY), "_AXUIElementGetWindow") else { return nil }
+  return unsafeBitCast(sym, to: AXGetWindowFn.self)
+}()
+
+func axWindowID(_ el: AXUIElement) -> CGWindowID? {
+  guard let fn = axGetWindow else { return nil }
+  var wid: CGWindowID = 0
+  guard fn(el, &wid) == .success, wid != 0 else { return nil }
+  return wid
+}
+
 func axActions(_ el: AXUIElement) -> [String] {
   var names: CFArray?
   guard AXUIElementCopyActionNames(el, &names) == .success else { return [] }
   return (names as? [String]) ?? []
 }
 
-// MARK: - ref registry (invalidated on every read)
+// MARK: - node sense
+//
+// What makes something worth handing to an agent is not its ROLE — it is whether
+// the agent can do anything to it. A role allow-list answers the question for the
+// controls Apple shipped in 1998 and gets every list row, card and custom view
+// wrong: WeCom's conversation list is 99 AXRows carrying the entire app's
+// navigation, none of which is in any allow-list, so it read as `rows: 99` and
+// nothing could be selected — while cmdDo's AXSelected path sat there unreachable
+// for want of a ref.
+//
+// So: ask the element. Three cheap questions, in increasing cost, stopping early.
+
+/// Actions every control advertises and nobody navigates by — see BORING_ACTIONS
+/// for the display-side twin. AXPress is NOT here: pressing is the whole point.
+let TRIVIAL_ACTIONS: Set<String> = ["AXShowDefaultUI", "AXScrollToVisible"]
+
+func axAttrNames(_ el: AXUIElement) -> Set<String> {
+  var names: CFArray?
+  guard AXUIElementCopyAttributeNames(el, &names) == .success else { return [] }
+  return Set((names as? [String]) ?? [])
+}
+
+func axSettable(_ el: AXUIElement, _ name: String) -> Bool {
+  var settable = DarwinBoolean(false)
+  guard AXUIElementIsAttributeSettable(el, name as CFString, &settable) == .success else {
+    return false
+  }
+  return settable.boolValue
+}
+
+/// Roles that are content, not controls. Probing them for settable attributes is
+/// pure IPC cost — a window full of static text would triple the read.
+let INERT_ROLES: Set<String> = [
+  "AXStaticText", "AXImage", "AXSeparator", "AXUnknown", "AXProgressIndicator",
+  "AXValueIndicator", "AXLayoutItem", "AXLayoutArea", "AXRulerMarker",
+]
+
+/// Actions a plain text control advertises. A control whose ENTIRE repertoire is
+/// these is a text surface, not a command — which matters because AppKit exposes
+/// a table cell and a real input field identically (same role, same actions, both
+/// with a writable AXValue). Nothing about the ELEMENT tells them apart; only
+/// where it sits does. See the demotion in queryWalk.
+let TEXT_CONTROL_ACTIONS: Set<String> = ["AXShowMenu", "AXConfirm"]
+
+struct NodeCapability {
+  var actions: [String] = []
+  var selectable = false
+  var editable = false  // AXValue is writable and holds text — a text entry
+  var textLike = false  // ...and it commands nothing else
+  var isActionable: Bool { !actions.isEmpty || selectable || editable }
+}
+
+/// One AXUIElement, asked what can be done to it. Cost: 1 IPC call for actions,
+/// 1 for the attribute-name list, and at most 2 settable probes — and the last
+/// three are skipped entirely for elements that already advertise an action.
+func capability(_ el: AXUIElement, role: String) -> NodeCapability {
+  var cap = NodeCapability()
+  cap.actions = axActions(el).filter { !TRIVIAL_ACTIONS.contains($0) }
+  if !cap.actions.isEmpty {
+    if cap.actions.allSatisfy({ TEXT_CONTROL_ACTIONS.contains($0) }),
+      axSettable(el, kAXValueAttribute as String),
+      axString(el, kAXValueAttribute as String) != nil
+    {
+      cap.editable = true
+      cap.textLike = true
+    }
+    return cap
+  }
+  if INERT_ROLES.contains(role) { return cap }
+  let names = axAttrNames(el)
+  // Selection is how rows, cells and list items are driven — no action, no press,
+  // just AXSelected. This single line is what makes list-shaped apps addressable.
+  if names.contains(kAXSelectedAttribute as String), axSettable(el, kAXSelectedAttribute as String) {
+    cap.selectable = true
+  }
+  // A writable AXValue holding a string is a text entry, whatever the role says.
+  // (AXFocused deliberately does NOT qualify: nearly everything accepts focus,
+  // so it would put the whole window back in the result.)
+  if names.contains(kAXValueAttribute as String), axSettable(el, kAXValueAttribute as String) {
+    let v = axAttr(el, kAXValueAttribute as String)
+    if v == nil || v is String || v is NSAttributedString || CFGetTypeID(v!) == CFStringGetTypeID() {
+      cap.editable = true
+      cap.textLike = true
+    }
+  }
+  return cap
+}
+
+// MARK: - background pointer: clicking without borrowing the screen
+//
+// The public way to synthesise a click is CGEventPost into the session stream:
+// WindowServer routes it against the real window stack, which is why it needs the
+// target visible, needs it frontmost, and shares one cursor with the person using
+// the machine. CGEventPostToPid looks like the way out and is not — measured, its
+// mouse events reach the process and arrive with windowNumber 0, so AppKit has no
+// window to deliver them to and drops them (docs/DESIGN.md has the probe output).
+//
+// The missing piece is not permission — CGEventPostToPid IS SkyLight's
+// SLEventPostToPid re-exported, and both paths clear the same TCC gate. It is
+// POSITION IN THE PIPELINE: the public entry injects before routing, and routing
+// is what fills in "which window". SLPSPostEventRecordTo injects after it, into
+// the target's own connection queue — so the caller has to do the routing itself.
+//
+// Doing the routing means writing three fields into the event record. Their
+// offsets are not documented anywhere; they were MEASURED here, by dumping the
+// 256-byte record of a genuinely routed click and diffing it against an injected
+// one (test/fixture has the probe this came from). That makes them a fact about
+// one build of macOS, not a contract — so nothing trusts them: `available` is
+// decided by actually delivering a click to a window this helper owns and seeing
+// whether it arrives. If it does not, every caller falls back to the HID path and
+// is told which path ran.
+
+private let RECORD_WINDOW_RELATIVE_X = 0x20  // CGFloat, from the window's left edge
+private let RECORD_WINDOW_RELATIVE_Y = 0x28  // CGFloat, from the window's TOP edge
+private let RECORD_WINDOW_ID = 0x3c  // UInt32
+
+private typealias RecordPtrFn = @convention(c) (CGEvent) -> UnsafeMutableRawPointer?
+private typealias WindowOwnerFn = @convention(c) (UInt32, UnsafeMutableRawPointer) -> CGError
+private typealias PostRecordFn = @convention(c) (UnsafeRawPointer, UnsafeRawPointer) -> CGError
+private typealias MainConnectionFn = @convention(c) () -> Int32
+
+/// The four SkyLight entry points this path needs, resolved by name at runtime so
+/// a system that no longer exports them degrades to "unavailable" instead of
+/// failing to launch.
+private struct SkyLightPost {
+  let recordPointer: RecordPtrFn
+  let windowOwner: WindowOwnerFn
+  let postRecord: PostRecordFn
+
+  static let shared: SkyLightPost? = {
+    guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+      let rp = dlsym(h, "SLEventRecordPointer"),
+      let wo = dlsym(h, "SLPSGetWindowOwner"),
+      let pr = dlsym(h, "SLPSPostEventRecordTo"),
+      let mc = dlsym(h, "SLSMainConnectionID")
+    else { return nil }
+    // The owner lookup refuses (kCGErrorInvalidContext) until this process has a
+    // WindowServer connection of its own. Establishing it is the whole reason this
+    // call is here.
+    _ = unsafeBitCast(mc, to: MainConnectionFn.self)()
+    return SkyLightPost(
+      recordPointer: unsafeBitCast(rp, to: RecordPtrFn.self),
+      windowOwner: unsafeBitCast(wo, to: WindowOwnerFn.self),
+      postRecord: unsafeBitCast(pr, to: PostRecordFn.self))
+  }()
+}
+
+/// Deliver one mouse event to a specific window of a specific process, without
+/// touching the cursor, the front app, or the window stack. Returns false if the
+/// window has no reachable owner or the post is refused.
+func postMouseToWindow(
+  type: CGEventType, at point: CGPoint, window: CGWindowID, windowOrigin: CGPoint,
+  clickCount: Int = 1, right: Bool = false
+) -> Bool {
+  guard let sky = SkyLightPost.shared else { return false }
+  var psn: (UInt32, UInt32) = (0, 0)
+  let ownerErr = withUnsafeMutableBytes(of: &psn) { sky.windowOwner(window, $0.baseAddress!) }
+  guard ownerErr == .success, psn != (0, 0) else { return false }
+  let button: CGMouseButton = right ? .right : .left
+  guard
+    let event = CGEvent(
+      mouseEventSource: CGEventSource(stateID: .hidSystemState), mouseType: type,
+      mouseCursorPosition: point, mouseButton: button),
+    let record = sky.recordPointer(event)
+  else { return false }
+  event.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, clickCount)))
+  record.advanced(by: RECORD_WINDOW_RELATIVE_X).assumingMemoryBound(to: CGFloat.self)
+    .pointee = point.x - windowOrigin.x
+  record.advanced(by: RECORD_WINDOW_RELATIVE_Y).assumingMemoryBound(to: CGFloat.self)
+    .pointee = point.y - windowOrigin.y
+  record.advanced(by: RECORD_WINDOW_ID).assumingMemoryBound(to: UInt32.self).pointee = window
+  return withUnsafeBytes(of: &psn) { sky.postRecord($0.baseAddress!, record) } == .success
+}
+
+/// A full click (down + up) delivered to one window in the background.
+func backgroundClick(
+  at point: CGPoint, window: CGWindowID, windowOrigin: CGPoint, clicks: Int = 1, right: Bool = false
+) -> Bool {
+  for i in 1...max(1, min(clicks, 3)) {
+    let down: CGEventType = right ? .rightMouseDown : .leftMouseDown
+    let up: CGEventType = right ? .rightMouseUp : .leftMouseUp
+    guard
+      postMouseToWindow(
+        type: down, at: point, window: window, windowOrigin: windowOrigin, clickCount: i,
+        right: right)
+    else { return false }
+    usleep(30_000)
+    guard
+      postMouseToWindow(
+        type: up, at: point, window: window, windowOrigin: windowOrigin, clickCount: i, right: right)
+    else { return false }
+    if i < clicks { usleep(40_000) }
+  }
+  return true
+}
+
+// MARK: - is this path real on THIS machine?
+//
+// The offsets above are measured, not promised. So the answer is not "the symbols
+// resolved" — it is "a click we sent arrived". The helper opens a window nobody
+// can see, clicks it through the record path, and waits for the click to come
+// back through its own event handling. Anything less would be a guess wearing a
+// status field's clothes.
+
+final class PointerProbeView: NSView {
+  var hit = false
+  override func mouseDown(with event: NSEvent) { hit = true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+enum BackgroundPointer {
+  private static var cached: (available: Bool, note: String)?
+
+  static func status() -> (available: Bool, note: String) {
+    if let c = cached { return c }
+    let result = measure()
+    cached = result
+    return result
+  }
+
+  private static func measure() -> (Bool, String) {
+    guard SkyLightPost.shared != nil else {
+      return (false, "SkyLight no longer exports the event-record entry points on this system")
+    }
+    return onMain {
+      // Off-screen on purpose: the point of this path is that delivery does not go
+      // through the window stack, so the probe window must never be in front of
+      // anything the user is looking at.
+      let frame = NSRect(x: -20000, y: -20000, width: 120, height: 80)
+      let win = NSWindow(
+        contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+      win.level = .normal
+      win.ignoresMouseEvents = false
+      let view = PointerProbeView(frame: NSRect(origin: .zero, size: frame.size))
+      win.contentView = view
+      win.orderFront(nil)
+      defer { win.orderOut(nil) }
+      let wid = CGWindowID(win.windowNumber)
+      guard wid != 0 else { return (false, "the probe window has no window number") }
+      let origin = CGPoint(x: frame.minX, y: frame.minY)
+      let target = CGPoint(x: origin.x + 60, y: origin.y + 40)
+      guard
+        postMouseToWindow(
+          type: .leftMouseDown, at: target, window: wid, windowOrigin: origin)
+      else { return (false, "the event-record post was refused") }
+      _ = postMouseToWindow(type: .leftMouseUp, at: target, window: wid, windowOrigin: origin)
+      // The event lands in AppKit's own event queue, and only NSApp's pump takes it
+      // out — running the run loop is not enough, which is what made the first
+      // version of this check report "unavailable" on a system where the path
+      // works perfectly.
+      let deadline = Date().addingTimeInterval(0.6)
+      while !view.hit && Date() < deadline {
+        if let e = NSApp.nextEvent(
+          matching: .any, until: Date().addingTimeInterval(0.02), inMode: .default, dequeue: true)
+        {
+          NSApp.sendEvent(e)
+        }
+      }
+      return view.hit
+        ? (true, "measured: a click delivered through the event-record path arrived")
+        : (false, "the post was accepted but the click never arrived — the record layout on this "
+            + "system is not the one this build measured")
+    }
+  }
+}
+
+// MARK: - visible geometry
+//
+// A synthetic click needs a point that is actually ON SCREEN and actually inside
+// the target window. The AX frame alone is neither: a scrolled table reports the
+// frame of its full CONTENT (WeCom's conversation list: 250x6312), whose centre
+// lands 2000pt below the display. Clicking there is not a near miss — it is a
+// click on whatever else lives at that coordinate.
+
+/// Screen frames in the AX coordinate space (origin top-left of the zero screen).
+func screenRectsAX() -> [CGRect] {
+  let zero = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
+  let H = zero?.frame.height ?? 0
+  return NSScreen.screens.map {
+    CGRect(x: $0.frame.minX, y: H - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height)
+  }
+}
+
+func elementFrame(_ el: AXUIElement) -> CGRect? {
+  guard let p = axPoint(el, kAXPositionAttribute as String),
+    let s = axSize(el, kAXSizeAttribute as String)
+  else { return nil }
+  return CGRect(origin: p, size: s)
+}
+
+/// The window an element lives in, by walking up. Used to clip content frames to
+/// what the window actually shows.
+func ancestorWindow(_ el: AXUIElement) -> AXUIElement? {
+  var cursor = el
+  for _ in 0..<40 {
+    if axString(cursor, kAXRoleAttribute as String) == (kAXWindowRole as String) { return cursor }
+    guard let parent = axAttr(cursor, kAXParentAttribute as String) else { return nil }
+    cursor = parent as! AXUIElement
+  }
+  return nil
+}
+
+/// Where to click an element when delivery does not go through the screen.
+///
+/// The visible-geometry rule exists because a synthetic click travels through the
+/// window stack; the event-record path does not, so the only thing that still has
+/// to be true is that the point is inside the element's own WINDOW — otherwise the
+/// window-relative coordinates would name a spot the element is not at. A row
+/// scrolled out of its list fails here, as it should: its pixels are not there.
+func windowLocalTarget(_ el: AXUIElement) -> (point: CGPoint, window: CGWindowID, origin: CGPoint)?
+{
+  guard let frame = elementFrame(el), frame.width > 0, frame.height > 0,
+    let win = ancestorWindow(el), let wf = elementFrame(win), let wid = axWindowID(win)
+  else { return nil }
+  let hit = frame.intersection(wf)
+  guard !hit.isEmpty else { return nil }
+  return (CGPoint(x: hit.midX, y: hit.midY), wid, wf.origin)
+}
+
+/// THE entry point for "where would a pointer land on this element". Every
+/// coordinate op goes through it, so the guarantee is the same on all of them:
+/// either a point a human could actually hit, or an error — never a plausible
+/// coordinate that lands somewhere else. (agent-in-chrome learned this as
+/// resolveRef: a text node has quads, so it passes every geometry check and still
+/// clicks nothing.)
+func pointerPoint(_ el: AXUIElement, ref: String) throws -> CGPoint {
+  guard let vis = visibleRect(el) else {
+    if elementFrame(el) != nil {
+      throw HelperError(
+        "offscreen: no part of \(ref) is visible (scrolled out of view, clipped by its window, "
+          + "or on another display), so there is no point a click could land on. Bring it into "
+          + "view first — desktop_do {action:\"ScrollToVisible\"} — then retry.")
+    }
+    throw HelperError("\(ref) has no frame, so no coordinate operation can address it")
+  }
+  return CGPoint(x: vis.midX, y: vis.midY)
+}
+
+/// The part of an element a human could actually point at: its own frame, clipped
+/// to its window and to a display. Empty intersection => the element is scrolled
+/// out of view or off-screen, and NO coordinate operation on it is meaningful.
+func visibleRect(_ el: AXUIElement) -> CGRect? {
+  guard var r = elementFrame(el), r.width > 0, r.height > 0 else { return nil }
+  if let win = ancestorWindow(el), let wf = elementFrame(win) {
+    r = r.intersection(wf)
+    if r.isEmpty { return nil }
+  }
+  var best: CGRect? = nil
+  for screen in screenRectsAX() {
+    let hit = r.intersection(screen)
+    if hit.isEmpty { continue }
+    if best == nil || hit.width * hit.height > best!.width * best!.height { best = hit }
+  }
+  return best
+}
+
+// MARK: - ref registry
+//
+// Refs bind DURABLY (agent-in-chrome's contract): the same element keeps the same
+// ref across queries, and a ref stays usable until the element itself dies. The
+// old registry cleared on every read, which made two things impossible that the
+// design depends on — scoping a query to a container you found in the previous
+// query, and acting on something you read two steps ago in a batch. It also made
+// `stale_ref` the normal outcome of ordinary work rather than a real signal.
+//
+// Two distinct failures, never conflated:
+//   stale_ref  the ref was never issued by this helper (typo, older process)
+//   dead_ref   the element it named is gone (window closed, row scrolled away)
+
+/// AXUIElement wrapped for dictionary use — CFEqual/CFHash are the identity the
+/// accessibility API itself uses.
+private struct ElementKey: Hashable {
+  let el: AXUIElement
+  static func == (a: ElementKey, b: ElementKey) -> Bool { CFEqual(a.el, b.el) }
+  func hash(into h: inout Hasher) { h.combine(CFHash(el)) }
+}
 
 final class RefRegistry {
   private var map: [String: AXUIElement] = [:]
   private var pidOf: [String: pid_t] = [:]
+  private var byElement: [ElementKey: String] = [:]
+  /// Which app each pid was when we handed out refs for it. A pid is a slot, not
+  /// an identity: quit an app and the next launch can land on the same number,
+  /// and then every ref from before points into a DIFFERENT program — which would
+  /// still resolve, still look alive, and still be acted on. Recording the bundle
+  /// id at hand-out time is what turns that into an error instead of an action.
+  private var appIdentity: [pid_t: String] = [:]
+  private var order: [String] = []  // insertion order, for eviction
   private var counter = 0
-  private var generation = 0
+  /// Bounded so a long session on a busy app cannot grow without limit. 8000 refs
+  /// is roughly 20 full reads of a large app; eviction is oldest-first.
+  private let capacity = 8000
 
-  func reset() {
-    map.removeAll()
-    pidOf.removeAll()
-    counter = 0
-    generation += 1
+  /// Kept as an explicit "forget everything about this app" (used when an app
+  /// quits), NOT called per read any more.
+  func forget(pid: pid_t) {
+    appIdentity.removeValue(forKey: pid)
+    let doomed = pidOf.filter { $0.value == pid }.map(\.key)
+    for ref in doomed {
+      if let el = map[ref] { byElement.removeValue(forKey: ElementKey(el: el)) }
+      map.removeValue(forKey: ref)
+      pidOf.removeValue(forKey: ref)
+    }
+    order.removeAll { doomed.contains($0) }
   }
 
+  func reset() {}  // refs are durable now; call sites kept for clarity
+
   func register(_ el: AXUIElement, pid: pid_t) -> String {
+    let key = ElementKey(el: el)
+    if let existing = byElement[key] { return existing }
     counter += 1
     let ref = "ref_\(counter)"
     map[ref] = el
     pidOf[ref] = pid
+    byElement[key] = ref
+    if appIdentity[pid] == nil {
+      appIdentity[pid] = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+    }
+    order.append(ref)
+    while order.count > capacity, let oldest = order.first {
+      order.removeFirst()
+      if let el = map[oldest] { byElement.removeValue(forKey: ElementKey(el: el)) }
+      map.removeValue(forKey: oldest)
+      pidOf.removeValue(forKey: oldest)
+    }
     return ref
+  }
+
+  /// Is the element still there? Any attribute call answers it; role is the one
+  /// every element has.
+  func isAlive(_ el: AXUIElement) -> Bool {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &v)
+      != .invalidUIElement
   }
 
   /// Ref-addressed commands never go through resolveApp, so this is the other
@@ -146,6 +577,24 @@ final class RefRegistry {
   /// growing a second copy inside cmdClick.
   func lookup(_ ref: String) throws -> (AXUIElement, pid_t)? {
     guard let el = map[ref], let pid = pidOf[ref] else { return nil }
+    guard let running = NSRunningApplication(processIdentifier: pid) else {
+      throw HelperError(
+        "app_gone: \(ref) belonged to pid \(pid), which is no longer running. Reopen the app "
+          + "(desktop_app {op:\"open\"}) and query again — every ref from that process is void.")
+    }
+    if let was = appIdentity[pid], !was.isEmpty,
+      let now = running.bundleIdentifier, now != was
+    {
+      throw HelperError(
+        "app_gone: \(ref) was issued for \(was) at pid \(pid), and that pid now belongs to "
+          + "\(now) — the original app quit and its process number was reused. Query the app "
+          + "you meant and use fresh refs.")
+    }
+    guard isAlive(el) else {
+      throw HelperError(
+        "dead_ref: \(ref) named an element that no longer exists (window closed, row "
+          + "scrolled out of the tree, or view rebuilt). Query again to get a fresh ref.")
+    }
     noteAction(pid: pid)
     try enforceBoundaries(pid: pid, element: el)
     return (el, pid)
@@ -156,16 +605,6 @@ let refs = RefRegistry()
 
 // MARK: - tree reading
 
-struct ReadStats {
-  var visited = 0
-  var emitted = 0
-  var webAreasSkipped = 0
-  var textsDropped = 0
-  var truncated = false
-}
-
-// Last successful read per pid, for `diff:true` and for wait_stable.
-var lastReadSignatures: [pid_t: (elements: Set<String>, texts: Set<String>)] = [:]
 // Apps whose AX tree we have successfully read at least once in this process —
 // they don't need the slow Electron cold-start retry any more.
 var warmApps: Set<pid_t> = []
@@ -174,118 +613,13 @@ var warmApps: Set<pid_t> = []
 // noise (they were 20% of a real ZCode read). Only unusual ones are worth naming.
 let BORING_ACTIONS: Set<String> = ["AXPress", "AXShowMenu", "AXScrollToVisible", "AXShowDefaultUI"]
 
-func describeElement(_ el: AXUIElement, pid: pid_t, role: String, verbose: Bool = false)
-  -> [String: Any]
-{
-  var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role]
-  if let sub = axString(el, kAXSubroleAttribute as String) { d["subrole"] = sub }
-  if let t = axString(el, kAXTitleAttribute as String), !t.isEmpty { d["title"] = t }
-  if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
-    d["value"] = String(v.prefix(verbose ? 400 : 120))
-  }
-  if let desc = axString(el, kAXDescriptionAttribute as String), !desc.isEmpty {
-    d["desc"] = desc
-  }
-  if let ph = axString(el, "AXPlaceholderValue"), !ph.isEmpty { d["placeholder"] = ph }
-  if axBool(el, kAXEnabledAttribute as String) == false { d["disabled"] = true }
-  if axBool(el, kAXFocusedAttribute as String) == true { d["focused"] = true }
-  // frames only matter for coordinate ops (click_at/drag/scroll) — opt in
-  if verbose, let p = axPoint(el, kAXPositionAttribute as String),
-    let s = axSize(el, kAXSizeAttribute as String)
-  {
-    d["frame"] = [Int(p.x), Int(p.y), Int(s.width), Int(s.height)]
-  }
-  let actions = axActions(el)
-  let notable = verbose ? actions : actions.filter { !BORING_ACTIONS.contains($0) }
-  if !notable.isEmpty {
-    d["actions"] = notable.map { $0.replacingOccurrences(of: "AX", with: "") }
-  }
-  return d
-}
-
 // A stable identity for an element across reads, used for diffing.
 func signature(_ d: [String: Any]) -> String {
-  let parts = ["role", "subrole", "title", "desc", "placeholder", "value"].map {
+  let parts = ["role", "subrole", "title", "name", "desc", "placeholder", "value", "text"].map {
     (d[$0] as? String) ?? ""
   }
   return parts.joined(separator: "\u{1}")
     + ((d["disabled"] as? Bool) == true ? "\u{1}d" : "")
-}
-
-func walk(
-  _ el: AXUIElement, pid: pid_t, depth: Int, maxDepth: Int, maxElements: Int,
-  includeMenubar: Bool, allRoles: Bool = false, skipWebAreas: Bool = false,
-  verbose: Bool = false, roleFilter: Set<String>? = nil, maxTexts: Int = 40,
-  elements: inout [[String: Any]], texts: inout [String], stats: inout ReadStats
-) {
-  if stats.truncated { return }
-  stats.visited += 1
-  if elements.count >= maxElements || texts.count >= maxElements * 2
-    || stats.visited > maxElements * 20 || depth > maxDepth
-  {
-    stats.truncated = true
-    return
-  }
-  guard let role = axString(el, kAXRoleAttribute as String) else { return }
-
-  if allRoles {
-    elements.append(describeElement(el, pid: pid, role: role, verbose: verbose))
-    stats.emitted += 1
-    for child in axChildren(el) {
-      walk(
-        child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
-        includeMenubar: includeMenubar, allRoles: allRoles, skipWebAreas: skipWebAreas,
-        verbose: verbose, roleFilter: roleFilter, maxTexts: maxTexts,
-        elements: &elements, texts: &texts, stats: &stats)
-    }
-    return
-  }
-
-  if role == "AXWebArea" && skipWebAreas {
-    // browsers only: page content belongs to agent-in-chrome (see handoff note).
-    // Electron/WebView apps are NOT skipped — their whole UI is a web area and
-    // there is no browser extension to hand off to.
-    stats.webAreasSkipped += 1
-    return
-  }
-  if CONTAINER_SKIP_ROLES.contains(role) && !includeMenubar { return }
-
-  let wanted = roleFilter.map { $0.contains(role) } ?? true
-
-  if INTERACTIVE_ROLES.contains(role) {
-    if wanted {
-      elements.append(describeElement(el, pid: pid, role: role, verbose: verbose))
-      stats.emitted += 1
-    }
-    // menu items and popup buttons can nest further interactive children
-  } else if role == "AXStaticText" {
-    // texts are capped: a sidebar's full history list is not what the caller asked for
-    if roleFilter == nil, texts.count < maxTexts,
-      let v = axString(el, kAXValueAttribute as String), !v.isEmpty
-    {
-      texts.append(String(v.prefix(verbose ? 400 : 120)))
-    } else if texts.count >= maxTexts {
-      stats.textsDropped += 1
-    }
-    return
-  } else if role == "AXTable" || role == "AXOutline" {
-    // tables get a single entry; rows are usually too many to enumerate blindly
-    if wanted {
-      var d = describeElement(el, pid: pid, role: role, verbose: verbose)
-      d["rows"] = axChildren(el).count
-      elements.append(d)
-      stats.emitted += 1
-    }
-    if depth + 2 > maxDepth { return }
-  }
-
-  for child in axChildren(el) {
-    walk(
-      child, pid: pid, depth: depth + 1, maxDepth: maxDepth, maxElements: maxElements,
-      includeMenubar: includeMenubar, skipWebAreas: skipWebAreas, verbose: verbose,
-      roleFilter: roleFilter, maxTexts: maxTexts, elements: &elements,
-      texts: &texts, stats: &stats)
-  }
 }
 
 /// Run an AppKit query on the main thread and wait for the answer.
@@ -353,7 +687,9 @@ var currentParams: [String: Any] = [:]
 /// person deciding whether to interrupt.
 func actionVerb(_ cmd: String) -> String? {
   switch cmd {
-  case "read", "find", "wait_for", "wait_stable", "windows", "menu", "screenshot": return "查看"
+  case "read", "query", "ax", "find", "wait_for", "wait_stable", "windows", "menu", "screenshot":
+    return "查看"
+  case "do": return "操作"
   case "click", "click_at": return "点击"
   case "type", "set_value", "type_shell": return "输入"
   case "key": return "按键"
@@ -418,7 +754,7 @@ func allAXWindows(_ axApp: AXUIElement) -> [AXUIElement] {
   // an element whose role is AXApplication, and walking that yields the menu bar
   // and a nested app element — an empty read for a window plainly full of
   // controls. (Measured: every read on this machine returned emitted=0 the moment
-  // the fixture stopped being key, and `desktop_windows` listed one window titled
+  // the fixture stopped being key, and `desktop_app {op:"windows"}` listed one window titled
   // with the process name and no frame. Nothing about that says "wrong element",
   // which is what made it look like the accessibility grant had broken.)
   func add(_ w: AXUIElement) {
@@ -440,11 +776,18 @@ func allAXWindows(_ axApp: AXUIElement) -> [AXUIElement] {
 // MARK: - commands
 
 func cmdHealth(_ params: [String: Any]) -> [String: Any] {
+  let bg: (available: Bool, note: String) =
+    AXIsProcessTrusted()
+    ? BackgroundPointer.status() : (false, "accessibility not granted")
   return [
     "version": VERSION,
     "axTrusted": AXIsProcessTrusted(),
     "screenCapture": CGPreflightScreenCaptureAccess(),
     "pid": ProcessInfo.processInfo.processIdentifier,
+    // Measured, not assumed: a click is actually delivered to a window this helper
+    // owns, and the answer is whether it arrived. See BackgroundPointer.
+    "backgroundPointer": bg.available ? "available" : "unavailable",
+    "backgroundPointerNote": bg.note,
   ]
 }
 
@@ -464,179 +807,1193 @@ func requireTrust() throws {
   }
 }
 
-func cmdRead(_ params: [String: Any]) throws -> [String: Any] {
+// MARK: - selector: addressing without a prior read
+//
+// A ref answers "that thing I just saw". A selector answers "that thing", full
+// stop — and those are different questions. agent-in-chrome can click a button
+// that read_page's element cap never returned, because a CSS selector does not
+// go through the element table; our refs did go through it, so anything past the
+// budget, and everything at all after a helper restart, was simply unreachable.
+//
+// Grammar, deliberately small — it addresses, it does not compute:
+//
+//   selector := step ("/" step)*
+//   step     := Role? ("[" pred ("," pred)* "]")? ("#" index)?
+//   pred     := key op value        op: "=" exact · "~=" contains · "^=" prefix
+//   key      := role|subrole|name|desc|value|text|focused|selected|editable|enabled
+//
+// Each step searches the DESCENDANTS of the previous step's matches (not only
+// direct children): UI trees are full of anonymous wrapper groups, and a strict
+// child axis would make every expression brittle for no gain in precision.
+// `#N` picks the Nth match of that step, 0-based.
+
+struct SelectorStep {
+  var role: String? = nil
+  var preds: [(key: String, op: String, value: String)] = []
+  var index: Int? = nil
+}
+
+let SELECTOR_KEYS: Set<String> = [
+  "role", "subrole", "name", "desc", "value", "text", "focused", "selected",
+  "editable", "enabled",
+]
+
+func parseSelector(_ raw: String) throws -> [SelectorStep] {
+  let grammar =
+    " — grammar: Role[key=value,key~=value]#N, steps separated by / "
+    + "(keys: \(SELECTOR_KEYS.sorted().joined(separator: ", ")); ops: = exact, ~= contains, ^= prefix)"
+  var steps: [SelectorStep] = []
+  for part in raw.split(separator: "/", omittingEmptySubsequences: true) {
+    var s = String(part).trimmingCharacters(in: .whitespaces)
+    guard !s.isEmpty else { continue }
+    var step = SelectorStep()
+    // trailing #N
+    if let hash = s.lastIndex(of: "#") {
+      let idxPart = String(s[s.index(after: hash)...])
+      guard let n = Int(idxPart), n >= 0 else {
+        throw HelperError( "selector: \"#\(idxPart)\" is not a 0-based index" + grammar)
+      }
+      step.index = n
+      s = String(s[..<hash])
+    }
+    // [preds]
+    if let open = s.firstIndex(of: "[") {
+      guard s.hasSuffix("]") else {
+        throw HelperError( "selector: unclosed [ in \"\(part)\"" + grammar)
+      }
+      let inner = String(s[s.index(after: open)..<s.index(before: s.endIndex)])
+      s = String(s[..<open])
+      for p in inner.split(separator: ",") {
+        let t = String(p).trimmingCharacters(in: .whitespaces)
+        var op = ""
+        for candidate in ["~=", "^=", "="] where t.contains(candidate) {
+          op = candidate
+          break
+        }
+        guard !op.isEmpty, let r = t.range(of: op) else {
+          throw HelperError( "selector: \"\(t)\" is not key=value" + grammar)
+        }
+        let key = String(t[..<r.lowerBound]).trimmingCharacters(in: .whitespaces).lowercased()
+        var value = String(t[r.upperBound...]).trimmingCharacters(in: .whitespaces)
+        if value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2 {
+          value = String(value.dropFirst().dropLast())
+        }
+        guard SELECTOR_KEYS.contains(key) else {
+          throw HelperError( "selector: unknown key \"\(key)\"" + grammar)
+        }
+        step.preds.append((key, op, value))
+      }
+    }
+    let role = s.trimmingCharacters(in: .whitespaces)
+    if !role.isEmpty { step.role = role.hasPrefix("AX") ? role : "AX" + role }
+    steps.append(step)
+  }
+  guard !steps.isEmpty else { throw HelperError( "selector: empty" + grammar) }
+  return steps
+}
+
+/// Text this element carries, including the labels of the plain-text descendants
+/// it stands for — the same folding the node policy does, bounded, because a
+/// predicate should read the row the way the row reads on screen.
+/// Accessibility reads are IPC. A `text~=` predicate over a 5000-row table would
+/// fold text for every row — a million round trips and a wait long enough to look
+/// like a hang. So the whole resolution shares one budget, and running out is an
+/// ERROR that says how to narrow the search, not a silent partial answer.
+var selectorWork = 0
+let SELECTOR_WORK_CAP = 60000
+
+func foldedText(_ el: AXUIElement, depth: Int = 0, budget: inout Int) -> String {
+  selectorWork += 1
+  if budget <= 0 || depth > 4 { return "" }
+  budget -= 1
+  var parts: [String] = []
+  for k in [kAXValueAttribute as String, kAXTitleAttribute as String, kAXDescriptionAttribute as String] {
+    if let v = axString(el, k), !v.isEmpty { parts.append(v) }
+  }
+  if depth < 4 {
+    for c in axChildren(el) {
+      let t = foldedText(c, depth: depth + 1, budget: &budget)
+      if !t.isEmpty { parts.append(t) }
+      if budget <= 0 { break }
+    }
+  }
+  return parts.joined(separator: " | ")
+}
+
+func selectorMatches(_ el: AXUIElement, _ step: SelectorStep, role: String) -> Bool {
+  if let want = step.role, want != role { return false }
+  guard !step.preds.isEmpty else { return true }
+  var foldedCache: String? = nil
+  for p in step.preds {
+    var hay: String
+    switch p.key {
+    case "role": hay = role
+    case "subrole": hay = axString(el, kAXSubroleAttribute as String) ?? ""
+    case "name": hay = nodeName(el) ?? ""
+    case "desc": hay = axString(el, kAXDescriptionAttribute as String) ?? ""
+    case "value": hay = axString(el, kAXValueAttribute as String) ?? ""
+    case "text":
+      if foldedCache == nil {
+        var budget = 200
+        foldedCache = foldedText(el, budget: &budget)
+      }
+      hay = foldedCache ?? ""
+    case "focused": hay = (axBool(el, kAXFocusedAttribute as String) == true) ? "true" : "false"
+    case "selected": hay = (axBool(el, kAXSelectedAttribute as String) == true) ? "true" : "false"
+    case "enabled": hay = (axBool(el, kAXEnabledAttribute as String) == false) ? "false" : "true"
+    case "editable":
+      hay = capability(el, role: role).editable ? "true" : "false"
+    default: hay = ""
+    }
+    let h = hay.lowercased()
+    let v = p.value.lowercased()
+    switch p.op {
+    case "=": if h != v { return false }
+    case "^=": if !h.hasPrefix(v) { return false }
+    default: if !h.contains(v) { return false }
+    }
+  }
+  return true
+}
+
+/// Resolve a selector against an app. Deliberately NOT subject to the node
+/// budget: the whole point is to reach what a budgeted read leaves out.
+func resolveSelector(_ raw: String, roots: [AXUIElement], scanCap: Int = 20000) throws
+  -> [AXUIElement]
+{
+  let steps = try parseSelector(raw)
+  selectorWork = 0
+  var current = roots
+  for (i, step) in steps.enumerated() {
+    var found: [AXUIElement] = []
+    var visited = 0
+    func walk(_ el: AXUIElement, _ depth: Int, _ isRoot: Bool) {
+      if visited > scanCap || depth > 60 || selectorWork > SELECTOR_WORK_CAP { return }
+      visited += 1
+      selectorWork += 1
+      if !isRoot, let role = axString(el, kAXRoleAttribute as String),
+        selectorMatches(el, step, role: role)
+      {
+        found.append(el)
+        // a match is not searched further for THIS step: nested rows inside a
+        // matched row are the next step's business, not more of this one
+        return
+      }
+      for c in axChildren(el) { walk(c, depth + 1, false) }
+    }
+    for r in current { walk(r, 0, true) }
+    if let n = step.index {
+      guard n < found.count else {
+        throw HelperError(
+          "selector_no_match: step \(i + 1) of \"\(raw)\" matched \(found.count) element(s), "
+            + "so #\(n) does not exist (the index is 0-based)")
+      }
+      found = [found[n]]
+    }
+    if selectorWork > SELECTOR_WORK_CAP {
+      throw HelperError(
+        "selector_too_broad: \"\(raw)\" is still scanning after \(SELECTOR_WORK_CAP) "
+          + "accessibility reads. A `text~=` predicate reads every candidate's label, so pair "
+          + "it with a role or a path step (Row[text~=…] rather than [text~=…], or "
+          + "Table#1/Row[text~=…]) to cut the candidate set first.")
+    }
+    guard !found.isEmpty else {
+      throw HelperError(
+        "selector_no_match: nothing matched step \(i + 1) of \"\(raw)\". Query without a "
+          + "selector to see what is actually there.")
+    }
+    current = found
+  }
+  return current
+}
+
+// MARK: - query (observation primitive)
+//
+// One traversal, three knobs: WHERE to look (scope / container), WHAT counts as a
+// node (capability, then filters), and HOW MUCH to say (fields, budgets). read /
+// find / menu / windows were four spellings of this with different hard-coded
+// answers.
+//
+// The folding rule is what keeps it cheap: static text is not a node, it is the
+// LABEL of the nearest actionable ancestor. A 99-row conversation list comes back
+// as 99 lines that each say what the row is and each carry a ref — instead of 300
+// anonymous strings plus one `rows: 99` that nothing can act on.
+
+let CONTAINER_ROLES: Set<String> = [
+  "AXSplitGroup", "AXScrollArea", "AXTable", "AXOutline", "AXList", "AXTabGroup",
+  "AXToolbar", "AXSheet", "AXPopover", "AXWindow", "AXDrawer",
+]
+let TEXT_ROLES: Set<String> = ["AXStaticText", "AXHeading"]
+/// Subroles that only restate the role — pure payload.
+let BORING_SUBROLES: Set<String> = ["AXTableRow", "AXStandardWindow", "AXOutlineRow"]
+
+struct QueryOpts {
+  var maxNodes = 200
+  /// No single container may eat the whole budget. Without this, one 99-row list
+  /// consumes the result and the composer at the other end of the window never
+  /// gets a ref — the exact failure the container scope exists to fix, arriving
+  /// by a different road.
+  var maxPerContainer = 50
+  var maxDepth = 40
+  var maxTextPerNode = 200
+  var maxLooseTexts = 40
+  var fields = "compact"
+  var roleFilter: Set<String>? = nil
+  var textFilter: String? = nil
+  var actionableOnly = true
+  var focusedOnly = false
+  var visibleOnly = false
+  var skipWebAreas = false
+  var includeMenubar = false
+}
+
+struct QueryState {
+  var nodes: [[String: Any]?] = []
+  /// Per-slot: is this node merely a text surface, and what does it read? Kept
+  /// alongside `nodes` so a selectable row can absorb its own cells after they
+  /// have been walked (their content is the row's label, not five extra targets).
+  var meta: [(textLike: Bool, text: String)] = []
+  var emitted = 0  // budget counts what the caller RECEIVES, not slots we reserved
+  var visited = 0
+  var truncated = false
+  var webAreasSkipped = 0
+  var looseDropped = 0
+  var containers: [String: [String: Any]] = [:]  // ref -> {role, name, count}
+  var perContainer: [String: Int] = [:]
+  var elided: [String: Int] = [:]
+}
+
+func nodeName(_ el: AXUIElement) -> String? {
+  for k in [kAXTitleAttribute as String, kAXDescriptionAttribute as String, "AXPlaceholderValue"] {
+    if let s = axString(el, k), !s.trimmingCharacters(in: .whitespaces).isEmpty { return s }
+  }
+  return nil
+}
+
+func describeNode(
+  _ el: AXUIElement, pid: pid_t, role: String, cap: NodeCapability, text: [String],
+  opts: QueryOpts
+) -> [String: Any] {
+  var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role]
+  if let sub = axString(el, kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
+    d["subrole"] = sub
+  }
+  if let n = nodeName(el) { d["name"] = String(n.prefix(opts.maxTextPerNode)) }
+  // The accessible DESCRIPTION is what a screen reader would say, and for icon
+  // controls it is the only human-readable label there is: Calculator's keys are
+  // titled "7" and described "seven". Keeping only the title loses the word people
+  // actually search by.
+  if let desc = axString(el, kAXDescriptionAttribute as String), !desc.isEmpty,
+    desc != (d["name"] as? String)
+  {
+    d["desc"] = String(desc.prefix(opts.maxTextPerNode))
+  }
+  if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
+    d["value"] = String(v.prefix(opts.fields == "compact" ? 120 : 400))
+  }
+  let folded = text.joined(separator: " | ")
+  if !folded.isEmpty, folded != (d["name"] as? String), folded != (d["value"] as? String) {
+    d["text"] = String(folded.prefix(opts.maxTextPerNode))
+  }
+  if axBool(el, kAXEnabledAttribute as String) == false { d["disabled"] = true }
+  if axBool(el, kAXFocusedAttribute as String) == true { d["focused"] = true }
+  if cap.selectable, axBool(el, kAXSelectedAttribute as String) == true { d["selected"] = true }
+  if cap.editable { d["editable"] = true }
+  let notable = opts.fields == "full" ? cap.actions : cap.actions.filter { !BORING_ACTIONS.contains($0) }
+  if !notable.isEmpty { d["actions"] = notable.map { $0.replacingOccurrences(of: "AX", with: "") } }
+  if opts.fields != "compact" || opts.visibleOnly {
+    if let f = elementFrame(el) {
+      d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
+    }
+    // The honest answer to "can I point at this": not the AX frame, the part of it
+    // that survives clipping to the window and to a display.
+    if let v = visibleRect(el) {
+      d["visible"] = [Int(v.minX), Int(v.minY), Int(v.width), Int(v.height)]
+    } else {
+      d["offscreen"] = true
+    }
+  }
+  return d
+}
+
+func passesFilter(_ d: [String: Any], role: String, opts: QueryOpts) -> Bool {
+  if let rf = opts.roleFilter, !rf.contains(role) { return false }
+  if opts.focusedOnly, (d["focused"] as? Bool) != true { return false }
+  if opts.visibleOnly, d["visible"] == nil { return false }
+  if let q = opts.textFilter?.lowercased(), !q.isEmpty {
+    let hay = [d["name"], d["desc"], d["value"], d["text"]].compactMap { $0 as? String }
+      .joined(separator: " ").lowercased()
+    if !hay.contains(q) { return false }
+  }
+  return true
+}
+
+/// Returns the text of this subtree that no node inside it claimed.
+@discardableResult
+func queryWalk(
+  _ el: AXUIElement, pid: pid_t, depth: Int, container: String?, opts: QueryOpts,
+  state: inout QueryState
+) -> [String] {
+  if state.truncated { return [] }
+  state.visited += 1
+  if state.emitted >= opts.maxNodes || state.visited > max(20000, opts.maxNodes * 40) {
+    state.truncated = true
+    return []
+  }
+  if depth > opts.maxDepth { return [] }
+  guard let role = axString(el, kAXRoleAttribute as String) else { return [] }
+  if role == "AXWebArea" && opts.skipWebAreas {
+    state.webAreasSkipped += 1
+    return []
+  }
+  if role == "AXMenuBar" && !opts.includeMenubar { return [] }
+
+  if TEXT_ROLES.contains(role) {
+    if let v = axString(el, kAXValueAttribute as String) ?? axString(el, kAXTitleAttribute as String),
+      !v.trimmingCharacters(in: .whitespaces).isEmpty
+    {
+      return [v]
+    }
+    return []
+  }
+
+  var childContainer = container
+  if CONTAINER_ROLES.contains(role) {
+    let ref = refs.register(el, pid: pid)
+    childContainer = ref
+    if state.containers[ref] == nil {
+      state.containers[ref] = [
+        "ref": ref, "role": role, "name": nodeName(el) ?? "", "nodes": 0,
+      ]
+    }
+  }
+
+  let cap = capability(el, role: role)
+  let isNode = cap.isActionable || !opts.actionableOnly
+  // A window, a scroll area or a table is structure: it is addressable (a window
+  // can be raised) but it is not the LABEL of everything inside it. Without this
+  // the outermost node swallows the whole window's text and every row's caption
+  // arrives twice.
+  let claimsText = !CONTAINER_ROLES.contains(role)
+  var slot = -1
+  if isNode {
+    slot = state.nodes.count
+    state.nodes.append(nil)  // hold the position; depth-first order stays readable
+    state.meta.append((false, ""))
+  }
+  let firstDescendantSlot = state.nodes.count
+  var childText: [String] = []
+  for child in axChildren(el) {
+    childText += queryWalk(
+      child, pid: pid, depth: depth + 1, container: childContainer, opts: opts, state: &state)
+  }
+  guard isNode else { return childText }
+
+  // A selectable row IS the target; the text fields AppKit puts inside it are its
+  // columns. Absorb them: one addressable line that reads like the row looks,
+  // instead of a row with no label next to cells that select nothing.
+  if cap.selectable && firstDescendantSlot < state.nodes.count {
+    for i in firstDescendantSlot..<state.nodes.count where state.meta[i].textLike {
+      if state.nodes[i] != nil, !(state.nodes[i]!.isEmpty) {
+        state.nodes[i] = [:]
+        state.emitted -= 1
+        if let c = container { state.perContainer[c] = max(0, (state.perContainer[c] ?? 1) - 1) }
+      }
+      if !state.meta[i].text.isEmpty { childText.append(state.meta[i].text) }
+      state.meta[i].textLike = false
+    }
+  }
+
+  let d = describeNode(
+    el, pid: pid, role: role, cap: cap, text: claimsText ? childText : [], opts: opts)
+  if passesFilter(d, role: role, opts: opts) {
+    // The budget is also checked HERE, not only on the way in: a node reserved its
+    // slot before walking its children, so an entry-only check overshoots by the
+    // depth of the tree.
+    if state.emitted >= opts.maxNodes {
+      state.truncated = true
+      state.nodes[slot] = [:]
+      return claimsText ? [] : childText
+    }
+    let owner = container  // the container this node sits IN, not one it opens
+    if let c = owner, (state.perContainer[c] ?? 0) >= opts.maxPerContainer {
+      // Over quota: the node is real and reachable, just not spent here. Say so in
+      // `containers` so the caller can scope to it instead of guessing.
+      state.elided[c] = (state.elided[c] ?? 0) + 1
+      state.nodes[slot] = [:]
+      return claimsText ? [] : childText
+    }
+    state.nodes[slot] = d
+    state.emitted += 1
+    state.meta[slot] = (
+      cap.textLike, [d["name"], d["value"], d["text"]].compactMap { $0 as? String }.joined(separator: " ")
+    )
+    if let c = owner {
+      state.perContainer[c] = (state.perContainer[c] ?? 0) + 1
+      if var entry = state.containers[c] {
+        entry["nodes"] = ((entry["nodes"] as? Int) ?? 0) + 1
+        state.containers[c] = entry
+      }
+    }
+    return claimsText ? [] : childText
+  }
+  // filtered out: it claims nothing, so its text keeps travelling upward
+  state.nodes[slot] = [:]
+  state.meta[slot] = (false, "")
+  return childText
+}
+
+/// A modal sheet or popover is the one thing that makes every other node in the
+/// window unusable — the desktop twin of agent-in-chrome's activeDialog.
+func findActiveSheet(_ roots: [AXUIElement], pid: pid_t) -> [String: Any]? {
+  for root in roots {
+    for child in axChildren(root) {
+      let role = axString(child, kAXRoleAttribute as String) ?? ""
+      let sub = axString(child, kAXSubroleAttribute as String) ?? ""
+      if role == "AXSheet" || role == "AXPopover" || sub == "AXDialog" || sub == "AXSystemDialog" {
+        var d: [String: Any] = ["ref": refs.register(child, pid: pid), "role": role]
+        if !sub.isEmpty { d["subrole"] = sub }
+        if let n = nodeName(child) { d["name"] = n }
+        return d
+      }
+    }
+  }
+  return nil
+}
+
+var lastQuerySignatures: [pid_t: Set<String>] = [:]
+
+/// Waiting is a query that keeps asking. Folding it in (rather than shipping
+/// wait_for / wait_stable as separate tools) means the condition is expressed in
+/// the SAME filter language as the look that follows it — the old pair had their
+/// own matching rules, so "wait for X then act on X" was two different X's.
+// MARK: - waiting by notification, not by polling
+//
+// Polling a whole accessibility tree every 250ms to find out whether anything
+// changed is both slow and expensive: it costs a full walk per tick, and it still
+// misses anything that comes and goes between ticks (a context menu queried a
+// second time is already gone). The accessibility API has the other half of the
+// contract — AXObserver — and it is public. Subscribe, sleep, and look only when
+// the app says something happened.
+//
+// The safety poll stays: not every app posts notifications for everything, and a
+// wait that hangs because an app is quiet would be a worse bug than a wasted read.
+var axNotificationFired = false
+
+/// Distinct from the overlay's observer callback (which re-positions a lock's
+/// chrome): this one only has to answer "did anything happen", so it carries no
+/// state and does no work in the callback.
+func axChangeCallback(
+  _ observer: AXObserver, _ element: AXUIElement, _ notification: CFString,
+  _ refcon: UnsafeMutableRawPointer?
+) {
+  axNotificationFired = true
+}
+
+let WATCHED_NOTIFICATIONS: [String] = [
+  kAXCreatedNotification as String,
+  kAXWindowCreatedNotification as String,
+  kAXUIElementDestroyedNotification as String,
+  kAXValueChangedNotification as String,
+  kAXTitleChangedNotification as String,
+  kAXFocusedUIElementChangedNotification as String,
+  kAXFocusedWindowChangedNotification as String,
+  kAXSelectedChildrenChangedNotification as String,
+  kAXRowCountChangedNotification as String,
+  kAXMenuOpenedNotification as String,
+  kAXSheetCreatedNotification as String,
+  kAXWindowMiniaturizedNotification as String,
+  kAXWindowDeminiaturizedNotification as String,
+]
+
+/// Subscribe to an app's change notifications for the life of one wait.
+/// Registration failures are ignored on purpose: apps implement wildly different
+/// subsets, and a missing notification means "fall back to the poll", not "fail".
+final class ChangeWatch {
+  private var observer: AXObserver?
+  init(pid: pid_t) {
+    var obs: AXObserver?
+    guard AXObserverCreate(pid, axChangeCallback, &obs) == .success, let o = obs else { return }
+    observer = o
+    let axApp = AXUIElementCreateApplication(pid)
+    for n in WATCHED_NOTIFICATIONS {
+      AXObserverAddNotification(o, axApp, n as CFString, nil)
+    }
+    for w in allAXWindows(axApp) {
+      for n in WATCHED_NOTIFICATIONS {
+        AXObserverAddNotification(o, w, n as CFString, nil)
+      }
+    }
+    CFRunLoopAddSource(
+      CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(o), .defaultMode)
+  }
+  /// Wait up to `seconds` for the app to say something changed. Returns true if a
+  /// notification woke us, false if the time simply passed.
+  func wait(_ seconds: Double) -> Bool {
+    axNotificationFired = false
+    guard observer != nil else {
+      usleep(UInt32(seconds * 1_000_000))
+      return false
+    }
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+      CFRunLoopRunInMode(.defaultMode, 0.05, true)
+      if axNotificationFired { return true }
+    }
+    return false
+  }
+  deinit {
+    if let o = observer {
+      CFRunLoopRemoveSource(
+        CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(o), .defaultMode)
+    }
+  }
+}
+
+func cmdQueryUntil(_ params: [String: Any]) throws -> [String: Any] {
+  guard let until = params["until"] as? [String: Any] ?? (params["until"] as? String).map({ ["mode": $0] })
+  else { return try cmdQueryOnce(params) }
+  let mode = (until["mode"] as? String) ?? "appear"
+  let timeout = Double((until["timeout_ms"] as? Int) ?? 5000) / 1000.0
+  let deadline = Date().addingTimeInterval(timeout)
+  let watch = ChangeWatch(pid: (try? resolveAppUnrecorded(params))?.processIdentifier ?? -1)
+  var last: [String: Any] = [:]
+  var lastSig: Set<String>? = nil
+  var attempts = 0
+  var wokeOn = "first-look"
+  while true {
+    attempts += 1
+    let r = try cmdQueryOnce(params)
+    last = r
+    let nodes = (r["nodes"] as? [[String: Any]]) ?? []
+    var texts = (r["texts"] as? [String]) ?? []
+    // Loose text is NOT filtered (it belongs to no node), so counting it as a hit
+    // makes every `appear` succeed on the first look — the window always says
+    // something. When the caller named the thing they are waiting for, only that
+    // counts; with no filter at all, any content means the UI exists.
+    if let q = ((params["filter"] as? [String: Any])?["text"] as? String)?.lowercased(), !q.isEmpty {
+      texts = texts.filter { $0.lowercased().contains(q) }
+    }
+    switch mode {
+    case "appear":
+      if !nodes.isEmpty || !texts.isEmpty {
+        var out = r
+        out["until"] = [
+          "mode": mode, "met": true, "attempts": attempts, "looks": attempts, "wokeOn": wokeOn,
+        ]
+        return out
+      }
+    case "disappear":
+      if nodes.isEmpty && texts.isEmpty {
+        var out = r
+        out["until"] = [
+          "mode": mode, "met": true, "attempts": attempts, "looks": attempts, "wokeOn": wokeOn,
+        ]
+        return out
+      }
+    case "stable":
+      let sig = Set(nodes.map { signature($0) }).union(texts)
+      if let prev = lastSig, prev == sig {
+        var out = r
+        out["until"] = [
+          "mode": mode, "met": true, "attempts": attempts, "looks": attempts, "wokeOn": wokeOn,
+        ]
+        return out
+      }
+      lastSig = sig
+    default:
+      throw HelperError("unknown until mode \"\(mode)\"; use appear | disappear | stable")
+    }
+    if Date() >= deadline { break }
+    // Sleep until the app says something happened, or a second passes — whichever
+    // comes first. `stable` is the exception: it is waiting for the ABSENCE of
+    // change, so it keeps its own steady beat.
+    let remaining = deadline.timeIntervalSinceNow
+    if remaining <= 0 { break }
+    if mode == "stable" {
+      usleep(UInt32(min(0.25, remaining) * 1_000_000))
+      wokeOn = "poll"
+    } else {
+      wokeOn = watch.wait(min(1.0, remaining)) ? "notification" : "poll"
+    }
+  }
+  var out = last
+  out["until"] = [
+    "mode": mode, "met": false, "attempts": attempts, "looks": attempts, "wokeOn": wokeOn,
+    "note": "timed out after \(Int(timeout * 1000))ms — the result below is the last look, "
+      + "not a match",
+  ]
+  return out
+}
+
+func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
-  refs.reset()
   let app = try resolveApp(params)
   let pid = app.processIdentifier
   let axApp = AXUIElementCreateApplication(pid)
-  // a busy/hung app must not stall us for the default 6s per attribute
   AXUIElementSetMessagingTimeout(axApp, 2.0)
-  let includeMenubar = (params["include_menubar"] as? Bool) ?? false
-  let maxElements = (params["max_elements"] as? Int) ?? 400
-  let maxDepth = (params["max_depth"] as? Int) ?? 40
-  let wholeApp = (params["all_windows"] as? Bool) ?? false
+
+  var opts = QueryOpts()
+  opts.maxNodes = (params["max"] as? Int) ?? 200
+  opts.maxPerContainer =
+    (params["max_per_container"] as? Int) ?? max(10, opts.maxNodes / 4)
+  opts.maxDepth = (params["max_depth"] as? Int) ?? 40
+  opts.fields = (params["fields"] as? String) ?? "compact"
+  opts.maxLooseTexts = (params["max_texts"] as? Int) ?? 40
+  if let f = params["filter"] as? [String: Any] {
+    if let roles = f["roles"] as? [String], !roles.isEmpty {
+      opts.roleFilter = Set(roles.map { $0.hasPrefix("AX") ? $0 : "AX" + $0 })
+    }
+    opts.textFilter = f["text"] as? String
+    opts.actionableOnly = (f["actionable"] as? Bool) ?? true
+    opts.focusedOnly = (f["focused"] as? Bool) ?? false
+    opts.visibleOnly = (f["visible"] as? Bool) ?? false
+  }
+  let scope = (params["scope"] as? String) ?? "window"
+  opts.includeMenubar = scope == "menubar"
+  opts.skipWebAreas = BROWSER_BUNDLES.contains(app.bundleIdentifier ?? "")
 
   var roots: [AXUIElement] = []
   var windowTitle: String? = nil
-  if wholeApp {
+  var scopedTo: String? = nil
+
+  if let containerRef = params["container"] as? String {
+    // No silent fall-back to the whole window: a container that cannot be honoured
+    // is a wrong assumption, and answering with 10x the payload hides it.
+    guard let (el, cpid) = try refs.lookup(containerRef) else {
+      throw HelperError(
+        "stale_ref: \(containerRef) was never issued by this helper — query first, then pass "
+          + "a ref from its `containers` or `nodes`.")
+    }
+    guard cpid == pid else {
+      throw HelperError("container \(containerRef) belongs to pid \(cpid), not \(pid)")
+    }
+    roots = [el]
+    scopedTo = containerRef
+  } else if scope == "app" {
     roots = [axApp]
+  } else if scope == "menubar" {
+    guard let mb = axAttr(axApp, kAXMenuBarAttribute as String) else {
+      throw HelperError("application has no menu bar")
+    }
+    roots = [(mb as! AXUIElement)]
   } else {
-    let allWindows = allAXWindows(axApp)
+    let all = allAXWindows(axApp)
     if let idx = params["window"] as? Int {
-      guard idx >= 0 && idx < allWindows.count else {
-        throw HelperError("window index \(idx) out of range (\(allWindows.count) windows)")
+      guard idx >= 0 && idx < all.count else {
+        throw HelperError("window index \(idx) out of range (\(all.count) windows)")
       }
-      roots = [allWindows[idx]]
-    } else if let titleQ = (params["window"] as? String)?.lowercased() {
-      // window titles are set asynchronously after creation — retry briefly
-      var hit: AXUIElement? = nil
-      for attempt in 0..<10 {
-        if attempt > 0 { usleep(300_000) }
-        let ws = allAXWindows(axApp)
-        hit = ws.first(where: {
-          axString($0, kAXTitleAttribute as String)?.lowercased().contains(titleQ) == true
+      roots = [all[idx]]
+    } else if let q = (params["window"] as? String)?.lowercased() {
+      guard
+        let hit = all.first(where: {
+          axString($0, kAXTitleAttribute as String)?.lowercased().contains(q) == true
         })
-        if hit != nil { break }
-      }
-      guard let found = hit else {
-        throw HelperError("no window with title containing \"\(titleQ)\"; use `windows`")
-      }
-      roots = [found]
-    } else if let w = axAttr(axApp, kAXFocusedWindowAttribute as String),
-      axString((w as! AXUIElement), kAXRoleAttribute as String) != (kAXApplicationRole as String)
-    {
-      // Same trap as allAXWindows: AXFocusedWindow is not always a window. Taking
-      // it on faith made every read of an app with no key window come back empty.
-      roots = [(w as! AXUIElement)]
-    } else if let first = allWindows.first {
+      else { throw HelperError("no window with title containing \"\(q)\"") }
+      roots = [hit]
+    } else if let first = all.first {
       roots = [first]
     } else {
-      roots = [axApp]  // apps with no window (menu-bar apps) — read what exists
+      roots = [axApp]
     }
-    if let w = roots.first, let t = axString(w, kAXTitleAttribute as String) {
-      windowTitle = t
-    }
-    if includeMenubar, let mb = axAttr(axApp, kAXMenuBarAttribute as String) {
-      roots.append((mb as! AXUIElement))
-    }
+    windowTitle = roots.first.flatMap { axString($0, kAXTitleAttribute as String) }
   }
 
-  let isBrowser = BROWSER_BUNDLES.contains(app.bundleIdentifier ?? "")
+  // Electron/Chromium apps expose their tree only once an assistive client asks,
+  // and the FIRST enable after app launch takes 10-15s to populate (measured). A
+  // later empty read on an app we have already read is a transient render state,
+  // not a cold start — retrying 16x there cost 10.7s for nothing. So: the long
+  // retry only while the app is still cold.
   var isChromiumApp = false
-  if !isBrowser {
-    // Electron/Chromium-embedding apps expose their web-area tree only once an
-    // assistive client asks for it; this attribute is Electron's official switch.
-    // Only such apps accept it (.success) — native apps error out, which doubles
-    // as a cheap Electron detector for the retry policy below.
+  if !opts.skipWebAreas {
     isChromiumApp =
-      AXUIElementSetAttributeValue(
-        axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
+      AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+      == .success
+  }
+  let cold = isChromiumApp && !warmApps.contains(pid)
+  let attempts = isChromiumApp ? (cold ? 16 : 2) : 1
+
+  // A selector answers a different question than a read, so it does not go
+  // through the read's budget, folding or filters: it resolves, describes what it
+  // resolved, and stops. (Running it through the walk would reintroduce exactly
+  // the cap it exists to escape.)
+  if let sel = params["selector"] as? String {
+    let matched = try resolveSelector(sel, roots: roots)
+    var nodes: [[String: Any]] = []
+    for el in matched.prefix(opts.maxNodes) {
+      let role = axString(el, kAXRoleAttribute as String) ?? "?"
+      let cap = capability(el, role: role)
+      var budget = 200
+      let text = foldedText(el, budget: &budget)
+      nodes.append(
+        describeNode(el, pid: pid, role: role, cap: cap, text: text.isEmpty ? [] : [text], opts: opts))
+    }
+    var out: [String: Any] = [
+      "app": appInfo(app), "nodes": nodes, "selector": sel,
+      "stats": ["matched": matched.count, "emitted": nodes.count, "complete": true],
+    ]
+    if let t = windowTitle { out["window"] = t }
+    return out
   }
 
-  var elements: [[String: Any]] = []
-  var texts: [String] = []
-  var stats = ReadStats()
-  let allRoles = (params["all_roles"] as? Bool) ?? false
-  let verbose = (params["verbose"] as? Bool) ?? false
-  let maxTexts = (params["max_texts"] as? Int) ?? 40
-  var roleFilter: Set<String>? = nil
-  if let roles = params["roles"] as? [String], !roles.isEmpty {
-    roleFilter = Set(roles.map { $0.hasPrefix("AX") ? $0 : "AX" + $0 })
-  }
-  // Electron/Chromium apps populate their AX tree asynchronously after
-  // AXManualAccessibility is set; the FIRST enable after app LAUNCH takes 10-15s
-  // (measured). But once we've read this pid successfully, a later empty read is a
-  // transient render state, not a cold start — retrying 16x there cost 10.7s for
-  // nothing. So: long retry only while the app is still cold, short retry after.
-  let hasWindows = !allAXWindows(axApp).isEmpty
-  let cold = isChromiumApp && !warmApps.contains(pid)
-  let maxAttempts = hasWindows && isChromiumApp ? (cold ? 16 : 2) : 1
-  for attempt in 0..<maxAttempts {
+  var state = QueryState()
+  var loose: [String] = []
+  for attempt in 0..<attempts {
     if attempt > 0 {
       usleep(cold ? 700_000 : 250_000)
-      AXUIElementSetAttributeValue(
-        axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+      AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
     }
-    elements.removeAll()
-    texts.removeAll()
-    stats = ReadStats()
-    refs.reset()
+    state = QueryState()
+    loose = []
     for root in roots {
-      walk(
-        root, pid: pid, depth: 0, maxDepth: maxDepth, maxElements: maxElements,
-        includeMenubar: includeMenubar, allRoles: allRoles, skipWebAreas: isBrowser,
-        verbose: verbose, roleFilter: roleFilter, maxTexts: maxTexts,
-        elements: &elements, texts: &texts, stats: &stats)
+      loose += queryWalk(root, pid: pid, depth: 0, container: nil, opts: opts, state: &state)
     }
-    if !elements.isEmpty || texts.count > 2 { break }
+    if state.emitted > 0 || loose.count > 2 { break }
   }
-  if !elements.isEmpty { warmApps.insert(pid) }
-
-  // diff mode: report only what changed since this process's last read of the app
-  let wantDiff = (params["diff"] as? Bool) ?? false
-  let elemSigs = Set(elements.map(signature))
-  let textSigs = Set(texts)
-  let previous = lastReadSignatures[pid]
-  if roleFilter == nil { lastReadSignatures[pid] = (elemSigs, textSigs) }
+  if state.emitted > 0 { warmApps.insert(pid) }
+  let nodes = state.nodes.compactMap { $0 }.filter { !$0.isEmpty }
+  var texts = Array(loose.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
+  let droppedTexts = max(0, texts.count - opts.maxLooseTexts)
+  if texts.count > opts.maxLooseTexts { texts = Array(texts.prefix(opts.maxLooseTexts)) }
 
   var out: [String: Any] = [
     "app": appInfo(app),
-    "elements": elements,
-    "texts": texts,
+    "nodes": nodes,
     "stats": [
-      "visited": stats.visited, "emitted": elements.count,
-      "truncated": stats.truncated, "textsDropped": stats.textsDropped,
+      "visited": state.visited, "emitted": nodes.count, "truncated": state.truncated,
+      "textsDropped": droppedTexts,
+      // When the walk stopped early, every count here is a LOWER BOUND — saying so
+      // is the difference between "that is all there is" and "that is all I looked at".
+      "complete": !state.truncated,
     ],
   ]
-  if wantDiff {
-    guard let prev = previous else {
-      out["diff"] = ["baseline": true, "note": "no earlier read of this app; full result returned"]
+  if !texts.isEmpty { out["texts"] = texts }
+  if let t = windowTitle { out["window"] = t }
+  if let s = scopedTo { out["scopedTo"] = s }
+  let containers = state.containers.values
+    .map { entry -> [String: Any] in
+      var e = entry
+      if let ref = e["ref"] as? String, let n = state.elided[ref], n > 0 { e["elided"] = n }
+      return e
+    }
+    .filter { (($0["nodes"] as? Int) ?? 0) >= 3 || ($0["elided"] as? Int) != nil }
+    .sorted {
+      let a = (($0["nodes"] as? Int) ?? 0) + (($0["elided"] as? Int) ?? 0)
+      let b = (($1["nodes"] as? Int) ?? 0) + (($1["elided"] as? Int) ?? 0)
+      return a > b
+    }
+    .prefix(8)
+  if !containers.isEmpty { out["containers"] = Array(containers) }
+  if let sheet = findActiveSheet(roots, pid: pid) { out["activeSheet"] = sheet }
+  if !state.elided.isEmpty {
+    let total = state.elided.values.reduce(0, +)
+    out["elided"] = total
+    out["hint"] =
+      "\(total) node(s) were left out to keep one container from spending the whole budget — "
+      + "they are listed in `containers` as `elided`. Query again with `container` set to that "
+      + "ref to get them (that is the cheap move; raising `max` is not)."
+  }
+  if state.truncated {
+    out["hint"] =
+      "budget reached — the nodes left out have NO ref and cannot be acted on (they are not "
+      + "absent). Narrow the scope instead of guessing: pass `container` with a ref from "
+      + "`containers`, or filter by roles/text."
+  }
+  if state.webAreasSkipped > 0 {
+    out["handoff"] = [
+      "reason": "web content areas were skipped (\(state.webAreasSkipped))",
+      "use": "agent-in-chrome browser_* tools for anything inside the page",
+    ]
+  }
+  if (params["diff"] as? Bool) == true {
+    let sigs = Set(nodes.map { signature($0) })
+    let prev = lastQuerySignatures[pid]
+    lastQuerySignatures[pid] = sigs
+    guard let prev = prev else {
+      out["diff"] = ["baseline": true]
       return out
     }
-    let addedEls = elements.filter { !prev.elements.contains(signature($0)) }
-    let removedEls = prev.elements.subtracting(elemSigs).map {
-      $0.split(separator: "\u{1}", omittingEmptySubsequences: false).joined(separator: " ")
-        .trimmingCharacters(in: .whitespaces)
-    }
-    let addedTexts = texts.filter { !prev.texts.contains($0) }
-    let removedTexts = Array(prev.texts.subtracting(textSigs))
-    out.removeValue(forKey: "elements")
-    out.removeValue(forKey: "texts")
+    out.removeValue(forKey: "nodes")
+    let added = nodes.filter { !prev.contains(signature($0)) }
+    let removed = prev.subtracting(sigs)
     out["diff"] = [
-      "addedElements": addedEls,
-      "removedElements": Array(removedEls.prefix(40)),
-      "addedTexts": addedTexts,
-      "removedTexts": Array(removedTexts.prefix(40)),
-      "unchanged": addedEls.isEmpty && removedEls.isEmpty && addedTexts.isEmpty
-        && removedTexts.isEmpty,
+      "added": added,
+      "removed": Array(removed.prefix(40)).map {
+        $0.split(separator: "\u{1}", omittingEmptySubsequences: false).joined(separator: " ")
+          .trimmingCharacters(in: .whitespaces)
+      },
+      "unchanged": added.isEmpty && removed.isEmpty,
     ]
-    return out
-  }
-  if let t = windowTitle { out["window"] = t }
-  if elements.isEmpty && texts.isEmpty {
-    if allAXWindows(axApp).isEmpty {
-      out["hint"] =
-        "the app is running but exposes no windows (closed, minimized to Dock, or hidden). "
-        + "Reopen its window with `open` + activate:true, then read again."
-    } else {
-      out["hint"] =
-        "the window exposes an empty accessibility tree. Some apps (Electron) take "
-        + "~15s to build their tree on the first read after launch — read again; "
-        + "a few suppress accessibility entirely, where screenshot + click_at is the fallback"
-    }
-  }
-  if isBrowser {
-    out["handoff"] = [
-      "reason": stats.webAreasSkipped > 0
-        ? "web content areas were skipped (\(stats.webAreasSkipped))"
-        : "this is a browser window; page content is not in the AX tree",
-      "use": "agent-in-chrome browser_* tools for anything inside the page",
-      "note":
-        "native chrome around the page (dialogs, sheets, permission prompts, file pickers) IS in this tree and can be driven here",
-    ]
+  } else {
+    lastQuerySignatures[pid] = Set(nodes.map { signature($0) })
   }
   return out
+}
+
+// MARK: - do (AX action primitive)
+//
+// The AX channel, and ONLY the AX channel: no cursor, no activation, no HID. When
+// there is no accessibility path this FAILS and says so, because the alternative
+// costs something the caller may not be willing to pay (a visible window, the
+// user's focus, a race with their mouse) and that is the caller's call to make,
+// not a silent fallback's. desktop_pointer is the other channel, asked for by name.
+
+func coerceAXValue(_ v: Any) throws -> CFTypeRef {
+  if let s = v as? String {
+    if s.hasPrefix("ref_") {
+      guard let (el, _) = try refs.lookup(s) else { throw HelperError("stale_ref: \(s)") }
+      return el
+    }
+    return s as CFTypeRef
+  }
+  if let b = v as? Bool { return (b ? kCFBooleanTrue : kCFBooleanFalse) as CFTypeRef }
+  if let n = v as? NSNumber { return n as CFTypeRef }
+  if let arr = v as? [Any] {
+    if let strs = arr as? [String], strs.allSatisfy({ $0.hasPrefix("ref_") }) {
+      var els: [AXUIElement] = []
+      for s in strs {
+        guard let (el, _) = try refs.lookup(s) else { throw HelperError("stale_ref: \(s)") }
+        els.append(el)
+      }
+      return els as CFArray
+    }
+    let nums = arr.compactMap { ($0 as? NSNumber)?.doubleValue }
+    if nums.count == 2 {
+      var p = CGPoint(x: nums[0], y: nums[1])
+      if let av = AXValueCreate(.cgPoint, &p) { return av }
+    }
+    if nums.count == 4 {
+      var r = CGRect(x: nums[0], y: nums[1], width: nums[2], height: nums[3])
+      if let av = AXValueCreate(.cgRect, &r) { return av }
+    }
+  }
+  throw HelperError("unsupported value type for AX attribute")
+}
+
+func axAttrName(_ raw: String) -> String { raw.hasPrefix("AX") ? raw : "AX" + raw }
+
+/// Writing any of these puts TEXT into the app — which is what the terminal tier
+/// exists to gate. Keying the gate on the tool name instead would leave both
+/// desktop_do and the desktop_ax escape hatch as ways around it (agent-in-chrome
+/// paid for that lesson twice: a gate hung on tool names was bypassable through
+/// browser_cdp and through batch's late placeholder substitution).
+let TEXT_WRITE_ATTRIBUTES: Set<String> = [
+  kAXValueAttribute as String, "AXSelectedText",
+]
+
+/// "Why did that fail" is usually "a modal sheet is up, and everything under it is
+/// inert". desktop_query reports it as activeSheet; the failure path has to say the
+/// same thing in the same words, or the two disagree exactly when it matters.
+func blockingSheetNote(_ el: AXUIElement, pid: pid_t) -> String {
+  guard let win = ancestorWindow(el), let sheet = findActiveSheet([win], pid: pid) else {
+    return ""
+  }
+  let name = (sheet["name"] as? String) ?? (sheet["role"] as? String) ?? "a sheet"
+  let ref = (sheet["ref"] as? String) ?? "?"
+  return
+    " A modal \(sheet["role"] as? String ?? "sheet") is up over this window (\(name), \(ref)) — "
+    + "everything beneath it is inert until it is dismissed; deal with that first."
+}
+
+/// Turn a selector into a ref, so everything downstream — the consent gate, the
+/// custody check, the destructive-label check — sees exactly what it sees for a
+/// ref. A second addressing path that skipped the funnel would be a second set of
+/// rules nobody remembers to update.
+func refFromSelector(_ params: [String: Any], sel: String, requireOne: Bool) throws -> String {
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 2.0)
+  var roots = allAXWindows(axApp)
+  if roots.isEmpty { roots = [axApp] }
+  let matched = try resolveSelector(sel, roots: roots)
+  if requireOne && matched.count > 1 {
+    throw HelperError(
+      "ambiguous_selector: \"\(sel)\" matched \(matched.count) elements. Acting on a guess is "
+        + "how the wrong row gets clicked — disambiguate with #N (0-based, e.g. "
+        + "\"\(sel)#0\") or a tighter predicate.")
+  }
+  guard let el = matched.first else {
+    throw HelperError("selector_no_match: nothing matched \"\(sel)\"")
+  }
+  return refs.register(el, pid: pid)
+}
+
+func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  var refOpt = params["ref"] as? String
+  if refOpt == nil, let sel = params["selector"] as? String {
+    refOpt = try refFromSelector(params, sel: sel, requireOne: true)
+  }
+  guard let ref = refOpt else {
+    throw HelperError("missing ref (or selector) — pass one of them")
+  }
+
+  // Build the work list first: what we are about to write decides which gate the
+  // ref lookup has to run. Writing AXValue IS text injection, and must be judged
+  // as such — the escape hatch is not a way around the terminal tier.
+  var writes: [(String, Any)] = []
+  if let set = params["set"] as? [String: Any] {
+    for (k, v) in set { writes.append((axAttrName(k), v)) }
+  }
+  if let v = params["value"] { writes.append((kAXValueAttribute as String, v)) }
+  if (params["focus"] as? Bool) == true { writes.append((kAXFocusedAttribute as String, true)) }
+  if (params["select"] as? Bool) == true { writes.append((kAXSelectedAttribute as String, true)) }
+  var action = (params["action"] as? String).map(axAttrName)
+  // Bare {ref}: "activate this, the accessibility way". The ladder is Press →
+  // select → focus, decided from what the element actually offers — all three are
+  // AX writes, so this stays inside the channel. (The old click had the same
+  // ladder with a synthetic mouse click bolted on the end, which is what made the
+  // cheap path and the expensive one indistinguishable from the outside.)
+  var ladder = false
+  if action == nil && writes.isEmpty {
+    ladder = true
+  }
+  currentCommand =
+    writes.contains(where: { TEXT_WRITE_ATTRIBUTES.contains($0.0) }) ? "set_value" : "click"
+
+  guard let (el, pid) = try refs.lookup(ref) else {
+    throw HelperError("stale_ref: \(ref) was never issued by this helper; query again")
+  }
+  var applied: [[String: Any]] = []
+  if ladder {
+    let role = axString(el, kAXRoleAttribute as String) ?? ""
+    let cap = capability(el, role: role)
+    if cap.actions.contains(kAXPressAction as String) {
+      action = kAXPressAction as String
+    } else if cap.selectable {
+      writes.append((kAXSelectedAttribute as String, true))
+    } else if cap.editable {
+      writes.append((kAXFocusedAttribute as String, true))
+    } else if let only = cap.actions.first, cap.actions.count == 1 {
+      action = only
+    } else {
+      throw HelperError(
+        "no_ax_path: \(ref) (\(role)) advertises no action and accepts no selection or focus"
+          + (cap.actions.isEmpty ? "" : " — it does offer [\(cap.actions.joined(separator: ", "))], "
+            + "pass one as `action`")
+          + ". If it is a custom-drawn control with no accessibility support at all, "
+          + "desktop_pointer can click it — that needs the window visible and briefly takes "
+          + "the pointer.")
+    }
+  }
+  if let action = action {
+    let err = AXUIElementPerformAction(el, action as CFString)
+    guard err == .success else {
+      let available = axActions(el).joined(separator: ", ")
+      throw HelperError(
+        "ax_action_failed: \(action) on \(ref) returned AXError \(err.rawValue). "
+          + "Available actions: [\(available.isEmpty ? "none" : available)]."
+          + blockingSheetNote(el, pid: pid)
+          + " If this control has no accessibility path at all, desktop_pointer can click it — "
+          + "but that needs the window visible and briefly takes the pointer.")
+    }
+    applied.append(["action": action])
+  }
+  for (name, raw) in writes {
+    let value = try coerceAXValue(raw)
+    let err = AXUIElementSetAttributeValue(el, name as CFString, value)
+    if err == .success, name == (kAXValueAttribute as String) {
+      // AX reports success even on elements that silently DROP the write — a
+      // custom view whose AXValue is nominally writable is the common case. An
+      // unverified "ok" here is worse than a failure: the agent goes on believing
+      // the field holds text it never received.
+      usleep(50_000)
+      let after = axAttr(el, kAXValueAttribute as String)
+      var stuck = true
+      if let want = raw as? String {
+        stuck = (after as? String) == want || (after as? NSAttributedString)?.string == want
+      } else if let want = raw as? NSNumber {
+        stuck = abs(((after as? NSNumber)?.doubleValue ?? .nan) - want.doubleValue) < 0.51
+      }
+      guard stuck else {
+        throw HelperError(
+          "ax_set_ignored: \(ref) accepted the AXValue write and did not keep it (the element "
+            + "ignores value writes). Do it the way a person would: desktop_do {ref, focus:true} "
+            + "then desktop_input — click + type.")
+      }
+    }
+    guard err == .success else {
+      let settable = axSettable(el, name)
+      throw HelperError(
+        "ax_set_failed: \(name) on \(ref) returned AXError \(err.rawValue) "
+          + "(attribute is \(settable ? "settable — wrong value type?" : "not settable on this element"))."
+          + blockingSheetNote(el, pid: pid)
+          + " Use desktop_ax {op:\"attributes\"} to see what this element accepts.")
+    }
+    applied.append(["set": name])
+  }
+  var method = "ax"
+  if ladder {
+    method =
+      action != nil
+      ? "ax_press"
+      : (applied.first?["set"] as? String) == (kAXSelectedAttribute as String)
+        ? "ax_select" : "ax_focus"
+  }
+  return ["ok": true, "method": method, "applied": applied]
+}
+
+// MARK: - ax (escape hatch)
+//
+// The raw accessibility API, one call per op. Every wrapper above is a policy;
+// this is the mechanism, so that a gap in the policy is an inconvenience rather
+// than a dead end (agent-in-chrome's browser_eval plays exactly this role, and
+// its absence here is why a real task had to leave the tool set entirely).
+// It is NOT a hole in the gates: writes go through the same refs.lookup funnel.
+
+func axValueDescription(_ v: CFTypeRef?, pid: pid_t) -> Any {
+  guard let v = v else { return NSNull() }
+  if let s = v as? String { return s }
+  if let n = v as? NSNumber { return n }
+  if let a = v as? NSAttributedString { return a.string }
+  let tid = CFGetTypeID(v)
+  if tid == AXUIElementGetTypeID() {
+    let el = unsafeBitCast(v, to: AXUIElement.self)
+    var d: [String: Any] = ["ref": refs.register(el, pid: pid)]
+    if let r = axString(el, kAXRoleAttribute as String) { d["role"] = r }
+    if let n = nodeName(el) { d["name"] = n }
+    return d
+  }
+  if tid == AXValueGetTypeID() {
+    let av = unsafeBitCast(v, to: AXValue.self)
+    switch AXValueGetType(av) {
+    case .cgPoint:
+      var p = CGPoint.zero
+      AXValueGetValue(av, .cgPoint, &p)
+      return [p.x, p.y]
+    case .cgSize:
+      var s = CGSize.zero
+      AXValueGetValue(av, .cgSize, &s)
+      return [s.width, s.height]
+    case .cgRect:
+      var r = CGRect.zero
+      AXValueGetValue(av, .cgRect, &r)
+      return [r.minX, r.minY, r.width, r.height]
+    case .cfRange:
+      var r = CFRange()
+      AXValueGetValue(av, .cfRange, &r)
+      return [r.location, r.length]
+    default: return "\(v)"
+    }
+  }
+  if tid == CFArrayGetTypeID() {
+    let arr = unsafeBitCast(v, to: CFArray.self)
+    let n = CFArrayGetCount(arr)
+    var out: [Any] = []
+    for i in 0..<min(n, 50) {
+      guard let p = CFArrayGetValueAtIndex(arr, i) else { continue }
+      out.append(axValueDescription(unsafeBitCast(p, to: CFTypeRef.self), pid: pid))
+    }
+    return ["count": n, "items": out]
+  }
+  if tid == CFBooleanGetTypeID() { return (v as! CFBoolean) == kCFBooleanTrue }
+  return "\(v)"
+}
+
+func cmdAx(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  let op = (params["op"] as? String) ?? "attributes"
+  let mutating = op == "set" || op == "perform"
+  if mutating {
+    let attr = (params["attribute"] as? String).map(axAttrName) ?? ""
+    currentCommand = TEXT_WRITE_ATTRIBUTES.contains(attr) ? "set_value" : "click"
+  } else {
+    currentCommand = "read"
+  }
+
+  var el: AXUIElement
+  var pid: pid_t
+  if let ref = params["ref"] as? String {
+    guard let (e, p) = try refs.lookup(ref) else {
+      throw HelperError("stale_ref: \(ref) was never issued by this helper; query again")
+    }
+    el = e
+    pid = p
+  } else {
+    let app = try resolveApp(params)
+    pid = app.processIdentifier
+    let axApp = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axApp, 2.0)
+    switch (params["root"] as? String) ?? "focused" {
+    case "app": el = axApp
+    case "menubar":
+      guard let mb = axAttr(axApp, kAXMenuBarAttribute as String) else {
+        throw HelperError("application has no menu bar")
+      }
+      el = (mb as! AXUIElement)
+    default:
+      guard let w = allAXWindows(axApp).first else {
+        throw HelperError("application exposes no window; use root:\"app\"")
+      }
+      el = w
+    }
+    // A raw write through the app root still goes through the gates.
+    if mutating { try enforceBoundaries(pid: pid, element: el) }
+  }
+
+  switch op {
+  case "attributes":
+    let names = Array(axAttrNames(el)).sorted()
+    var out: [[String: Any]] = []
+    for n in names.prefix(60) {
+      out.append(["name": n, "settable": axSettable(el, n)])
+    }
+    var d: [String: Any] = ["attributes": out]
+    if let r = axString(el, kAXRoleAttribute as String) { d["role"] = r }
+    d["actions"] = axActions(el)
+    return d
+  case "get":
+    let names = (params["names"] as? [String])?.map(axAttrName) ?? Array(axAttrNames(el)).sorted()
+    var values: [String: Any] = [:]
+    for n in names.prefix(60) { values[n] = axValueDescription(axAttr(el, n), pid: pid) }
+    return ["values": values]
+  case "set":
+    guard let attr = (params["attribute"] as? String).map(axAttrName) else {
+      throw HelperError("op set needs `attribute`")
+    }
+    guard params.index(forKey: "value") != nil else { throw HelperError("op set needs `value`") }
+    let err = AXUIElementSetAttributeValue(el, attr as CFString, try coerceAXValue(params["value"]!))
+    guard err == .success else {
+      throw HelperError(
+        "ax_set_failed: \(attr) returned AXError \(err.rawValue) "
+          + "(settable: \(axSettable(el, attr)))")
+    }
+    return ["ok": true, "set": attr]
+  case "actions":
+    return ["actions": axActions(el)]
+  case "perform":
+    guard let a = (params["action"] as? String).map(axAttrName) else {
+      throw HelperError("op perform needs `action`")
+    }
+    let err = AXUIElementPerformAction(el, a as CFString)
+    guard err == .success else {
+      throw HelperError("ax_action_failed: \(a) returned AXError \(err.rawValue)")
+    }
+    return ["ok": true, "performed": a]
+  case "children":
+    let limit = (params["limit"] as? Int) ?? 100
+    let kids = axChildren(el)
+    var out: [[String: Any]] = []
+    for (i, c) in kids.prefix(limit).enumerated() {
+      var d: [String: Any] = ["index": i, "ref": refs.register(c, pid: pid)]
+      d["role"] = axString(c, kAXRoleAttribute as String) ?? "?"
+      if let n = nodeName(c) { d["name"] = n }
+      if let v = axString(c, kAXValueAttribute as String), !v.isEmpty {
+        d["value"] = String(v.prefix(120))
+      }
+      out.append(d)
+    }
+    return ["count": kids.count, "children": out]
+  case "parent":
+    guard let p = axAttr(el, kAXParentAttribute as String) else {
+      throw HelperError("element has no parent")
+    }
+    return ["parent": axValueDescription(p, pid: pid)]
+  default:
+    throw HelperError(
+      "unknown op \"\(op)\"; use attributes | get | set | actions | perform | children | parent")
+  }
 }
 
 func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
@@ -742,17 +2099,29 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
       }
     }
   }
-  // no AX path left — real mouse click via micro-activation + HID injection
-  guard let p = axPoint(el, kAXPositionAttribute as String),
-    let s = axSize(el, kAXSizeAttribute as String)
-  else {
-    throw HelperError("element has no frame and no press action")
+  // No AX path left, so this has to be a real click. Two channels can carry it,
+  // and they cost very different things — try the free one first.
+  if BackgroundPointer.status().available, let t = windowLocalTarget(el) {
+    let ok = backgroundClick(
+      at: t.point, window: t.window, windowOrigin: t.origin,
+      clicks: max(1, min((params["clicks"] as? Int) ?? 1, 3)),
+      right: (params["button"] as? String) == "right")
+    if ok {
+      return [
+        "method": "event_record", "at": [Int(t.point.x), Int(t.point.y)],
+        "activated": false, "window": Int(t.window),
+        "note": "delivered into the app's own event queue: no focus taken, no cursor moved, "
+          + "and the window did not have to be visible",
+      ]
+    }
   }
-  let center = CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
+
+  let center = try pointerPoint(el, ref: ref)
   withOverlaySuppressed(pid) {
     hidMouse(
       at: center, pid: pid, right: (params["button"] as? String) == "right",
-      clickCount: max(1, min((params["clicks"] as? Int) ?? 1, 3)))
+      clickCount: max(1, min((params["clicks"] as? Int) ?? 1, 3)),
+      expectedWindow: axWindowID(el))
   }
   try throwIfInterfered()
   return [
@@ -766,7 +2135,9 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
 // "window under pointer" event fields — with them unset (0), AppKit cannot map
 // the event to a window and drops it. Resolve the target window number from the
 // system window list and stamp it on every mouse/scroll event.
-func windowNumber(pid: pid_t, containing point: CGPoint) -> Int? {
+func windowNumber(pid: pid_t, containing point: CGPoint, element: AXUIElement? = nil) -> Int? {
+  // Exact answer first: the element itself knows which window it is in.
+  if let el = element, let wid = axWindowID(el) { return Int(wid) }
   guard
     let infos = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
       as? [[String: Any]]
@@ -796,10 +2167,21 @@ func windowNumber(pid: pid_t, containing point: CGPoint) -> Int? {
 
 // PLATFORM FACT (measured): CGEventPostToPid delivers mouse events to the app,
 // but they arrive with windowNumber 0 and AppKit drops them — keyboard events
-// route fine, mouse events never do, foreground or background, and the private
-// window field (51) breaks coordinates instead. So raw-coordinate operations use
-// the only channel macOS actually honors: real HID injection, wrapped in
-// micro-activation (bring app forward, act, put the user's focus and cursor back).
+// route fine, mouse events never do, foreground or background. The reason is not
+// permission but POSITION: that entry point injects before WindowServer routes,
+// and routing is what decides which window an event belongs to.
+//
+// There are therefore two ways to land a real click, and they cost differently:
+//
+//   event_record   write the routing fields ourselves and post into the app's own
+//                  connection queue (see BackgroundPointer). No cursor, no
+//                  activation, no requirement that the window be visible. Used
+//                  whenever the runtime probe says this system's record layout is
+//                  the one we measured.
+//   hid_activated  the session event stream, which routes normally — and therefore
+//                  needs the window visible and frontmost, and shares one cursor
+//                  with the person at the keyboard. The fallback, and still the
+//                  path for anything with no resolvable window.
 
 /// Set by withActivation so callers can report honestly whether the app really
 /// came to the front — synthetic HID events are only meaningful if it did.
@@ -825,7 +2207,7 @@ func pointerStillAt(_ point: CGPoint, _ when: String) -> Bool {
       "pointer moved to (\(Int(now.x)),\(Int(now.y))) \(when); we had placed it at "
       + "(\(Int(point.x)),\(Int(point.y))) — someone is using the mouse. "
       + "Coordinate operations share one cursor with the user: retry when the machine is "
-      + "idle, or use desktop_click with a ref (AX path, no cursor involved)."
+      + "idle, or use desktop_do with a ref (the AX path — no cursor involved)."
     return false
   }
   return true
@@ -852,8 +2234,12 @@ func warpAndVerify(_ point: CGPoint) -> Bool {
 /// driving. A cursor check alone is not enough: the user can bring their own
 /// window over the target without touching the mouse (Cmd-Tab, a notification,
 /// a dialog), and then our click lands on their window instead of ours.
+/// `expectedWindow`, when known, tightens this from "the right app" to "the right
+/// WINDOW". Same-app occlusion is real and silent: a modal sheet over its parent,
+/// a second document window, an app's own floating palette. The click lands, the
+/// app accepts it, and the result says success — on the wrong window.
 @discardableResult
-func targetIsUnderPointer(_ point: CGPoint, pid: pid_t) -> Bool {
+func targetIsUnderPointer(_ point: CGPoint, pid: pid_t, expectedWindow: CGWindowID? = nil) -> Bool {
   guard lastInterference == nil,
     let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
       as? [[String: Any]]
@@ -875,8 +2261,19 @@ func targetIsUnderPointer(_ point: CGPoint, pid: pid_t) -> Bool {
       lastInterference =
         "\(name)'s window is on top at (\(Int(point.x)),\(Int(point.y))), so the click would "
         + "go there instead of the target app — the user has something else in front. "
-        + "Retry when the machine is idle, or use desktop_click with a ref (AX path, "
+        + "Retry when the machine is idle, or use desktop_do with a ref (the AX path, "
         + "which does not depend on what is visible)."
+      return false
+    }
+    if let want = expectedWindow, let got = w[kCGWindowNumber as String] as? Int,
+      CGWindowID(got) != want
+    {
+      lastInterference =
+        "another window of the SAME app is on top at (\(Int(point.x)),\(Int(point.y))) "
+        + "(window \(got), the target is in window \(want)) — usually a sheet or dialog over "
+        + "its parent. Clicking would hit that window instead. Deal with it first "
+        + "(desktop_query reports it as activeSheet), or act through desktop_do, which "
+        + "addresses the element rather than the pixel."
       return false
     }
     return true
@@ -887,6 +2284,7 @@ func targetIsUnderPointer(_ point: CGPoint, pid: pid_t) -> Bool {
 func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
   let prev = frontmostApp()
   let target = NSRunningApplication(processIdentifier: pid)
+  noteAgentActivation(pid)  // 借焦点是我们自己要的，不该被当成应用抢前台
   target?.activate()
   // Wait for the app to ACTUALLY be frontmost — a fixed sleep is a race, and
   // losing it means the synthetic events land in whatever app is still in front.
@@ -926,7 +2324,7 @@ func withActivation<T>(_ pid: pid_t, _ body: () throws -> T) rethrows -> T {
 
 func hidMouse(
   at point: CGPoint, pid: pid_t, right: Bool = false, clickCount: Int = 1,
-  dragTo: CGPoint? = nil
+  dragTo: CGPoint? = nil, expectedWindow: CGWindowID? = nil
 ) {
   lastInterference = nil
   withActivation(pid) {
@@ -937,7 +2335,7 @@ func hidMouse(
     let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
     if let to = dragTo {
       warpAndVerify(point)
-      targetIsUnderPointer(point, pid: pid)
+      targetIsUnderPointer(point, pid: pid, expectedWindow: expectedWindow)
       // ABORT rather than act. Detecting that someone else's window is in front and
       // then clicking anyway is worse than doing nothing: the events land on THEIR
       // window. A drag is the dangerous one — grabbing a user's window and pulling it
@@ -969,11 +2367,11 @@ func hidMouse(
       // embedded position alone made clicks after a drag land nowhere, reproducibly
       // in a full-suite run and not in isolation. Warping makes routing deterministic.
       warpAndVerify(point)
-      targetIsUnderPointer(point, pid: pid)
+      targetIsUnderPointer(point, pid: pid, expectedWindow: expectedWindow)
       if lastInterference != nil { return }  // see the drag branch — never act on their window
       for n in 1...max(1, clickCount) {
         pointerStillAt(point, "just before we clicked")
-        targetIsUnderPointer(point, pid: pid)
+        targetIsUnderPointer(point, pid: pid, expectedWindow: expectedWindow)
         if lastInterference != nil { return }
         let down = CGEvent(
           mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
@@ -993,44 +2391,6 @@ func hidMouse(
     usleep(120_000)
     if let s = savedCursor { CGWarpMouseCursorPosition(s) }
   }
-}
-
-func cmdSetValue(_ params: [String: Any]) throws -> [String: Any] {
-  try requireTrust()
-  guard let ref = params["ref"] as? String else { throw HelperError("missing ref") }
-  guard let (el, refPid) = try refs.lookup(ref) else {
-    throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
-  }
-  // strings for text controls, numbers for sliders/steppers — pass through as-is
-  let value: CFTypeRef
-  if let s = params["value"] as? String {
-    value = s as CFTypeRef
-  } else if let n = params["value"] as? NSNumber {
-    value = n
-  } else {
-    throw HelperError("missing value (string or number)")
-  }
-  let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, value)
-  guard err == .success else {
-    throw HelperError("set_value failed (AXError \(err.rawValue)); try click + type instead")
-  }
-  // AX reports success even on elements that silently ignore the write — verify
-  usleep(50_000)
-  let after = axAttr(el, kAXValueAttribute as String)
-  let stuck: Bool
-  if let s = params["value"] as? String {
-    stuck = (after as? String) == s || ((after as? NSAttributedString)?.string) == s
-  } else if let n = params["value"] as? NSNumber {
-    stuck = abs(((after as? NSNumber)?.doubleValue ?? .nan) - n.doubleValue) < 0.51
-  } else {
-    stuck = false
-  }
-  guard stuck else {
-    throw HelperError(
-      "set_value was accepted but did not stick (element ignores AXValue writes);"
-        + " try click + type instead")
-  }
-  return ["set": true]
 }
 
 func cmdType(_ params: [String: Any]) throws -> [String: Any] {
@@ -1055,7 +2415,7 @@ func cmdType(_ params: [String: Any]) throws -> [String: Any] {
 
 /// desktop_type_shell — the ONE tool permitted to inject into a shell-capable
 /// target (see SHELL_INJECTION_COMMANDS / guardTextInputAllowed). Same injection
-/// as desktop_type, plus an optional `key` so a terminal can actually be driven
+/// as desktop_input, plus an optional `key` so a terminal can actually be driven
 /// (type a line, then press Return) without a second, separately-permissioned
 /// tool. It delegates to cmdType/cmdKey, which resolve the target and so pass
 /// through the gate — with currentCommand == "type_shell", the gate permits
@@ -1201,6 +2561,9 @@ func injectKey(code: CGKeyCode, flags: CGEventFlags, pid: pid_t, combo: String) 
 
 func cmdActivate(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
+  // 这是 agent 主动要的前台，不是应用自作主张 —— 打上标记，否则托管期间的
+  // 前台归属逻辑会立刻把它还回去（写这条时它真的这么干了一次）。
+  noteAgentActivation(app.processIdentifier)
   // stealing focus back is exactly what a takeover is meant to prevent
   app.activate()
   return ["activated": app.localizedName ?? "?"]
@@ -1212,6 +2575,7 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   if let existing = try? resolveApp(["app": name]) {
     if (params["activate"] as? Bool) == true {
       // same focus steal cmdActivate refuses during a takeover — refuse it here too
+      noteAgentActivation(existing.processIdentifier)
       existing.activate()
     }
     return ["app": appInfo(existing), "alreadyRunning": true]
@@ -1236,6 +2600,7 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   }
   let cfg = NSWorkspace.OpenConfiguration()
   cfg.activates = (params["activate"] as? Bool) ?? false
+  // 新拉起来的应用如果被要求上前台，同样是我们要的，不是它自作主张
   var opened: NSRunningApplication?
   var openErr: Error?
   let sem = DispatchSemaphore(value: 0)
@@ -1247,6 +2612,7 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   _ = sem.wait(timeout: .now() + 15)
   if let err = openErr { throw HelperError("launch failed: \(err.localizedDescription)") }
   guard let app = opened else { throw HelperError("launch timed out") }
+  if cfg.activates { noteAgentActivation(app.processIdentifier) }
   // The already-running path went through resolveApp and its consent gate; this
   // path just LAUNCHED something the user may never have agreed to let an agent
   // near, so ask now, before reporting success. On 拒绝 the app is left running
@@ -1304,10 +2670,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
     }
     pid = p
     anchor = el
-    guard let pos = axPoint(el, kAXPositionAttribute as String),
-      let sz = axSize(el, kAXSizeAttribute as String)
-    else { throw HelperError("element has no frame") }
-    point = CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+    point = try pointerPoint(el, ref: ref)
   } else {
     let app = try resolveApp(params)
     pid = app.processIdentifier
@@ -1401,10 +2764,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
     if let ref = params[prefix + "_ref"] as? String {
       guard let (el, p) = try refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
       refPid = p
-      guard let pos = axPoint(el, kAXPositionAttribute as String),
-        let sz = axSize(el, kAXSizeAttribute as String)
-      else { throw HelperError("element has no frame") }
-      return CGPoint(x: pos.x + sz.width / 2, y: pos.y + sz.height / 2)
+      return try pointerPoint(el, ref: ref)
     }
     guard let x = params[prefix + "_x"] as? Double, let y = params[prefix + "_y"] as? Double
     else { throw HelperError("missing \(prefix)_x/\(prefix)_y or \(prefix)_ref") }
@@ -1429,91 +2789,6 @@ func matchesQuery(_ d: [String: Any], _ q: String) -> Bool {
   return false
 }
 
-func cmdFind(_ params: [String: Any]) throws -> [String: Any] {
-  guard let query = (params["query"] as? String)?.lowercased(), !query.isEmpty else {
-    throw HelperError("missing query")
-  }
-  var readParams = params
-  readParams["max_elements"] = params["max_elements"] ?? 1500
-  let result = try cmdRead(readParams)
-  var out = result
-  let elements = (result["elements"] as? [[String: Any]]) ?? []
-  out["elements"] = elements.filter { matchesQuery($0, query) }
-  out["texts"] = ((result["texts"] as? [String]) ?? []).filter {
-    $0.lowercased().contains(query)
-  }
-  out["matched"] = (out["elements"] as? [[String: Any]])?.count ?? 0
-  return out
-}
-
-func cmdWaitFor(_ params: [String: Any]) throws -> [String: Any] {
-  guard let query = (params["query"] as? String)?.lowercased(), !query.isEmpty else {
-    throw HelperError("missing query")
-  }
-  let timeoutMs = min((params["timeout_ms"] as? Int) ?? 5000, 20000)
-  let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
-  let gone = (params["gone"] as? Bool) ?? false
-  while true {
-    // "the app is not running yet" is the normal state at the start of a wait —
-    // `open` then `wait_for` is the documented sequence — so keep waiting instead
-    // of failing on it. Any other error is real and propagates immediately.
-    var result: [String: Any]
-    do {
-      result = try cmdFind(params)
-    } catch let e as HelperError where e.message.hasPrefix("no running application") {
-      if Date() > deadline {
-        throw HelperError(
-          "wait_for timeout: the app never appeared within \(timeoutMs)ms (\(e.message))")
-      }
-      usleep(250_000)
-      continue
-    }
-    let matched = (result["matched"] as? Int) ?? 0
-    let textHits = ((result["texts"] as? [String]) ?? []).count
-    let present = matched > 0 || textHits > 0
-    if present != gone { return result }
-    if Date() > deadline {
-      throw HelperError(
-        gone
-          ? "wait_for timeout: \"\(query)\" still present after \(timeoutMs)ms"
-          : "wait_for timeout: \"\(query)\" not found after \(timeoutMs)ms")
-    }
-    usleep(250_000)
-  }
-}
-
-func cmdWaitStable(_ params: [String: Any]) throws -> [String: Any] {
-  let timeoutMs = min((params["timeout_ms"] as? Int) ?? 15000, 120_000)
-  let quietMs = (params["quiet_ms"] as? Int) ?? 1200
-  let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
-  var readParams = params
-  readParams["diff"] = false
-  var lastSig = ""
-  var stableSince = Date()
-  var polls = 0
-  var result: [String: Any] = [:]
-  while true {
-    result = try cmdRead(readParams)
-    polls += 1
-    let els = (result["elements"] as? [[String: Any]]) ?? []
-    let txt = (result["texts"] as? [String]) ?? []
-    let sig = els.map(signature).sorted().joined(separator: "|") + "##"
-      + txt.sorted().joined(separator: "|")
-    if sig != lastSig {
-      lastSig = sig
-      stableSince = Date()
-    } else if Date().timeIntervalSince(stableSince) * 1000 >= Double(quietMs) {
-      result["stable"] = ["polls": polls, "quietMs": quietMs]
-      return result
-    }
-    if Date() > deadline {
-      result["stable"] = ["polls": polls, "timedOut": true]
-      return result
-    }
-    usleep(400_000)
-  }
-}
-
 func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   let app = try resolveApp(params)
@@ -1522,10 +2797,33 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   }
   let point = CGPoint(x: x, y: y)
   let clicks = max(1, min((params["clicks"] as? Int) ?? 1, 3))
+
+  // Same two channels as the ref path. The hit test names the element under this
+  // pixel, and with it the window the click belongs to — which is all the
+  // event-record path needs. No cursor, no activation, and no requirement that
+  // this pixel be the topmost one on screen.
+  let hit = elementAtScreenPoint(point, pid: app.processIdentifier)
+  if BackgroundPointer.status().available, let el = hit,
+    let win = ancestorWindow(el), let wf = elementFrame(win), let wid = axWindowID(win),
+    wf.contains(point)
+  {
+    let ok = backgroundClick(
+      at: point, window: wid, windowOrigin: wf.origin, clicks: clicks,
+      right: (params["button"] as? String) == "right")
+    if ok {
+      return [
+        "clicked": [Int(x), Int(y)], "clicks": clicks, "method": "event_record",
+        "activated": false, "window": Int(wid),
+      ]
+    }
+  }
+
   withOverlaySuppressed(app.processIdentifier) {
     hidMouse(
       at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
-      clickCount: clicks)
+      // The hit test already resolved what is at this pixel; its window is the one
+      // the click must reach — not merely "some window of this app".
+      clickCount: clicks, expectedWindow: hit.flatMap(axWindowID))
   }
   try throwIfInterfered()
   return [
@@ -1535,24 +2833,251 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   ]
 }
 
+// MARK: - script: the app's own object model
+//
+// The accessibility tree describes what the interface LOOKS like. An app's
+// scripting dictionary describes what the app HAS: Mail's messages, Numbers'
+// cells, Finder's items. That is a whole layer above pixels and rows — the
+// closest thing the desktop has to agent-in-chrome's `eval`, and it is public,
+// old, and needs no window to be visible.
+//
+// It is a TIER, not a replacement: measured on this machine, 15 of ~70 installed
+// third-party apps ship a dictionary (plus 12 Apple ones). An app without one has
+// to be TOLD it has none — an empty result would read as "nothing there".
+//
+// Permission is Apple Events TCC, granted per (this helper → that app) pair. That
+// is the same shape as our own per-app consent, and it is the user's to answer.
+
+/// Does this app expose a scripting interface at all, and where is its dictionary?
+func scriptCapabilities(_ app: NSRunningApplication) -> [String: Any] {
+  var out: [String: Any] = ["app": appInfo(app), "scriptable": false]
+  guard let url = app.bundleURL else { return out }
+  let res = url.appendingPathComponent("Contents/Resources")
+  let sdefs = (try? FileManager.default.contentsOfDirectory(atPath: res.path))?
+    .filter { $0.hasSuffix(".sdef") } ?? []
+  var enabled = false
+  if let plist = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist")) {
+    enabled = (plist["NSAppleScriptEnabled"] as? Bool) ?? false
+      || (plist["OSAScriptingDefinition"] != nil)
+  }
+  if let first = sdefs.first {
+    out["scriptable"] = true
+    out["dictionary"] = res.appendingPathComponent(first).path
+  } else if enabled {
+    out["scriptable"] = true
+    out["dictionary"] = "declared in Info.plist (no .sdef file in the bundle)"
+  } else {
+    out["note"] =
+      "\(app.localizedName ?? "this app") ships no scripting dictionary — there is no object "
+      + "model to talk to. Drive it through desktop_query / desktop_do instead."
+  }
+  return out
+}
+
+func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
+  let app = try resolveApp(params)
+  let op = (params["op"] as? String) ?? "run"
+  if op == "capabilities" { return scriptCapabilities(app) }
+  guard op == "run" else {
+    throw HelperError("unknown op \"\(op)\" for script; use run | capabilities")
+  }
+  guard let script = params["script"] as? String, !script.isEmpty else {
+    throw HelperError("script: missing `script`")
+  }
+  let language = (params["language"] as? String ?? "applescript").lowercased()
+  let timeout = Double((params["timeout_ms"] as? Int) ?? 15000) / 1000.0
+  let name = app.localizedName ?? app.bundleIdentifier ?? "the app"
+
+  let caps = scriptCapabilities(app)
+  if (caps["scriptable"] as? Bool) != true {
+    throw HelperError(
+      "not_scriptable: \(name) ships no scripting dictionary, so there is nothing to send an "
+        + "Apple Event to. Use desktop_query / desktop_do on its interface instead.")
+  }
+
+  // Two things a script must NOT be used for, because both walk around a gate that
+  // exists for a reason. Refused outright rather than gated: the agent already has
+  // a sanctioned way to do each, and a second way with weaker rules is exactly the
+  // shape of the hole agent-in-chrome found when its gate hung on tool names.
+  let flat = script.replacingOccurrences(of: " ", with: "").lowercased()
+  if flat.contains("doshellscript") || flat.contains("$.nstask")
+    || flat.contains("objc.import(\"stdlib\")") || flat.contains("doscript")
+  {
+    throw HelperError(
+      "shell_via_script_refused: this script runs SHELL COMMANDS through \(name) "
+        + "(do shell script / do script / NSTask). That bypasses the approval your own "
+        + "shell tool applies, and it does not need a terminal to do it. To run a command, "
+        + "use your own shell/Bash tool. To drive a terminal's UI, desktop_type_shell is the "
+        + "one path the host prompts for separately.")
+  }
+  if flat.contains("keystroke") || flat.contains("keycode") {
+    throw HelperError(
+      "keystroke_via_script_refused: synthesising keystrokes through a script sends text to "
+        + "whatever is frontmost, which is precisely what the per-app text-input tier decides "
+        + "(terminals are refused by default). Use desktop_input — it targets one app and is "
+        + "judged per app.")
+  }
+
+  // A script can do anything the app can do, and the label check that guards
+  // clicks has no control to read here — so the SCRIPT TEXT is what gets checked.
+  // Same gate, same human, different evidence.
+  let lowered = script.lowercased()
+  let destructive = ["quit", "delete", "empty the trash", "empty trash", "remove", "close every"]
+  currentCommand = destructive.contains(where: { lowered.contains($0) }) ? "quit" : "click"
+  noteAction(pid: app.processIdentifier)
+  try enforceBoundaries(pid: app.processIdentifier)
+
+  // Run through osascript rather than in-process OSAKit for one reason: a script
+  // that hangs (a modal dialog, a busy app) must be abandonable, and only a
+  // subprocess can be. The Apple Events consent prompt names this helper's host.
+  let wrapped: String
+  if language.hasPrefix("java") {
+    wrapped = script
+  } else if (params["raw"] as? Bool) == true {
+    wrapped = script
+  } else {
+    // The common case is "do this to that app", so the tell block is implied —
+    // pass raw:true when the script has to talk to several apps itself.
+    wrapped = "tell application \"\(name)\"\n\(script)\nend tell"
+  }
+
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+  proc.arguments = language.hasPrefix("java") ? ["-l", "JavaScript", "-"] : ["-"]
+  let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+  proc.standardInput = inPipe
+  proc.standardOutput = outPipe
+  proc.standardError = errPipe
+  try proc.run()
+  inPipe.fileHandleForWriting.write(wrapped.data(using: .utf8) ?? Data())
+  inPipe.fileHandleForWriting.closeFile()
+
+  var timedOut = false
+  let watchdog = DispatchWorkItem {
+    if proc.isRunning {
+      timedOut = true
+      proc.terminate()
+    }
+  }
+  DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+  let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+  let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+  proc.waitUntilExit()
+  watchdog.cancel()
+
+  let stdoutText = (String(data: outData, encoding: .utf8) ?? "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  let stderrText = (String(data: errData, encoding: .utf8) ?? "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+  if timedOut {
+    throw HelperError(
+      "script_timeout: the script was still running after \(Int(timeout * 1000))ms and was "
+        + "stopped. This is a TIMEOUT, not a refusal — the app may be showing a modal dialog "
+        + "of its own (desktop_query reports it as activeSheet), or simply be busy.")
+  }
+  guard proc.terminationStatus == 0 else {
+    // The app's own error text, verbatim, including its error number: "it failed"
+    // is not an answer, and paraphrasing an error is how the real cause gets lost.
+    throw HelperError(
+      "script_error: \(name) rejected the script (osascript exit \(proc.terminationStatus)). "
+        + "It said: \(stderrText.isEmpty ? "(nothing)" : stderrText)")
+  }
+  var out: [String: Any] = ["app": appInfo(app), "result": stdoutText, "language": language]
+  if !stderrText.isEmpty { out["stderr"] = stderrText }
+  return out
+}
+
+// MARK: - log: asking the app what happened
+//
+// "I clicked and nothing happened" has three very different causes — the click
+// never landed, the app is busy, the app took it and failed — and the accessibility
+// tree cannot tell them apart. Unified logging can: it is the desktop's answer to
+// a browser console, it is public, and it needs no extra permission for the user's
+// own processes.
+func cmdLog(_ params: [String: Any]) throws -> [String: Any] {
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let seconds = min(max((params["seconds"] as? Int) ?? 30, 1), 300)
+  let maxLines = min(max((params["lines"] as? Int) ?? 50, 1), 500)
+
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+  proc.arguments = [
+    "show", "--last", "\(seconds)s", "--predicate", "processID == \(pid)",
+    "--style", "compact", "--info",
+  ]
+  let pipe = Pipe()
+  proc.standardOutput = pipe
+  proc.standardError = Pipe()
+  try proc.run()
+  // `log show` occasionally takes a long time on a busy machine; a wait with no
+  // ceiling would hand the whole helper over to it.
+  let watchdog = DispatchWorkItem { if proc.isRunning { proc.terminate() } }
+  DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: watchdog)
+  let data = pipe.fileHandleForReading.readDataToEndOfFile()
+  proc.waitUntilExit()
+  watchdog.cancel()
+
+  let raw = String(data: data, encoding: .utf8) ?? ""
+  // Drop log's own chrome: the filter banner, the column header, and the trailing
+  // counts. What is left is what the app actually said.
+  let lines = raw.split(separator: "\n", omittingEmptySubsequences: true)
+    .map(String.init)
+    .filter {
+      !$0.hasPrefix("Filtering the log data")
+        && !$0.hasPrefix("Timestamp")
+        && !$0.hasPrefix("--------")
+        && !$0.isEmpty
+    }
+  let kept = Array(lines.suffix(maxLines))
+  var out: [String: Any] = [
+    "app": appInfo(app), "pid": Int(pid), "seconds": seconds, "lines": kept,
+  ]
+  if lines.count > kept.count { out["truncated"] = lines.count - kept.count }
+  if kept.isEmpty {
+    out["note"] =
+      "this process logged nothing in the last \(seconds)s — which is itself an answer "
+      + "(it is not stuck in a logging loop, and it did not report an error). Widen "
+      + "`seconds` if the action was longer ago."
+  }
+  return out
+}
+
 func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {
   guard CGPreflightScreenCaptureAccess() else {
     throw HelperError(
       "screen_recording_not_granted: screenshots need Screen Recording permission. "
         + "Everything else (read/click/type) works without it — prefer `read`.")
   }
-  let app = try resolveApp(params)
-  let pid = app.processIdentifier
-  guard
-    let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-      as? [[String: Any]]
-  else { throw HelperError("could not list windows") }
-  guard
-    let win = infos.first(where: {
-      ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
-        && (($0[kCGWindowLayer as String] as? Int) ?? 1) == 0
-    }), let winId = win[kCGWindowNumber as String] as? Int
-  else { throw HelperError("no on-screen window for pid \(pid)") }
+  // With a ref, capture the window that element is actually in. Without one,
+  // "the first on-screen window of this pid" is a guess, and it guesses wrong for
+  // exactly the case a screenshot is usually being taken for — a sheet or dialog
+  // over its parent.
+  var winId: Int
+  if let ref = params["ref"] as? String {
+    guard let (el, _) = try refs.lookup(ref) else {
+      throw HelperError("stale_ref: \(ref) was never issued by this helper; query again")
+    }
+    guard let wid = axWindowID(el) else {
+      throw HelperError("could not resolve a window for \(ref); omit `ref` to capture the app")
+    }
+    winId = Int(wid)
+  } else {
+    let app = try resolveApp(params)
+    let pid = app.processIdentifier
+    guard
+      let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+        as? [[String: Any]]
+    else { throw HelperError("could not list windows") }
+    guard
+      let win = infos.first(where: {
+        ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
+          && (($0[kCGWindowLayer as String] as? Int) ?? 1) == 0
+      }), let n = win[kCGWindowNumber as String] as? Int
+    else { throw HelperError("no on-screen window for pid \(pid)") }
+    winId = n
+  }
   // capture via the system's own screencapture tool (it picks the right backend per OS)
   let path = NSTemporaryDirectory() + "agent-on-mac-\(Int(Date().timeIntervalSince1970)).png"
   let proc = Process()
@@ -1568,6 +3093,41 @@ func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {
     size = [rep.pixelsWide, rep.pixelsHigh]
   }
   return ["path": path, "width": size.first ?? 0, "height": size.count > 1 ? size[1] : 0]
+}
+
+// MARK: - 前台归属：应用自己抢前台时怎么办
+//
+// 我们保证 agent 不抢用户的前台。但被操作的**应用自己会抢**——弹窗、下载完成、
+// 或者干脆自己调 activate——用户看到的是"窗口自己跳到前面来了"，托管 UI 想避免的
+// 那种意外原样发生。
+//
+// 做法刻意选了「还回去」而不是「拦住」。拦住要走私有接口去禁止一个进程上前台，
+// 而那件事有个很坏的失败模式：**用户自己想切过去也切不过去**。还回去只可能把
+// 用户放回他原来在的地方，最坏的情况是他看见一次闪动——围栏不会变成牢笼。
+//
+// 四条边界，缺一条这功能就会碍事：
+//   1. 只在托管期间管（那是"agent 正在开这个应用"的明示状态）
+//   2. 用户刚动过键鼠 → 不管（这多半就是用户自己切的，跟人抢是最糟的结果）
+//   3. 我们自己要的激活 → 不管（微激活、desktop_app{activate} 都是主动要的）
+//   4. 反复抢就停手 → 有些应用会一直抢，拉锯只会让屏幕闪个不停；停手并上报
+
+/// 用户最近一次真实输入距今多久。合成事件也会刷新它，所以这只是"有人在动"的信号，
+/// 不是身份证明——用它来决定**不做什么**（不跟人抢），而不是决定做什么。
+func secondsSinceUserInput() -> Double {
+  let anyEvent = CGEventType(rawValue: ~0) ?? .null
+  return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+}
+
+/// agent 自己要的激活：在这个时间窗口内到达的前台变更不算"应用自作主张"。
+var agentActivationUntil: [pid_t: Date] = [:]
+
+func noteAgentActivation(_ pid: pid_t, seconds: Double = 2.0) {
+  agentActivationUntil[pid] = Date().addingTimeInterval(seconds)
+}
+
+func agentAskedForFront(_ pid: pid_t) -> Bool {
+  guard let until = agentActivationUntil[pid] else { return false }
+  return Date() < until
 }
 
 // MARK: - takeover overlay + input guard
@@ -1600,6 +3160,18 @@ final class ScrimWindow: NSPanel {
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
 }
+/// 拦下用户的操作之后，必须说话。
+///
+/// 挡住而不解释，是这套托管里最容易变成"设备坏了"的一步：用户点一下没反应、
+/// 再点一下还是没反应，屏幕上那圈走马灯并不会告诉他"你可以拿回去"。
+/// agent-in-chrome 在页面里踩过同一条：它的屏蔽器拦下真人事件之后会当场浮出
+/// 「AI 正在操作此页 · 想自己操作：点工具栏扩展图标，选「手动接管」」，两秒内
+/// 只说一次。这里是同一条规矩的桌面版。
+final class HintWindow: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+}
+
 final class ChipWindow: NSPanel {
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
@@ -1618,9 +3190,11 @@ final class FirstMouseButton: NSButton {
 /// absorbs them even while this app is inactive) instead of letting them reach the
 /// app underneath.
 final class ScrimView: NSView {
+  /// 吞掉的这一下是谁的窗口——吞了要报账，否则用户点了没反应而没人知道。
+  var lockedPid: pid_t = -1
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-  override func mouseDown(with event: NSEvent) {}
-  override func rightMouseDown(with event: NSEvent) {}
+  override func mouseDown(with event: NSEvent) { overlays.noteUserBlocked(lockedPid) }
+  override func rightMouseDown(with event: NSEvent) { overlays.noteUserBlocked(lockedPid) }
 }
 
 final class AppLock {
@@ -1629,6 +3203,19 @@ final class AppLock {
   var mode: LockMode = .agent
   var blockKeyboard: Bool
   var suppressed = false  // an agent HID op is in flight — keep the overlay hidden
+  /// 这个应用在托管期间自己抢了几次前台、我们还回去了几次，以及有没有已经停手。
+  /// 记在锁上而不是全局：它描述的是"这一次托管"，解除托管就该跟着消失。
+  var focusRestored = 0
+  var focusFightStopped = false
+  var focusRestoreTimes: [Date] = []
+  /// 用户在这个被托管的窗口上试过多少次操作（点击 + 被吞掉的按键）。
+  var userBlocked = 0
+  /// 提示实际浮出来了几次。和 userBlocked 分开记，因为它们回答的是两个问题：
+  /// "他试了几次"（给 agent）和"我们喊了几遍"（节流是否真的在生效）。
+  var hintsShown = 0
+  var lastHintAt = Date.distantPast
+  var hint: HintWindow?
+  var hintLabel: NSTextField?
 
   var scrim: ScrimWindow?
   var chip: ChipWindow?
@@ -1769,11 +3356,48 @@ final class OverlayManager: NSObject {
     }
   }
 
+  /// 用户上一次待着的那个应用（不含被我们托管的）。把前台还回去时要还到这里，
+  /// 而不是"随便某个应用"——还错地方比不还更糟。
+  private var lastUserFront: pid_t = -1
+
   @objc func frontChanged(_ n: Notification) {
     let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    let previous = frontPid
     frontPid = app?.processIdentifier ?? -1
+    if frontPid != -1, locks[frontPid] == nil { lastUserFront = frontPid }
+    if let lock = locks[frontPid] { considerRestoringFocus(lock, cameFrom: previous) }
     for (_, l) in locks { applyVisibility(l) }
     publishBlockSnapshot()  // scoping changed: a different app is in front now
+  }
+
+  /// 托管中的应用把自己弄到了前台。四道关，任何一道不过就不插手——这个功能的
+  /// 全部风险都在"管多了"，所以每一道都是"宁可不管"。
+  private func considerRestoringFocus(_ lock: AppLock, cameFrom previous: pid_t) {
+    // 1. 用户已经接管这个应用：那是他在开，前台归他
+    guard lock.mode == .agent else { return }
+    // 2. 这次激活是 agent 自己要的（微激活、activate、带 activate 的 open）
+    guard !agentAskedForFront(lock.pid) else { return }
+    // 3. 用户刚动过键鼠：那多半就是他自己切过来的。合成事件也会刷新这个时钟，
+    //    所以它只够用来决定"不做什么"——跟人抢是这里最糟的失败模式。
+    guard secondsSinceUserInput() >= 1.2 else { return }
+    guard !lock.focusFightStopped else { return }
+
+    // 4. 有些应用会一直抢。拉锯只会让屏幕闪个不停，赢不了也帮不上忙：
+    //    一分钟内还三次就停手，并把这件事记下来让人看得见。
+    let now = Date()
+    lock.focusRestoreTimes = lock.focusRestoreTimes.filter { now.timeIntervalSince($0) < 60 }
+    if lock.focusRestoreTimes.count >= 3 {
+      lock.focusFightStopped = true
+      return
+    }
+
+    let target = (previous != -1 && locks[previous] == nil) ? previous : lastUserFront
+    guard target != -1, target != lock.pid,
+      let back = NSRunningApplication(processIdentifier: target), !back.isTerminated
+    else { return }
+    lock.focusRestoreTimes.append(now)
+    lock.focusRestored += 1
+    back.activate(options: [])
   }
 
   @objc func appTerminated(_ n: Notification) {
@@ -1808,6 +3432,7 @@ final class OverlayManager: NSObject {
     }
     l.scrim?.orderOut(nil)
     l.chip?.orderOut(nil)
+    l.hint?.orderOut(nil)
     updateTap()
   }
 
@@ -1817,6 +3442,19 @@ final class OverlayManager: NSObject {
         "pid": l.pid, "name": l.name, "mode": l.mode.rawValue,
         "keyboard": l.blockKeyboard, "frontmost": l.pid == frontPid,
       ]
+      // 托管期间这个应用自己抢了几次前台、我们还回去了几次。agent 该看见它：
+      // 一个反复把自己顶到前面的应用，多半正在等人回答什么。
+      if l.focusRestored > 0 { d["focusRestored"] = l.focusRestored }
+      if l.focusFightStopped { d["focusFightStopped"] = true }
+      // 用户在被托管的窗口上试过几次操作。这不只是给人看的提示——**agent 也该
+      // 知道**：有人在敲你正在开的这个窗口，多半是想自己来，该问一句而不是continue。
+      if l.userBlocked > 0 {
+        d["userBlocked"] = l.userBlocked
+        d["hintsShown"] = l.hintsShown
+        d["userBlockedNote"] =
+          "有人在这个被托管的窗口上试过 \(l.userBlocked) 次操作，被挡下了。他多半是想自己来 —— "
+          + "问问要不要交还（他也可以自己按窗口角上的「接管」）。"
+      }
       // Where the overlay actually is on screen, in the same top-left coordinate
       // frame as click_at: `chip` so the agent can tell the user where to press,
       // `scrim` so "is the window really covered" is checkable rather than assumed.
@@ -2018,6 +3656,7 @@ final class OverlayManager: NSObject {
       scrim.hasShadow = false
       scrim.collectionBehavior = [.stationary, .fullScreenAuxiliary, .ignoresCycle]
       let v = ScrimView(frame: scrim.contentView!.bounds)
+      v.lockedPid = l.pid
       v.wantsLayer = true
       let tint = CALayer()
       tint.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.10).cgColor
@@ -2063,6 +3702,70 @@ final class OverlayManager: NSObject {
       chip.contentView?.addSubview(btn)
       l.chip = chip
       l.chipButton = btn
+    }
+  }
+
+  /// 用户在被托管的窗口上试了一下，被挡住了。计数是给 agent 看的，浮出的那句话
+  /// 是给人看的——两个受众要的东西不一样，但触发点是同一个。
+  func noteUserBlocked(_ pid: pid_t) {
+    guard let l = locks[pid] else { return }
+    l.userBlocked += 1
+    // 两秒内只说一次。连点五下的人不需要被喊五遍，而"每次都喊"很快就会变成
+    // 用户学会忽略它——这条节流和 agent-in-chrome 里那条是同一个理由。
+    guard Date().timeIntervalSince(l.lastHintAt) > 2.0 else { return }
+    l.lastHintAt = Date()
+    l.hintsShown += 1
+    showHint(l)
+  }
+
+  private func showHint(_ l: AppLock) {
+    if l.hint == nil {
+      let w = HintWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 320, height: 30),
+        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+      w.isOpaque = false
+      w.backgroundColor = .clear
+      w.level = .normal
+      w.ignoresMouseEvents = true  // 提示本身绝不能挡住那个「接管」按钮
+      w.collectionBehavior = [.stationary, .fullScreenAuxiliary, .ignoresCycle]
+      let label = NSTextField(labelWithString: "")
+      label.frame = NSRect(x: 0, y: 0, width: 320, height: 30)
+      label.alignment = .center
+      label.font = .systemFont(ofSize: 12, weight: .medium)
+      label.textColor = .white
+      label.wantsLayer = true
+      label.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
+      label.layer?.cornerRadius = 8
+      label.setAccessibilityLabel("agent-on-mac takeover hint")
+      label.setAccessibilityRole(.staticText)
+      w.contentView?.addSubview(label)
+      l.hint = w
+      l.hintLabel = label
+    }
+    let text = "agent 正在操作这个窗口 · 想自己来就点上面的「接管」"
+    l.hintLabel?.stringValue = text
+    // 同一句话也挂到窗口的无障碍标题上：屏幕上给人看的东西，读 AX 的（旁边那个
+    // agent、辅助设备、以及我们自己的测试）也应该看得见同一句，而不是各看各的。
+    l.hint?.setAccessibilityTitle(text)
+    l.hintLabel?.setAccessibilityValue(text)
+    if let chipFrame = l.chip?.frame, let hint = l.hint {
+      hint.setFrame(
+        CGRect(x: chipFrame.maxX - 320, y: chipFrame.minY - 36, width: 320, height: 30),
+        display: true)
+    }
+    l.hint?.alphaValue = 1
+    l.hint?.orderFrontRegardless()
+    // 让那颗「接管」按钮闪一下：话是说给人听的，路要指到按钮上。
+    l.chipButton?.layer?.backgroundColor = NSColor.systemOrange.cgColor
+    let pid = l.pid
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) { [weak self] in
+      guard let self = self, let lock = self.locks[pid] else { return }
+      guard Date().timeIntervalSince(lock.lastHintAt) >= 3.0 else { return }  // 又被点了就续着
+      NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0.4
+        lock.hint?.animator().alphaValue = 0
+      } completionHandler: { lock.hint?.orderOut(nil) }
+      self.applyVisibility(lock)  // 把按钮颜色恢复成模式该有的样子
     }
   }
 
@@ -2194,6 +3897,14 @@ final class OverlayManager: NSObject {
 
   /// Should this key event be suppressed? Runs on the tap thread, so it reads the
   /// published snapshot and nothing else — no AppKit, no locks dictionary.
+  /// tap 线程读得到的「现在挡的是谁」。快照本来就是为跨线程读设计的，这里只是
+  /// 把它的 pid 取出来，不碰任何 AppKit 对象。
+  func blockedPidSnapshot() -> pid_t {
+    snapshotLock.lock()
+    defer { snapshotLock.unlock() }
+    return snapshot.blockedPid
+  }
+
   func shouldSuppressKey(_ event: CGEvent) -> Bool {
     snapshotLock.lock()
     let snap = snapshot
@@ -2241,6 +3952,12 @@ func keyTapCallback(
   }
   if type == .tapDisabledByUserInput { return Unmanaged.passUnretained(event) }
   if (type == .keyDown || type == .keyUp) && overlays.shouldSuppressKey(event) {
+    // 吞掉之后也要报账 —— 键盘和鼠标是同一件事的两半，只提示鼠标那半，
+    // 用户敲了半天没反应照样莫名其妙。异步跳回主线程：tap 回调里不做任何重活。
+    if type == .keyDown {
+      let pid = overlays.blockedPidSnapshot()
+      if pid != -1 { DispatchQueue.main.async { overlays.noteUserBlocked(pid) } }
+    }
     return nil  // swallow the user's keystroke
   }
   return Unmanaged.passUnretained(event)
@@ -2270,16 +3987,22 @@ func guardNotUserControlled(_ pid: pid_t) throws {
         + "around: do not unlock, do not re-lock, and do not switch to another window to do "
         + "the same work. Wait, and tell them you are waiting — they hand it back with 交还 "
         + "on the window or in the menu bar panel. If they tell you IN CHAT to carry on, "
-        + "desktop_lock with reclaim:true is the one way back, and only then.")
+        + "desktop_session {op:\"hold\", reclaim:true} is the one way back, and only then.")
   }
 }
 
 /// Commands that change something. Reads are deliberately excluded: refusing to
 /// let an agent LOOK at a window it does not control would leave it unable to
 /// find out what is going on, and looking harms nothing.
+// These are GATE CLASSES, not tool names. desktop_do and desktop_ax classify each
+// call before the ref lookup — an AX write of AXValue reports itself as
+// "set_value", any other write or action as "click" — so one accessibility API
+// call is judged by what it DOES, not by which tool wrapped it. Dropping an entry
+// here because "no tool is called that any more" is how the escape hatch would
+// become a way around the terminal tier.
 let MUTATING_COMMANDS: Set<String> = [
   "click", "click_at", "set_value", "type", "key", "type_shell", "scroll", "drag",
-  "open", "quit", "activate",
+  "open", "quit", "activate", "do", "ax",
 ]
 
 // MARK: - text-input tier gate
@@ -2390,7 +4113,7 @@ func textInputRefused(_ bid: String, _ nm: String) -> Bool {
 /// permission system (which matches rules on TOOL NAME) can prompt for "type into
 /// a shell" independently of ordinary typing. It is deliberately a separate tool,
 /// not a flag or parameter: a flag is invisible to a name-based gate, and a user
-/// who approved desktop_type was thinking "fill in my form", not "run commands in
+/// who approved desktop_input was thinking "fill in my form", not "run commands in
 /// my terminal". Only WE know the target app, so only we can split the two.
 let SHELL_INJECTION_COMMANDS: Set<String> = ["type_shell"]
 
@@ -2431,7 +4154,7 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
       "not_shell_target: \"\(who)\" is not a terminal/shell-capable target, so desktop_type_shell "
         + "is refused — it exists ONLY for terminals and apps the user has blocked (block/@ides), so "
         + "the host can permission that dangerous capability on its own. Use the ordinary "
-        + "desktop_type / desktop_key / desktop_set_value for this app.")
+        + "desktop_input / desktop_do {value:…} for this app.")
   }
 }
 
@@ -2449,7 +4172,7 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
 //   Label matching is BEST-EFFORT and is NOT a security guarantee. It reads the
 //   control's own title/description, which is all we have. A button labelled
 //   「确定」 that deletes a document is not caught; neither is a coordinate click
-//   (desktop_click_at has no label to read), nor a delete performed by a script
+//   (a desktop_pointer click at raw coordinates has no label to read), nor a delete performed by a script
 //   the agent typed somewhere else. This is a SPEED BUMP on the most common
 //   irreversible actions, not a fence. Anything that must be un-bypassable
 //   belongs in the app or the filesystem, not here. No comment, error string or
@@ -2535,8 +4258,8 @@ func axElementPid(_ el: AXUIElement) -> pid_t {
 ///
 /// This is what makes the COORDINATE path checkable at all. A label check that
 /// only covers `click(ref)` is not a gate, it is a gate with a door next to it:
-/// `desktop_find({verbose:true})` hands the agent the refused control's `frame`,
-/// and `desktop_click_at` on the centre of that frame is the same press. Measured
+/// `desktop_query({fields:"frames"})` hands the agent the refused control's `frame`,
+/// and a `desktop_pointer` click on the centre of that frame is the same press. Measured
 /// on this build before the fix: click(ref) refused with destructive_declined,
 /// click_at on [446,427] returned ok and the fixture's status read `clicked:delete`.
 /// This repo already settled the principle for the interference check — detecting
@@ -2564,7 +4287,7 @@ func axElementPid(_ el: AXUIElement) -> pid_t {
 /// was measured returning an unlabelled ancestor at pixels where a titled button
 /// sits, which flipped ordinary coordinate clicks into confirmations (the exact
 /// "prompt during ordinary work" failure the vocabulary is tuned to avoid). The
-/// walk uses only AX geometry — the same frames desktop_find hands to the agent —
+/// walk uses only AX geometry — the same frames desktop_query hands to the agent —
 /// so check, aim, and click all read one source of truth.
 func elementAtScreenPoint(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
   let app = AXUIElementCreateApplication(pid)
@@ -2662,7 +4385,7 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
     return (
       "在 (\(Int(x)),\(Int(y))) 按坐标点击一个没有任何标签的控件 / "
         + "click a control at that point that carries no label", "")
-  // desktop_drag is deliberately NOT covered here, and that is a KNOWN GAP, not an
+  // desktop_pointer's drag is deliberately NOT covered here, and that is a KNOWN GAP, not an
   // oversight: dragging a file onto a Trash target is destructive and the drop
   // point usually has no label to read, so the same hit-test would fail closed on
   // essentially every legitimate drop (reordering a list, dropping into a canvas)
@@ -4412,7 +6135,7 @@ func cmdLock(_ params: [String: Any]) throws -> [String: Any] {
   // A human takeover is not the agent's to cancel. Re-locking used to reset the
   // mode to .agent — "re-asserting a lock reclaims control" — so the single most
   // natural thing for a blocked agent to try silently undid the pause the user had
-  // just asked for. Measured: 接管 → desktop_lock → mode back to agent → typing
+  // just asked for. Measured: 接管 → desktop_session hold → mode back to agent → typing
   // landed, with nothing on screen saying the pause had ended.
   //
   // The way back exists, but it has to be deliberate and it belongs to the user's
@@ -4423,7 +6146,7 @@ func cmdLock(_ params: [String: Any]) throws -> [String: Any] {
       "takeover_by_user: the user is driving \(app.localizedName ?? "this app") right now "
         + "(they pressed 接管/Take over). Re-locking would cancel that, so it is refused. "
         + "Wait and tell them you are waiting; they hand control back with 交还. Only if "
-        + "they tell you in chat to carry on, call desktop_lock again with reclaim:true.")
+        + "they tell you in chat to carry on, call desktop_session {op:\"hold\", reclaim:true}.")
   }
   // One custodian per app. Re-locking our own is idempotent; taking an app a
   // different agent already holds is refused, because the alternative is two sets
@@ -4587,10 +6310,11 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "set_label": return try cmdSetLabel(params)
   case "test_stall_main": return try cmdTestStallMain(params)
   case "apps": return cmdApps(params)
-  case "read": return try cmdRead(params)
+  case "query": return try cmdQueryUntil(params)
+  case "do": return try cmdDo(params)
+  case "ax": return try cmdAx(params)
   case "menu": return try cmdMenu(params)
   case "click": return try cmdClick(params)
-  case "set_value": return try cmdSetValue(params)
   case "type": return try cmdType(params)
   case "type_shell": return try cmdTypeShell(params)
   case "key": return try cmdKey(params)
@@ -4600,10 +6324,9 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "windows": return try cmdWindows(params)
   case "scroll": return try cmdScroll(params)
   case "drag": return try cmdDrag(params)
-  case "find": return try cmdFind(params)
-  case "wait_for": return try cmdWaitFor(params)
-  case "wait_stable": return try cmdWaitStable(params)
   case "click_at": return try cmdClickAt(params)
+  case "script": return try cmdScript(params)
+  case "log": return try cmdLog(params)
   case "screenshot": return try cmdScreenshot(params)
   default: throw HelperError("unknown command \"\(cmd)\"")
   }

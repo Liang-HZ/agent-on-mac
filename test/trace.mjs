@@ -27,7 +27,7 @@ await sleep(1500);
 const c = startClient();
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
 const APP = { app: "aom-fixture" };
-if (!(await c.tool("desktop_health")).axTrusted) {
+if (!(await c.tool("desktop_app", { op: "status" })).axTrusted) {
   console.log("SKIP: Accessibility not granted");
   fixture.kill();
   c.kill();
@@ -37,11 +37,11 @@ if (!(await c.tool("desktop_health")).axTrusted) {
 const SECRET = "correct-horse-battery-staple-9271";
 
 // ---- produce a mixed run: successes, a secret, and a failure
-const f = await c.tool("desktop_find", { ...APP, query: "Fixture Field" });
-await c.tool("desktop_click", { ref: f.elements[0].ref });
-await c.tool("desktop_type", { ...APP, text: SECRET });
-await c.tool("desktop_set_value", { ref: f.elements[0].ref, value: SECRET });
-await c.toolErr("desktop_click", { ref: "ref_777777" }); // fails on purpose
+const f = await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP });
+await c.tool("desktop_do", { ref: f.nodes[0].ref });
+await c.tool("desktop_input", { ...APP, text: SECRET });
+await c.tool("desktop_do", { ref: f.nodes[0].ref, value: SECRET });
+await c.toolErr("desktop_do", { ref: "ref_777777" }); // fails on purpose
 
 const t = await c.tool("desktop_trace", { limit: 20 });
 check("trace: records every call", t.totalSteps >= 5, `${t.totalSteps} steps`);
@@ -50,26 +50,26 @@ check("trace: writes a session file", !!t.file && existsSync(t.file), t.file);
 
 // context is the desktop equivalent of "which page" — the evidence for the
 // number-one failure mode (acting while the user has another window in front)
-const typed = t.steps.find((s) => s.tool === "desktop_type");
+const typed = t.steps.find((s) => s.tool === "desktop_input");
 check("trace: records the driven app", typed?.app === "aom-fixture", typed?.app);
 check("trace: records who was in front", typeof typed?.frontmost === "string", typed?.frontmost);
 
 // ---- secrets: masked in the response AND absent from disk
 check(
-  "trace: type text is masked in the response",
+  "trace: input text is masked in the response",
   typeof typed?.args?.text === "string" && /打码/.test(typed.args.text) && !typed.args.text.includes(SECRET),
   JSON.stringify(typed?.args)
 );
-const setv = t.steps.find((s) => s.tool === "desktop_set_value");
+const setv = t.steps.find((s) => s.tool === "desktop_do" && s.args?.value !== undefined);
 check(
-  "trace: set_value content is masked too",
+  "trace: do{value} content is masked too",
   typeof setv?.args?.value === "string" && !setv.args.value.includes(SECRET),
   JSON.stringify(setv?.args)
 );
 const diskClean = !readFileSync(t.file, "utf8").includes(SECRET);
 check("trace: the secret never reaches disk", diskClean, diskClean ? "clean" : "PLAINTEXT ON DISK");
 // a later read echoes the field value back — the result path must be scrubbed too
-await c.tool("desktop_read", APP);
+await c.tool("desktop_query", APP);
 const t2 = await c.tool("desktop_trace", { limit: 20 });
 check(
   "trace: echoed-back secret is scrubbed from results",
@@ -110,7 +110,7 @@ c2.kill();
 // ---- opt out entirely
 const c3 = startClient({ AGENT_ON_MAC_TRACE: "off" });
 await c3.rpc("initialize", { protocolVersion: "2024-11-05" });
-await c3.tool("desktop_apps");
+await c3.tool("desktop_app", { op: "list" });
 const off = await c3.tool("desktop_trace", {});
 check("trace: AGENT_ON_MAC_TRACE=off disables it", off.enabled === false, JSON.stringify(off).slice(0, 80));
 c3.kill();

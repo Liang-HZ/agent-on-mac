@@ -124,7 +124,7 @@ const STATE = mkdtempSync(join(tmpdir(), "aom-takeover-state-"));
 writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: "allow" } }));
 const c = startClient({ AGENT_ON_MAC_STATE_DIR: STATE });
 await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
-HELPER_PID = (await c.tool("desktop_health", {})).pid;
+HELPER_PID = (await c.tool("desktop_app", { op: "status" })).pid;
 const APP = { app: "aom-fixture" };
 
 // The fixture is an accessory app: it never becomes frontmost on its own, and the
@@ -132,7 +132,7 @@ const APP = { app: "aom-fixture" };
 // scenario under test is the real one. If activation does not stick (the machine is
 // in use), the input-block assertions are skipped rather than reported as failures.
 async function fixtureIsFront() {
-  const apps = await c.tool("desktop_apps", {});
+  const apps = await c.tool("desktop_app", { op: "list" });
   const f = (apps.apps || []).find((a) => a.frontmost);
   return f && /fixture/i.test(f.name || "");
 }
@@ -147,7 +147,7 @@ async function waitFront(ms = 3000) {
   while (Date.now() < deadline) {
     if (await fixtureIsFront()) return true;
     if (USER_APP === null) return false; // gate closed - do not fight them
-    await c.tool("desktop_activate", APP);
+    await c.tool("desktop_app", { op: "activate", ...(APP) });
     await sleep(300);
   }
   return false;
@@ -158,8 +158,8 @@ async function waitFront(ms = 3000) {
 async function waitFieldValue(needle, ms = 2500) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    const r = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
-    if ((r.elements || []).some((e) => (e.value || "").includes(needle))) return true;
+    const r = await c.tool("desktop_query", { ...APP, roles: ["TextField"] });
+    if ((r.nodes || []).some((e) => (e.value || "").includes(needle))) return true;
     await sleep(200);
   }
   return false;
@@ -169,23 +169,23 @@ async function waitFieldValue(needle, ms = 2500) {
 /// Side effects only reveal keys that type a character, which would leave the
 /// escape hatches — the keys that matter most here — impossible to assert on.
 async function keyLog() {
-  const r = await c.tool("desktop_find", { ...APP, query: "keys:" });
-  const hit = (r.elements || []).find((e) => /^keys:/.test(e.value || ""));
+  const r = await c.tool("desktop_query", { filter: { text: "keys:" }, ...APP });
+  const hit = (r.nodes || []).find((e) => /^keys:/.test(e.value || ""));
   return hit?.value ?? (r.texts || []).find((t) => /^keys:/.test(t)) ?? "";
 }
 
 async function statusText() {
-  const r = await c.tool("desktop_find", { ...APP, query: "status:" });
-  const hit = (r.elements || []).find((e) => /^status:/.test(e.value || ""));
+  const r = await c.tool("desktop_query", { filter: { text: "status:" }, ...APP });
+  const hit = (r.nodes || []).find((e) => /^status:/.test(e.value || ""));
   return hit?.value ?? (r.texts || []).find((t) => /^status:/.test(t)) ?? "";
 }
 
 // ---------------------------------------------------------------- lock/unlock
-let r = await c.tool("desktop_lock", { ...APP, keyboard: true });
+let r = await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
 check("lock: reports agent mode", r.mode === "agent", JSON.stringify(r));
 check("lock: keyboard blocking on", r.keyboard === true);
 
-r = await c.tool("desktop_lock_status", {});
+r = await c.tool("desktop_session", { op: "status" });
 const entry = (r.locks || []).find((l) => /fixture/i.test(l.name));
 check("lock_status: fixture listed", !!entry, JSON.stringify(r.locks));
 check("lock_status: mode agent", entry?.mode === "agent");
@@ -206,7 +206,7 @@ check(
 
 // the scrim only blocks what it actually covers — assert the geometry rather
 // than trusting that the overlay landed on the right window
-const win = (await c.tool("desktop_windows", APP)).windows?.[0];
+const win = (await c.tool("desktop_app", { op: "windows", ...(APP) })).windows?.[0];
 check(
   "scrim covers the target window exactly",
   entry?.scrim && win?.frame && entry.scrim.join(",") === win.frame.join(","),
@@ -223,10 +223,10 @@ check(
 );
 
 // ------------------------------------------- agent keeps working while locked
-r = await c.tool("desktop_find", { ...APP, query: "Plain Button" });
-const plain = r.elements?.[0]?.ref;
+r = await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP });
+const plain = r.nodes?.[0]?.ref;
 check("locked app is still readable by the agent", !!plain);
-await c.tool("desktop_click", { ref: plain });
+await c.tool("desktop_do", { ref: plain });
 await sleep(300);
 check(
   "agent click works through the lock",
@@ -236,35 +236,35 @@ check(
 
 // the asymmetry that makes the whole feature worth having: the SAME keyboard
 // block that swallows the user's keys must leave the agent's typing untouched
-if (USER_APP !== null) await c.tool("desktop_activate", APP);
+if (USER_APP !== null) await c.tool("desktop_app", { op: "activate", ...(APP) });
 await sleep(600);
-const field = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
-  .elements?.[0]?.ref;
+const field = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP }))
+  .nodes?.[0]?.ref;
 if (field) {
-  await c.tool("desktop_set_value", { ref: field, value: "" });
-  await c.tool("desktop_click", { ref: field });
-  await c.tool("desktop_type", { ...APP, text: "agenttext" });
+  await c.tool("desktop_do", { ref: field, value: "" });
+  await c.tool("desktop_do", { ref: field });
+  await c.tool("desktop_input", { ...APP, text: "agenttext" });
   await sleep(400);
-  const fields = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
-  const typed = (fields.elements || []).some((e) => e.value === "agenttext");
-  check("agent type lands through the keyboard block", typed, JSON.stringify(fields.elements));
+  const fields = await c.tool("desktop_query", { ...APP, roles: ["TextField"] });
+  const typed = (fields.nodes || []).some((e) => e.value === "agenttext");
+  check("agent type lands through the keyboard block", typed, JSON.stringify(fields.nodes));
 } else {
   skip("agent-typing assertion — Fixture Field not found");
 }
 
 // ------------------------------------------------- the user's keys are blocked
-if (USER_APP !== null) await c.tool("desktop_activate", APP);
+if (USER_APP !== null) await c.tool("desktop_app", { op: "activate", ...(APP) });
 if (await waitFront()) {
   // clear the field, then fire a REAL hid keystroke as the user would
-  const f2 = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
-    .elements?.[0]?.ref;
-  await c.tool("desktop_set_value", { ref: f2, value: "" });
-  await c.tool("desktop_click", { ref: f2 });
+  const f2 = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP }))
+    .nodes?.[0]?.ref;
+  await c.tool("desktop_do", { ref: f2, value: "" });
+  await c.tool("desktop_do", { ref: f2 });
   await sleep(250);
   const landed = postUserEvent("key Z", "aom-fixture");
   await sleep(900); // generous: an unblocked keystroke lands well inside this
-  const afterBlocked = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
-  const blockedText = JSON.stringify(afterBlocked.elements || []);
+  const afterBlocked = await c.tool("desktop_query", { ...APP, roles: ["TextField"] });
+  const blockedText = JSON.stringify(afterBlocked.nodes || []);
   if (!landed) {
     skip("user HID keystroke is suppressed while locked - guard refused (front changed)");
   } else
@@ -315,13 +315,13 @@ if (await waitFront()) {
   );
 
   // unlock, same keystroke must now land — proves the block, not a broken poster
-  await c.tool("desktop_unlock", APP);
-  if (USER_APP !== null) await c.tool("desktop_activate", APP);
+  await c.tool("desktop_session", { op: "release", ...(APP) });
+  if (USER_APP !== null) await c.tool("desktop_app", { op: "activate", ...(APP) });
   if (await waitFront()) {
     // every read invalidates refs, and the assertion above did one — re-find
-    const f3 = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
-      .elements?.[0]?.ref;
-    await c.tool("desktop_click", { ref: f3 });
+    const f3 = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP }))
+      .nodes?.[0]?.ref;
+    await c.tool("desktop_do", { ref: f3 });
     await sleep(250);
     const z2 = postUserEvent("key Z", "aom-fixture");
     if (!z2) {
@@ -351,21 +351,22 @@ if (await waitFront()) {
 // Same controlled pair as the keyboard: one HID click at the same button, locked
 // then unlocked. Locked, the scrim is in the way and the fixture sees nothing.
 async function plainButtonPoint() {
-  const f = await c.tool("desktop_find", {
+  // frames are opt-in
+  const f = await c.tool("desktop_query", {
     ...APP,
-    query: "Plain Button",
-    verbose: true, // frames are opt-in
+    filter: { text: "Plain Button" },
+    fields: "frames",
   });
-  const fr = f.elements?.[0]?.frame;
+  const fr = f.nodes?.[0]?.frame;
   return fr ? [fr[0] + Math.floor(fr[2] / 2), fr[1] + Math.floor(fr[3] / 2)] : null;
 }
-await c.tool("desktop_lock", { ...APP, keyboard: true });
-if (USER_APP !== null) await c.tool("desktop_activate", APP);
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
+if (USER_APP !== null) await c.tool("desktop_app", { op: "activate", ...(APP) });
 if (await waitFront()) {
   // put the status label in a known state that a click would change
-  const sheetRef = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }))
-    .elements?.[0]?.ref;
-  if (sheetRef) await c.tool("desktop_click", { ref: sheetRef });
+  const sheetRef = (await c.tool("desktop_query", { filter: { text: "Fixture Checkbox" }, ...APP }))
+    .nodes?.[0]?.ref;
+  if (sheetRef) await c.tool("desktop_do", { ref: sheetRef });
   await sleep(300);
   const before = await statusText();
   const pt = await plainButtonPoint();
@@ -386,9 +387,9 @@ if (await waitFront()) {
     // same point must land. Without it a click that simply MISSED (stale frame,
     // moved window) would satisfy "nothing happened" and the test would pass
     // while the scrim blocked nothing at all.
-    await c.tool("desktop_unlock", APP);
+    await c.tool("desktop_session", { op: "release", ...(APP) });
     await sleep(400);
-    if (USER_APP !== null) await c.tool("desktop_activate", APP);
+    if (USER_APP !== null) await c.tool("desktop_app", { op: "activate", ...(APP) });
     if (await waitFront()) {
       const pt2 = await plainButtonPoint();
       const ctlClick = postUserEvent(`click ${pt2[0]} ${pt2[1]}`, "aom-fixture");
@@ -404,7 +405,7 @@ if (await waitFront()) {
     } else {
       skip("click control — fixture lost frontmost");
     }
-    await c.tool("desktop_lock", { ...APP, keyboard: true });
+    await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
     await sleep(400);
   }
 } else {
@@ -420,7 +421,7 @@ if (await waitFront()) {
 // reach for 接管). Clicking the scrim makes AppKit raise it, and a chip that is
 // not a child window ends up buried — so the button silently stopped working at
 // exactly the moment it is needed. Keep this after the scrim-click assertion.
-r = await c.tool("desktop_lock_status", {});
+r = await c.tool("desktop_session", { op: "status" });
 let lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
 const chip = lockEntry?.chip;
 check("lock_status reports the chip position", Array.isArray(chip), JSON.stringify(lockEntry));
@@ -430,7 +431,7 @@ if (chip && (await fixtureIsFront())) {
     "aom-fixture"
   );
   await sleep(600);
-  r = await c.tool("desktop_lock_status", {});
+  r = await c.tool("desktop_session", { op: "status" });
   lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
   check(
     "pressing the chip hands control to the user",
@@ -439,13 +440,13 @@ if (chip && (await fixtureIsFront())) {
   );
 
   // while the user holds control, agent actions must refuse rather than act
-  const refused = await c.toolErr("desktop_type", { ...APP, text: "should-not-land" });
+  const refused = await c.toolErr("desktop_input", { ...APP, text: "should-not-land" });
   check(
     "agent actions refuse during user takeover",
     /takeover_by_user/.test(refused.error || ""),
     JSON.stringify(refused).slice(0, 160)
   );
-  const refusedClick = await c.toolErr("desktop_click_at", { ...APP, x: 10, y: 10 });
+  const refusedClick = await c.toolErr("desktop_pointer", { ...APP, x: 10, y: 10 });
   check(
     "coordinate actions refuse too",
     /takeover_by_user/.test(refusedClick.error || ""),
@@ -454,13 +455,13 @@ if (chip && (await fixtureIsFront())) {
 
   // Quitting the app is the most damaging thing that could still get through:
   // the user pressed 接管 precisely to stop the agent.
-  const refusedQuit = await c.toolErr("desktop_quit", APP);
+  const refusedQuit = await c.toolErr("desktop_app", { op: "quit", ...(APP) });
   check(
     "quit refuses during user takeover",
     /takeover_by_user/.test(refusedQuit.error || ""),
     JSON.stringify(refusedQuit).slice(0, 120)
   );
-  const refusedAct = await c.toolErr("desktop_activate", APP);
+  const refusedAct = await c.toolErr("desktop_app", { op: "activate", ...(APP) });
   check(
     "activate refuses during user takeover",
     /takeover_by_user/.test(refusedAct.error || ""),
@@ -468,14 +469,17 @@ if (chip && (await fixtureIsFront())) {
   );
   // a drag addressed only by ref must be attributed to the ref's app, not to
   // whatever happens to be frontmost — otherwise it slips past the guard
-  const padRef = (await c.tool("desktop_find", { ...APP, query: "Fixture DragPad" }))
-    .elements?.[0]?.ref;
+  // 拖拽板是自绘视图：没有任何 AX 动作，所以默认的 actionable 过滤会把它挡掉。
+  // 拿不到 ref 就会静默跳过——而这条断言验的是"按 ref 判定归属"这条安全性质，
+  // 跳过它等于绿灯下面空了一块。
+  const padRef = (await c.tool("desktop_query", {
+    ...APP,
+    filter: { text: "Fixture DragPad", actionable: false },
+  })).nodes?.[0]?.ref;
   if (padRef) {
-    const refusedDrag = await c.toolErr("desktop_drag", {
-      from_ref: padRef,
+    const refusedDrag = await c.toolErr("desktop_pointer", { op: "drag", from_ref: padRef,
       to_x: 300,
-      to_y: 300,
-    });
+      to_y: 300 });
     check(
       "a ref-addressed drag is judged by the ref's app",
       /takeover_by_user/.test(refusedDrag.error || ""),
@@ -504,7 +508,7 @@ if (chip && (await fixtureIsFront())) {
   }
 
   // ...and pressing the chip again gives control back to the agent
-  r = await c.tool("desktop_lock_status", {});
+  r = await c.tool("desktop_session", { op: "status" });
   const chip2 = (r.locks || []).find((l) => /fixture/i.test(l.name))?.chip;
   if (!chip2) {
     skip("give-back - no chip position reported");
@@ -514,20 +518,20 @@ if (chip && (await fixtureIsFront())) {
       "aom-fixture"
     );
     await sleep(700);
-    r = await c.tool("desktop_lock_status", {});
+    r = await c.tool("desktop_session", { op: "status" });
     check(
       "the user can still hand control back after working in the app",
       (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "agent",
       JSON.stringify(r.locks)
     );
     // reset the status so the next assertion cannot pass on a stale value
-    const cb = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }))
-      .elements?.[0]?.ref;
-    if (cb) await c.tool("desktop_click", { ref: cb });
+    const cb = (await c.tool("desktop_query", { filter: { text: "Fixture Checkbox" }, ...APP }))
+      .nodes?.[0]?.ref;
+    if (cb) await c.tool("desktop_do", { ref: cb });
     await sleep(300);
-    const plain3 = (await c.tool("desktop_find", { ...APP, query: "Plain Button" }))
-      .elements?.[0]?.ref;
-    await c.tool("desktop_click", { ref: plain3 });
+    const plain3 = (await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP }))
+      .nodes?.[0]?.ref;
+    await c.tool("desktop_do", { ref: plain3 });
     await sleep(300);
     check(
       "agent resumes after control is handed back",
@@ -540,28 +544,28 @@ if (chip && (await fixtureIsFront())) {
 }
 
 // desktop_lock is the documented way to reclaim control without the user
-await c.tool("desktop_lock", APP);
-r = await c.tool("desktop_lock_status", {});
+await c.tool("desktop_session", { op: "hold", ...(APP) });
+r = await c.tool("desktop_session", { op: "status" });
 check(
   "re-lock reclaims agent mode",
   (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "agent"
 );
 
-await c.tool("desktop_unlock", APP);
-r = await c.tool("desktop_lock_status", {});
+await c.tool("desktop_session", { op: "release", ...(APP) });
+r = await c.tool("desktop_session", { op: "status" });
 check("unlock removes the entry", !(r.locks || []).some((l) => /fixture/i.test(l.name)));
 
 // ------------------------------------------------- unlocked app is untouched
 // reset the status first: it is already "clicked:plain" from the assertions
 // above, so without this the check would pass even if the click did nothing
-const cbReset = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" }))
-  .elements?.[0]?.ref;
-if (cbReset) await c.tool("desktop_click", { ref: cbReset });
+const cbReset = (await c.tool("desktop_query", { filter: { text: "Fixture Checkbox" }, ...APP }))
+  .nodes?.[0]?.ref;
+if (cbReset) await c.tool("desktop_do", { ref: cbReset });
 await sleep(300);
 check("status was reset before the next assertion", !/clicked:plain/.test(await statusText()));
-const plain2 = (await c.tool("desktop_find", { ...APP, query: "Plain Button" }))
-  .elements?.[0]?.ref;
-await c.tool("desktop_click", { ref: plain2 });
+const plain2 = (await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP }))
+  .nodes?.[0]?.ref;
+await c.tool("desktop_do", { ref: plain2 });
 await sleep(300);
 check(
   "agent still works after unlock",
@@ -572,26 +576,24 @@ check(
 // A scrim that does not follow its window stops covering it the moment the user
 // drags the window — so the overlay tracks AX move/resize notifications. Move the
 // window out from under it and assert the scrim caught up.
-await c.tool("desktop_lock", APP);
-const wins = await c.tool("desktop_windows", APP);
+await c.tool("desktop_session", { op: "hold", ...(APP) });
+const wins = await c.tool("desktop_app", { op: "windows", ...(APP) });
 check("windows still enumerable while locked", (wins.windows || []).length > 0);
 
 // dragging the title bar is the only move the product itself can perform; it also
 // exercises the scrim being hidden for the duration of an agent HID op
-const startFrame = (await c.tool("desktop_windows", APP)).windows?.[0]?.frame;
+const startFrame = (await c.tool("desktop_app", { op: "windows", ...(APP) })).windows?.[0]?.frame;
 if (startFrame) {
   const tx = startFrame[0] + Math.floor(startFrame[2] / 2);
   const ty = startFrame[1] + 12; // title bar
-  const dragged = await c.toolErr("desktop_drag", {
-    ...APP,
+  const dragged = await c.toolErr("desktop_pointer", { op: "drag", ...APP,
     from_x: tx,
     from_y: ty,
     to_x: tx + 70,
-    to_y: ty + 50,
-  });
+    to_y: ty + 50 });
   await sleep(900);
-  const moved = (await c.tool("desktop_windows", APP)).windows?.[0]?.frame;
-  const after = (await c.tool("desktop_lock_status", {})).locks?.[0]?.scrim;
+  const moved = (await c.tool("desktop_app", { op: "windows", ...(APP) })).windows?.[0]?.frame;
+  const after = (await c.tool("desktop_session", { op: "status" })).locks?.[0]?.scrim;
   if (moved && moved.join(",") !== startFrame.join(",")) {
     check(
       "scrim follows the window when it moves",
@@ -603,26 +605,26 @@ if (startFrame) {
   }
 }
 
-r = await c.tool("desktop_lock_status", {});
+r = await c.tool("desktop_session", { op: "status" });
 check("lock survives a read/window cycle", (r.locks || []).length === 1);
 
 // ------------------------------- unlock must not hit whoever is frontmost
 // resolveApp falls back to the frontmost app when given no target, and after a
 // micro-activation that is the USER's app — a bare unlock used to "succeed"
 // against the wrong app and leave the real lock on forever.
-const bare = await c.tool("desktop_unlock", {});
+const bare = await c.tool("desktop_session", { op: "release" });
 check(
   "bare unlock resolves the single lock, not the frontmost app",
   /fixture/i.test(bare.unlocked?.name || ""),
   JSON.stringify(bare)
 );
-const bareAgain = await c.toolErr("desktop_unlock", {});
+const bareAgain = await c.toolErr("desktop_session", { op: "release" });
 check(
   "bare unlock with nothing locked says so instead of reporting success",
   /nothing is locked/.test(bareAgain.error || ""),
   JSON.stringify(bareAgain).slice(0, 120)
 );
-await c.tool("desktop_lock", APP); // restore for the assertions below
+await c.tool("desktop_session", { op: "hold", ...(APP) }); // restore for the assertions below
 
 // --------------------------------------------- the block must not spill over
 // Locking one app must not cost the user their keyboard everywhere else. The
@@ -632,22 +634,22 @@ await c.tool("desktop_lock", APP); // restore for the assertions below
 // The spill-over assertion needs TextEdit frontmost, which is a foreground
 // hold like any other: gated, not forced, when the person is at the keyboard.
 const spilloverOpened = USER_APP !== null
-  ? await c.tool("desktop_open", { app: "TextEdit", activate: true })
+  ? await c.tool("desktop_app", { op: "open", app: "TextEdit", activate: true })
   : null;
 const spilloverGate = !!spilloverOpened?.app;
 await sleep(1500);
 if (spilloverGate)
-  await c.tool("desktop_key", { app: "TextEdit", key: "cmd+n", activate: true });
+  await c.tool("desktop_input", { keys: ["cmd+n"], app: "TextEdit", activate: true });
 await sleep(1500);
 const ta = spilloverGate
-  ? (await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] }))
-      .elements?.[0]?.ref
+  ? (await c.tool("desktop_query", { app: "TextEdit", roles: ["TextArea"] }))
+      .nodes?.[0]?.ref
   : null;
 if (ta) {
-  await c.tool("desktop_click", { ref: ta });
-  if (USER_APP !== null) await c.tool("desktop_activate", { app: "TextEdit" });
+  await c.tool("desktop_do", { ref: ta });
+  if (USER_APP !== null) await c.tool("desktop_app", { op: "activate", app: "TextEdit" });
   await sleep(900);
-  const front = ((await c.tool("desktop_apps", {})).apps || []).find((a) => a.frontmost);
+  const front = ((await c.tool("desktop_app", { op: "list" })).apps || []).find((a) => a.frontmost);
   if (/TextEdit/i.test(front?.name || "")) {
     // Q must land in TextEdit - while the fixture is locked in the background,
     // proving the block does not spill into other apps. Expect-front also
@@ -659,11 +661,11 @@ if (ta) {
     if (!qLanded) {
       skip("a lock on one app leaves the user's keyboard working in another - guard refused");
     } else {
-      const te = await c.tool("desktop_read", { app: "TextEdit", roles: ["TextArea"] });
+      const te = await c.tool("desktop_query", { app: "TextEdit", roles: ["TextArea"] });
       check(
         "a lock on one app leaves the user's keyboard working in another",
-        JSON.stringify(te.elements || []).includes("Q"),
-        JSON.stringify(te.elements || []).slice(0, 160)
+        JSON.stringify(te.nodes || []).includes("Q"),
+        JSON.stringify(te.nodes || []).slice(0, 160)
       );
     }
     // The fixture is still locked while the user works in TextEdit: its overlay
@@ -696,17 +698,17 @@ try {
 // on my machine" — so it has to list the right apps in the right states, and its
 // buttons have to work. Asserted through the accessibility API, as a user's click
 // would go.
-await c.tool("desktop_lock", { ...APP, keyboard: true });
-await c.tool("desktop_open", { app: "TextEdit", activate: false });
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
+await c.tool("desktop_app", { op: "open", app: "TextEdit", activate: false });
 await sleep(1600);
-await c.tool("desktop_find", { ...APP, query: "Plain Button" }); // give it an activity
+await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP }); // give it an activity
 await sleep(400);
 
 // the badge counts every window an agent is involved with, driven or merely
 // opened — assert it against the same view lock_status reports, so the two can
 // never drift apart
 const badge = execSync(`"${MENUBAR}" badge ${helperPid()}`).toString().trim();
-const view0 = await c.tool("desktop_lock_status", {});
+const view0 = await c.tool("desktop_session", { op: "status" });
 const expectBadge = (view0.locks || []).length + (view0.openedByAgent || []).length;
 check(
   "menu bar badge counts every window an agent is involved with",
@@ -739,10 +741,10 @@ await sleep(800);
 check("the panel's take-over button is pressable", /^pressed:/.test(pressTake), pressTake);
 check(
   "taking over from the menu bar pauses the agent",
-  ((await c.tool("desktop_lock_status", {})).locks || [])[0]?.mode === "user",
-  JSON.stringify((await c.tool("desktop_lock_status", {})).locks)
+  ((await c.tool("desktop_session", { op: "status" })).locks || [])[0]?.mode === "user",
+  JSON.stringify((await c.tool("desktop_session", { op: "status" })).locks)
 );
-const refusedAfterMenu = await c.toolErr("desktop_type", { ...APP, text: "must-not-land" });
+const refusedAfterMenu = await c.toolErr("desktop_input", { ...APP, text: "must-not-land" });
 check(
   "agent is refused after a menu bar take-over",
   /takeover_by_user/.test(refusedAfterMenu.error || ""),
@@ -759,12 +761,12 @@ await sleep(800);
 check("the panel's give-back button is pressable", /^pressed:/.test(pressBack), pressBack);
 check(
   "giving back from the menu bar resumes the agent",
-  ((await c.tool("desktop_lock_status", {})).locks || [])[0]?.mode === "agent",
-  JSON.stringify((await c.tool("desktop_lock_status", {})).locks)
+  ((await c.tool("desktop_session", { op: "status" })).locks || [])[0]?.mode === "agent",
+  JSON.stringify((await c.tool("desktop_session", { op: "status" })).locks)
 );
 
 // lock_status must show the agent the same picture the user sees
-const view = await c.tool("desktop_lock_status", {});
+const view = await c.tool("desktop_session", { op: "status" });
 check(
   "lock_status reports the agent-opened apps too",
   (view.openedByAgent || []).some((a) => /TextEdit/i.test(a.name || "")),
@@ -781,8 +783,8 @@ pressMenu("-", "全部解除托管");
 await sleep(800);
 check(
   "“release everything” from the panel clears every lock",
-  ((await c.tool("desktop_lock_status", {})).locks || []).length === 0,
-  JSON.stringify((await c.tool("desktop_lock_status", {})).locks)
+  ((await c.tool("desktop_session", { op: "status" })).locks || []).length === 0,
+  JSON.stringify((await c.tool("desktop_session", { op: "status" })).locks)
 );
 try {
   execSync(`osascript -e 'tell application "TextEdit" to quit'`);
@@ -795,11 +797,11 @@ try {
 // agent — the single most natural thing for a blocked agent to try. Measured on
 // the build before this: 接管 → desktop_lock → typing landed, with nothing on
 // screen saying the pause had ended.
-await c.tool("desktop_lock", { ...APP, keyboard: true });
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
 await sleep(500);
 // Find OUR lock by name rather than trusting index 0 — another app may be locked.
 const heldMode = () =>
-  c.tool("desktop_lock_status", {}).then(
+  c.tool("desktop_session", { op: "status" }).then(
     (r) => (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode
   );
 // Establishing the takeover drives the menu bar panel through the accessibility
@@ -822,13 +824,13 @@ if (!takeoverEstablished) {
   );
 } else {
   check("precondition: the user holds control", true);
-  const escapeUnlock = await c.toolErr("desktop_unlock", { ...APP });
+  const escapeUnlock = await c.toolErr("desktop_session", { op: "release", ...APP });
   check(
     "the agent cannot unlock its way out of a takeover",
     /takeover_by_user/.test(escapeUnlock.error || "") && (await heldMode()) === "user",
     JSON.stringify(escapeUnlock).slice(0, 130)
   );
-  const escapeRelock = await c.toolErr("desktop_lock", { ...APP, keyboard: true });
+  const escapeRelock = await c.toolErr("desktop_session", { op: "hold", ...APP, keyboard: true });
   check(
     "the agent cannot re-lock its way out of a takeover",
     /takeover_by_user/.test(escapeRelock.error || "") && (await heldMode()) === "user",
@@ -836,9 +838,7 @@ if (!takeoverEstablished) {
   );
   // The way back exists, but it belongs to the user's decision — the agent may
   // only take it after being told to, which is what the tool description says.
-  const sanctioned = await c.toolErr("desktop_lock", {
-    ...APP, keyboard: true, reclaim: true,
-  });
+  const sanctioned = await c.toolErr("desktop_session", { op: "hold", ...APP, keyboard: true, reclaim: true });
   await sleep(500);
   check(
     "reclaim:true is the one sanctioned way back",
@@ -853,13 +853,13 @@ if (!takeoverEstablished) {
 // — which is not usefully different from the twenty unlabelled windows the user
 // started with.
 // give the panel something to label: the section above released everything
-await c.tool("desktop_lock", { ...APP, keyboard: true });
-await c.tool("desktop_find", { ...APP, query: "Plain Button" });
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
+await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP });
 await sleep(500);
-r = await c.tool("desktop_set_label", { label: "整理三季度报表" });
+r = await c.tool("desktop_session", { op: "label", label: "整理三季度报表" });
 check("set_label reports the task name back", r.label === "整理三季度报表", JSON.stringify(r));
 await sleep(600);
-const meView = await c.tool("desktop_lock_status", {});
+const meView = await c.tool("desktop_session", { op: "status" });
 check(
   "lock_status names this conversation",
   meView.me?.conversation === "整理三季度报表",
@@ -886,8 +886,8 @@ check(
 // The safety claim the README leans on hardest: however wrong things go, killing
 // the helper gives the user their keyboard back. Nothing else asserts it, and it
 // is the last line of defence behind every other guard here.
-await c.tool("desktop_lock", { ...APP, keyboard: true });
-if (USER_APP !== null) await c.tool("desktop_activate", APP);
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
+if (USER_APP !== null) await c.tool("desktop_app", { op: "activate", ...(APP) });
 if (await waitFront()) {
   // Kill OUR helper only — see helperPid above for why never "all of them".
   if (HELPER_PID) {
@@ -899,9 +899,9 @@ if (await waitFront()) {
       frontToBack().slice(0, 3).join(" | ")
     );
     // the helper respawns on the next call; the user's keyboard must work again
-    const fld = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" }))
-      .elements?.[0]?.ref;
-    await c.tool("desktop_click", { ref: fld });
+    const fld = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP }))
+      .nodes?.[0]?.ref;
+    await c.tool("desktop_do", { ref: fld });
     await sleep(250);
     const kLanded = postUserEvent("key K", "aom-fixture");
     if (!kLanded) {
@@ -910,7 +910,7 @@ if (await waitFront()) {
     check("the user's keyboard works again after the helper dies", await waitFieldValue("K"));
     check(
       "no lock survives the helper's death",
-      ((await c.tool("desktop_lock_status", {})).locks || []).length === 0
+      ((await c.tool("desktop_session", { op: "status" })).locks || []).length === 0
     );
   } else {
     skip("helper-death assertions — could not find the helper process");
@@ -923,12 +923,12 @@ if (await waitFront()) {
 // A lock whose app is gone would leave an orphan overlay and a live keyboard tap.
 // Re-lock first: the helper-death section above deliberately took every lock with
 // it, so this section has to establish its own starting state.
-await c.tool("desktop_lock", { ...APP, keyboard: true });
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
 await sleep(400);
-check("lock still present before the app exits", (await c.tool("desktop_lock_status", {})).locks?.length === 1);
+check("lock still present before the app exits", (await c.tool("desktop_session", { op: "status" })).locks?.length === 1);
 fixture.kill();
 await sleep(1500);
-r = await c.tool("desktop_lock_status", {});
+r = await c.tool("desktop_session", { op: "status" });
 check("lock is dropped when the locked app exits", (r.locks || []).length === 0, JSON.stringify(r.locks));
 
 c.kill();

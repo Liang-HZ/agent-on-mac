@@ -111,14 +111,16 @@ async function client(env) {
 }
 
 async function refOf(c, query, target = APP) {
-  const r = await c.tool("desktop_find", { ...target, query });
-  return (r.elements || []).find((e) => (e.title || "") === query)?.ref
-    ?? (r.elements || [])[0]?.ref;
+  const r = await c.tool("desktop_query", { ...target, filter: { text: query } });
+  // An exact label first, and NO fall-back to "whatever came back first": this
+  // suite asserts that a DELETE button is gated, so silently testing the window's
+  // Raise action instead would report a passing gate that never ran.
+  return (r.nodes || []).find((e) => (e.name || "") === query)?.ref;
 }
 
 async function statusOf(c) {
-  const r = await c.tool("desktop_find", { ...APP, query: "status:" });
-  const hit = (r.elements || []).find((e) => /^status:/.test(e.value || ""));
+  const r = await c.tool("desktop_query", { ...APP, filter: { text: "status:", actionable: false } });
+  const hit = (r.nodes || []).find((e) => /^status:/.test(e.value || ""));
   return hit?.value ?? (r.texts || []).find((t) => /^status:/.test(t)) ?? "";
 }
 
@@ -126,7 +128,7 @@ async function statusOf(c) {
 /// earlier case can never be mistaken for a click that got through.
 async function resetStatus(c) {
   const ref = await refOf(c, "Fixture Checkbox");
-  if (ref) await c.tool("desktop_click", { ref });
+  if (ref) await c.tool("desktop_do", { ref });
   await sleep(250);
   return statusOf(c);
 }
@@ -136,11 +138,11 @@ async function resetStatus(c) {
 const unwrap = (r) => (r.error ? { error: r.error } : r.ok);
 
 /// The centre of a control's own frame — exactly what an agent gets for free from
-/// desktop_find({verbose:true}) and can hand straight to desktop_click_at. That is
-/// the whole point of these cases: the coordinates are not secret.
+/// desktop_query({fields:"frames"}) and can hand straight to desktop_pointer. That
+/// is the whole point of these cases: the coordinates are not secret.
 async function centreOf(c, title) {
-  const r = await c.tool("desktop_find", { ...APP, query: title, verbose: true });
-  const hit = (r.elements || []).find((e) => (e.title || "") === title);
+  const r = await c.tool("desktop_query", { ...APP, filter: { text: title }, fields: "frames" });
+  const hit = (r.nodes || []).find((e) => (e.name || "") === title);
   if (!hit?.frame) return null;
   const [x, y, w, h] = hit.frame;
   return { x: x + Math.floor(w / 2), y: y + Math.floor(h / 2) };
@@ -150,12 +152,12 @@ async function centreOf(c, title) {
 /// description, on the same row as "Plain Button". The window's own close/minimise
 /// buttons are also title-less, hence the row and width filters.
 async function blankCentre(c) {
-  const plain = await c.tool("desktop_find", { ...APP, query: "Plain Button", verbose: true });
-  const row = (plain.elements || []).find((e) => (e.title || "") === "Plain Button")?.frame?.[1];
+  const plain = await c.tool("desktop_query", { ...APP, filter: { text: "Plain Button" }, fields: "frames" });
+  const row = (plain.nodes || []).find((e) => (e.name || "") === "Plain Button")?.frame?.[1];
   if (row == null) return null;
-  const r = await c.tool("desktop_read", { ...APP, roles: ["Button"], verbose: true });
-  const hit = (r.elements || []).find(
-    (e) => !e.title && !e.desc && e.frame && e.frame[1] === row && e.frame[2] > 30
+  const r = await c.tool("desktop_query", { ...APP, filter: { roles: ["Button"] }, fields: "frames" });
+  const hit = (r.nodes || []).find(
+    (e) => !e.name && !e.desc && e.frame && e.frame[1] === row && e.frame[2] > 30
   );
   if (!hit) return null;
   const [x, y, w, h] = hit.frame;
@@ -168,11 +170,11 @@ async function blankCentre(c) {
 async function clickDelete(c) {
   const ref = await refOf(c, "Delete Fixture Item");
   if (!ref) return null;
-  return c.toolErr("desktop_click", { ref });
+  return c.toolErr("desktop_do", { ref });
 }
 
 const health = await client({ AGENT_ON_MAC_STATE_DIR: stateDir() });
-const h = await health.tool("desktop_health");
+const h = await health.tool("desktop_app", { op: "status" });
 health.kill();
 if (!h.axTrusted) {
   console.log("SKIP: Accessibility not granted");
@@ -329,7 +331,7 @@ if (!h.axTrusted) {
       (await statusOf(c)).includes("clicked:delete"),
       await statusOf(c)
     );
-    const other = await c.toolErr("desktop_quit", APP_B);
+    const other = await c.toolErr("desktop_app", { op: "quit", ...(APP_B) });
     check(
       "本会话允许 is scoped to the app: a DIFFERENT app still prompts",
       /destructive_declined/.test(other.error || ""),
@@ -418,7 +420,7 @@ if (!h.axTrusted) {
   if (!plain) {
     skipHid("non-destructive control case — setup failed: 'Plain Button' not found");
   } else {
-    const r = await c.toolErr("desktop_click", { ref: plain });
+    const r = await c.toolErr("desktop_do", { ref: plain });
     await sleep(300);
     check(
       "an ordinary click is never confirmed",
@@ -433,7 +435,7 @@ if (!h.axTrusted) {
   if (!decoy) {
     skipHid("decoy label case — setup failed: 'Deleted Items' not found");
   } else {
-    const r = await c.toolErr("desktop_click", { ref: decoy });
+    const r = await c.toolErr("desktop_do", { ref: decoy });
     await sleep(300);
     check(
       '"Deleted Items" is NOT treated as destructive (no loose substring match)',
@@ -442,7 +444,7 @@ if (!h.axTrusted) {
     );
   }
 
-  const typed = await c.toolErr("desktop_type", { ...APP, text: "hello" });
+  const typed = await c.toolErr("desktop_input", { ...APP, text: "hello" });
   check(
     "ordinary typing is never confirmed",
     typed.error === undefined,
@@ -451,26 +453,26 @@ if (!h.axTrusted) {
 
   // Plain delete is DELIBERATELY not destructive: it is the key every text edit
   // uses, and prompting on it would train the user to click through the dialog.
-  const plainDel = await c.toolErr("desktop_key", { ...APP, key: "delete" });
+  const plainDel = await c.toolErr("desktop_input", { keys: ["delete"], ...APP });
   check(
     "plain `delete` is NOT destructive (it is ordinary text editing)",
     plainDel.error === undefined,
     JSON.stringify(plainDel).slice(0, 200)
   );
-  const fwdDel = await c.toolErr("desktop_key", { ...APP, key: "forwarddelete" });
+  const fwdDel = await c.toolErr("desktop_input", { keys: ["forwarddelete"], ...APP });
   check(
     "plain `forwarddelete` is NOT destructive",
     fwdDel.error === undefined,
     JSON.stringify(fwdDel).slice(0, 200)
   );
 
-  const trash = await c.toolErr("desktop_key", { ...APP, key: "cmd+delete" });
+  const trash = await c.toolErr("desktop_input", { keys: ["cmd+delete"], ...APP });
   check(
     "cmd+delete (move to trash) IS destructive",
     /destructive_declined/.test(trash.error || ""),
     JSON.stringify(trash).slice(0, 220)
   );
-  const empty = await c.toolErr("desktop_key", { ...APP, key: "shift+cmd+delete" });
+  const empty = await c.toolErr("desktop_input", { keys: ["shift+cmd+delete"], ...APP });
   check(
     "shift+cmd+delete (empty trash) IS destructive",
     /destructive_declined/.test(empty.error || ""),
@@ -489,7 +491,7 @@ if (!h.axTrusted) {
     AGENT_ON_MAC_STATE_DIR: stateDir(),
     AGENT_ON_MAC_TEST_CONFIRM: "deny",
   });
-  const r = await c.toolErr("desktop_quit", APP_B);
+  const r = await c.toolErr("desktop_app", { op: "quit", ...(APP_B) });
   check(
     "desktop_quit is treated as destructive",
     /destructive_declined/.test(r.error || ""),
@@ -510,12 +512,12 @@ if (!h.axTrusted) {
     AGENT_ON_MAC_STATE_DIR: stateDir(),
     AGENT_ON_MAC_TEST_CONFIRM: "deny",
   });
-  const menu = await c.tool("desktop_menu", APP);
+  const menu = await c.tool("desktop_query", { scope: "menubar", ...(APP) });
   const item = (menu.items || []).find((i) => /Delete Thing/.test(i.path || ""));
   if (!item) {
     skipHid("destructive menu item — setup failed: 'Delete Thing' not in the fixture's menu");
   } else {
-    const r = await c.toolErr("desktop_click", { ref: item.ref });
+    const r = await c.toolErr("desktop_do", { ref: item.ref });
     check(
       "a destructive MENU item is confirmed like any other control",
       /destructive_declined/.test(r.error || ""),
@@ -539,9 +541,9 @@ if (!h.axTrusted) {
   await resetStatus(c);
   const r = await c.tool("desktop_batch", {
     actions: [
-      { tool: "desktop_find", params: { ...APP, query: "Delete Fixture Item" } },
-      { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },
-      { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },
+      { tool: "desktop_query", params: { ...APP, filter: { text: "Delete Fixture Item" } } },
+      { tool: "desktop_do", params: { ref: "$0.nodes[0].ref" } },
+      { tool: "desktop_do", params: { ref: "$0.nodes[0].ref" } },
     ],
   });
   check(
@@ -579,7 +581,7 @@ if (!h.axTrusted) {
     skipHid("click_at bypass — setup failed: no frame for 'Delete Fixture Item'");
   } else {
     const before = await resetStatus(c);
-    const r = await c.toolErr("desktop_click_at", { ...APP, x: del.x, y: del.y });
+    const r = await c.toolErr("desktop_pointer", { ...APP, x: del.x, y: del.y });
     // A covered target is handed to the INTERFERENCE guard instead (the click
     // cannot land, so there is nothing to confirm) — that is the product yielding
     // to a human using the machine, and checkHid reports it as a skip rather than
@@ -627,7 +629,7 @@ if (!h.axTrusted) {
     });
     await sleep(1500);
     const before = await resetStatus(c);
-    const r = await c.toolErr("desktop_click_at", { ...APP, x: del2.x, y: del2.y });
+    const r = await c.toolErr("desktop_pointer", { ...APP, x: del2.x, y: del2.y });
     checkHid(
       "a delete button whose pixel is COVERED by another window is still confirmed",
       /destructive_declined/.test(r.error || ""),
@@ -652,7 +654,7 @@ if (!h.axTrusted) {
     skipHid("click_at ordinary control — setup failed: no frame for 'Plain Button'");
   } else {
     await resetStatus(c);
-    const r = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: plain.x, y: plain.y }));
+    const r = unwrap(await c.toolErr("desktop_pointer", { ...APP, x: plain.x, y: plain.y }));
     await sleep(500);
     // NOTE the shape: this must not become "any error is fine". A
     // destructive_declined here would be the gate turning coordinate work into a
@@ -672,7 +674,7 @@ if (!h.axTrusted) {
     skipHid("click_at decoy — setup failed: no frame for 'Deleted Items'");
   } else {
     await resetStatus(c);
-    const r = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: decoy.x, y: decoy.y }));
+    const r = unwrap(await c.toolErr("desktop_pointer", { ...APP, x: decoy.x, y: decoy.y }));
     await sleep(500);
     checkHid(
       'click_at on "Deleted Items" is NOT confirmed (same anchored matcher)',
@@ -690,7 +692,7 @@ if (!h.axTrusted) {
     skipHid("click_at unlabelled control — setup failed: the blank AXButton was not found");
   } else {
     await resetStatus(c);
-    const r = await c.toolErr("desktop_click_at", { ...APP, x: blank.x, y: blank.y });
+    const r = await c.toolErr("desktop_pointer", { ...APP, x: blank.x, y: blank.y });
     checkHid(
       "click_at on an UNLABELLED control fails closed (confirmation required)",
       /destructive_declined/.test(r.error || ""),
@@ -706,7 +708,7 @@ if (!h.axTrusted) {
   }
 
   // FAIL CLOSED, case 2: the hit-test finds nothing at all at that point.
-  const nowhere = await c.toolErr("desktop_click_at", { ...APP, x: 99999, y: 99999 });
+  const nowhere = await c.toolErr("desktop_pointer", { ...APP, x: 99999, y: 99999 });
   check(
     "click_at where hit-testing finds NOTHING fails closed too",
     /destructive_declined/.test(nowhere.error || ""),
@@ -729,7 +731,7 @@ if (!h.axTrusted) {
     skipHid("click_at + 允许一次 — setup failed: no frame for 'Delete Fixture Item'");
   } else {
     await resetStatus(c);
-    const r = unwrap(await c.toolErr("desktop_click_at", { ...APP, x: del.x, y: del.y }));
+    const r = unwrap(await c.toolErr("desktop_pointer", { ...APP, x: del.x, y: del.y }));
     await sleep(500);
     checkHid(
       "click_at + 允许一次: permitted, and the click actually lands",
@@ -804,12 +806,56 @@ if (!h.axTrusted) {
       JSON.stringify(r).slice(0, 220)
     );
   }
-  const rd = await c.toolErr("desktop_read", { ...APP, roles: ["Button"] });
+  const rd = await c.toolErr("desktop_query", { ...APP, roles: ["Button"] });
   check(
     "the helper survives a malformed config and keeps answering",
-    rd.error === undefined && (rd.ok?.elements || []).length > 0,
+    rd.error === undefined && (rd.ok?.nodes || []).length > 0,
     JSON.stringify(rd).slice(0, 160)
   );
+  c.kill();
+}
+
+// ======================================================================
+// 11b. 新的寻址方式不许是新的绕过方式。
+//
+//      这一轮加了两条新路能走到同一个删除按钮上：selector（不先读就寻址）和
+//      desktop_ax（原始 AX 逃生舱）。两条都**设计成**走同一个漏斗（先注册成 ref，
+//      再由 refs.lookup 过闸），但"设计成"不是证据——本轮刚吃过一次教训：一条断言
+//      因为查找失效而静默跳过，红灯下面空了一块谁也没发现。所以这里各钉一条。
+//
+//      这正是 agent-in-chrome 那条教训的桌面版：闸挂在能力上，不挂在名字上，
+//      于是任何新入口都必须自己证明它也在闸后面。
+// ======================================================================
+{
+  const dir = stateDir();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  const before = await resetStatus(c);
+  const bySelector = await c.toolErr("desktop_do", {
+    ...APP,
+    selector: "Button[name=Delete Fixture Item]",
+  });
+  check(
+    "selector 寻址的删除同样要过确认闸",
+    /destructive_declined/.test(bySelector.error || ""),
+    JSON.stringify(bySelector).slice(0, 200)
+  );
+  check("…而且什么都没做", (await statusOf(c)) === before, await statusOf(c));
+
+  const ref = await refOf(c, "Delete Fixture Item");
+  if (ref) {
+    const byAx = await c.toolErr("desktop_ax", { ref, op: "perform", action: "Press" });
+    check(
+      "逃生舱 desktop_ax 的 Press 同样要过确认闸",
+      /destructive_declined/.test(byAx.error || ""),
+      JSON.stringify(byAx).slice(0, 200)
+    );
+    check("…同样什么都没做", (await statusOf(c)) === before, await statusOf(c));
+  } else {
+    skipHid("逃生舱用例 — 'Delete Fixture Item' not found");
+  }
   c.kill();
 }
 
@@ -832,7 +878,7 @@ if (!h.axTrusted) {
     AGENT_ON_MAC_STATE_DIR: stateDir(),
     AGENT_ON_MAC_CONFIRM_TIMEOUT_MS: "33000",
   });
-  const frontBefore = (await c.tool("desktop_apps")).apps.find((a) => a.frontmost)?.name;
+  const frontBefore = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
   const t0 = Date.now();
   const r = await clickDelete(c);
   const elapsed = Date.now() - t0;
@@ -861,7 +907,7 @@ if (!h.axTrusted) {
       elapsed > 30_000,
       `${elapsed}ms`
     );
-    const frontAfter = (await c.tool("desktop_apps")).apps.find((a) => a.frontmost)?.name;
+    const frontAfter = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
     // The hard requirement, asserted unconditionally: a panel that took focus
     // would capture the user's next Return and approve the deletion itself.
     check(

@@ -60,7 +60,7 @@ const settle = () => sleep(2800);
 {
   const dir = stateDir();
   const c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "deny" });
-  const r = await c.toolErr("desktop_read", APP);
+  const r = await c.toolErr("desktop_query", APP);
   check(
     "read of an unconsented app is REFUSED (reading is touching)",
     /app_consent_declined/.test(r.error || ""),
@@ -72,8 +72,8 @@ const settle = () => sleep(2800);
   );
   check("no window content leaked through the refusal", !JSON.stringify(r).includes("Plain Button"));
   // health and apps resolve no target — they must not prompt and must not fail
-  const h = await c.toolErr("desktop_health", {});
-  const a = await c.toolErr("desktop_apps", {});
+  const h = await c.toolErr("desktop_app", { op: "status" });
+  const a = await c.toolErr("desktop_app", { op: "list" });
   check("desktop_health needs no consent (no target)", !!h.ok, JSON.stringify(h).slice(0, 100));
   check("desktop_apps needs no consent (no target)", !!a.ok, JSON.stringify(a).slice(0, 100));
   c.kill();
@@ -83,10 +83,10 @@ const settle = () => sleep(2800);
 {
   const dir = stateDir();
   const c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "once" });
-  const first = await c.toolErr("desktop_read", APP);
+  const first = await c.toolErr("desktop_query", APP);
   check("允许一次: the command it answered runs", !!first.ok, JSON.stringify(first).slice(0, 120));
   answer(dir, "deny");
-  const second = await c.toolErr("desktop_read", APP);
+  const second = await c.toolErr("desktop_query", APP);
   check(
     "允许一次 is ONE command — the next one asks again (and this time: 拒绝)",
     /app_consent_declined/.test(second.error || ""),
@@ -100,17 +100,17 @@ const settle = () => sleep(2800);
   const dir = stateDir();
   let c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "session" });
   await settle();
-  check("本会话允许: granted, runs", !!(await c.toolErr("desktop_read", APP)).ok);
+  check("本会话允许: granted, runs", !!(await c.toolErr("desktop_query", APP)).ok);
   answer(dir, "deny");
   check(
     "…no second question within the session (deny would win if it were asked)",
-    !!(await c.toolErr("desktop_read", APP)).ok
+    !!(await c.toolErr("desktop_query", APP)).ok
   );
   c.kill();
   await sleep(1500);
   c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "deny" });
   await settle();
-  const back = await c.toolErr("desktop_read", APP);
+  const back = await c.toolErr("desktop_query", APP);
   check(
     "…and the grant survives the MCP server being reaped and restarted",
     !!back.ok,
@@ -124,7 +124,7 @@ const settle = () => sleep(2800);
   const dir = stateDir();
   let c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "forever" });
   await settle();
-  check("永久允许: granted, runs", !!(await c.toolErr("desktop_read", APP)).ok);
+  check("永久允许: granted, runs", !!(await c.toolErr("desktop_query", APP)).ok);
   await sleep(600); // the config write happens on main, off the answer
   const cfg = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
   const allow = cfg?.app_consent?.allow || [];
@@ -136,7 +136,7 @@ const settle = () => sleep(2800);
   c.kill();
   await sleep(1200);
   c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "deny" });
-  const back = await c.toolErr("desktop_read", APP);
+  const back = await c.toolErr("desktop_query", APP);
   check("…and a fresh helper honors it with no question", !!back.ok, JSON.stringify(back).slice(0, 120));
   c.kill();
 }
@@ -145,7 +145,7 @@ const settle = () => sleep(2800);
 {
   const dir = stateDir(JSON.stringify({ app_consent: { deny: ["aom-fixture"] } }));
   const c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "once" });
-  const r = await c.toolErr("desktop_read", APP);
+  const r = await c.toolErr("desktop_query", APP);
   check(
     "config deny: refused BY POLICY, the seam's would-be 允许 never asked",
     /app_consent_deny_by_policy/.test(r.error || ""),
@@ -160,7 +160,7 @@ const settle = () => sleep(2800);
   const c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "deny" });
   check(
     'mode "off": no question, no refusal — the user turned the gate off',
-    !!(await c.toolErr("desktop_read", APP)).ok
+    !!(await c.toolErr("desktop_query", APP)).ok
   );
   c.kill();
 }
@@ -169,7 +169,7 @@ const settle = () => sleep(2800);
 {
   const dir = stateDir();
   const c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "timeout" });
-  const r = await c.toolErr("desktop_read", APP);
+  const r = await c.toolErr("desktop_query", APP);
   check(
     "nobody answered: refused as app_consent_timeout, distinct from 拒绝",
     /app_consent_timeout/.test(r.error || ""),
@@ -187,10 +187,10 @@ const settle = () => sleep(2800);
     AGENT_ON_MAC_TEST_CONFIRM: "deny",
   });
   await settle();
-  const find = await c.toolErr("desktop_find", { ...APP, query: "Delete Fixture Item" });
+  const find = await c.toolErr("desktop_query", { filter: { text: "Delete Fixture Item" }, ...APP });
   check("consent granted: the app is reachable", !!find.ok);
-  const del = (find.ok?.elements || []).find((e) => e.title === "Delete Fixture Item");
-  const r = await c.toolErr("desktop_click", { ...APP, ref: del?.ref });
+  const del = (find.ok?.nodes || []).find((e) => e.name === "Delete Fixture Item");
+  const r = await c.toolErr("desktop_do", { ...APP, ref: del?.ref });
   check(
     "…but a destructive click STILL hits the destructive gate (independent answer)",
     /destructive_declined/.test(r.error || ""),
@@ -210,8 +210,8 @@ const settle = () => sleep(2800);
   // Explicitly EMPTY seam: startClient defaults it on for every other suite, and
   // an empty value is how the helper knows no seam is in play.
   const c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "" });
-  const helperPid = (await c.tool("desktop_health", {})).pid;
-  const pending = c.toolErr("desktop_read", APP); // blocks on the real panel
+  const helperPid = (await c.tool("desktop_app", { op: "status" })).pid;
+  const pending = c.toolErr("desktop_query", APP); // blocks on the real panel
   await sleep(1800);
   const listed = execSync(`"${PANELPRESS}" list ${helperPid} || true`).toString().trim();
   check(

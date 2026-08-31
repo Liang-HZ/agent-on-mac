@@ -1,0 +1,155 @@
+// 挡住之后要说话。
+//
+// 托管期间用户的点击和按键会被挡下——这本身早就有了。缺的是**告诉他**：
+// 点一下没反应、再点还是没反应，屏幕上那圈走马灯并不会说"你可以拿回去"，
+// 于是"被托管"看起来就像"这台机器坏了"。agent-in-chrome 在页面里踩过同一条，
+// 它的屏蔽器拦下真人事件会当场浮出一句话并指向接管入口，两秒内只说一次。
+//
+// 这套断言要求两个受众都被照顾到：
+//   给人：屏幕上真的浮出一句话，指向那颗「接管」按钮，而且不会把按钮盖住
+//   给 agent：session status 里看得见"有人在敲你正开着的这个窗口"，并被告知该问一句
+import { spawn, execSync } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import {
+  startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, machineIdle,
+  frontmostName,
+} from "./lib/client.mjs";
+
+const FIXTURE = join(ROOT, "bin", "aom-fixture");
+const FIXTURE_SRC = join(ROOT, "test/fixture/FixtureApp.swift");
+if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mtimeMs) {
+  execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${FIXTURE}" "${FIXTURE_SRC}"`, {
+    stdio: "inherit",
+  });
+}
+try {
+  execSync("pkill -f aom-fixture");
+} catch {}
+// 前台相关的断言必须让 fixture 真的能上前台：accessory 策略下它永远拿不到前台，
+// 于是"点击落到遮罩上""按键被吞"这些全都测不到（takeover 用的是同一个开关）。
+const fixture = spawn(FIXTURE, [], {
+  stdio: "ignore",
+  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+});
+await sleep(1500);
+
+const c = startClient();
+await c.rpc("initialize", { protocolVersion: "2024-11-05" });
+const APP = { app: "aom-fixture" };
+const health = await c.tool("desktop_app", { op: "status" });
+if (!health.axTrusted) {
+  console.log("SKIP: Accessibility not granted");
+  fixture.kill();
+  c.kill();
+  process.exit(0);
+}
+const held = async () =>
+  (await c.tool("desktop_session", { op: "status" })).locks?.find((l) => /fixture/i.test(l.name));
+/// 提示画在 helper 自己的窗口上，所以就用我们自己的工具去看它——
+/// 用户看得见的东西，测试也应该从同一个地方看见。
+const hintNodes = async () =>
+  (await c.tool("desktop_query", {
+    app: "axd",
+    scope: "app",
+    filter: { text: "接管", actionable: false },
+    fields: "frames",
+  })).nodes || [];
+
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
+await c.tool("desktop_app", { op: "activate", ...APP });
+await sleep(1200);
+const front = frontmostName();
+if (!/fixture/i.test(front || "")) {
+  skipHid(`拦截提示用例 — fixture 没能拿到前台（现在是 ${front}），点击落不到遮罩上`);
+} else if (!machineIdle()) {
+  skipHid("拦截提示用例 — 机器上有人在动，合成的点击会和真人撞车");
+} else {
+  // 找遮罩中心：托管状态里就带着它的位置，不用猜
+  const lock = await held();
+  const scrim = lock?.scrim;
+  check("前提：托管状态里能拿到遮罩的位置", Array.isArray(scrim), JSON.stringify(lock));
+  if (Array.isArray(scrim)) {
+    const [sx, sy, sw, sh] = scrim;
+    const px = sx + Math.floor(sw / 2);
+    const py = sy + Math.floor(sh / 2);
+
+    const posted = postUserEvent(`click ${px} ${py}`, "aom-fixture");
+    if (!posted) {
+      skipHid("拦截提示用例 — 守卫拒绝了合成点击");
+    } else {
+      await sleep(700);
+      const after = await held();
+      check(
+        "用户的点击被记到账上（agent 因此知道有人在敲这个窗口）",
+        (after?.userBlocked ?? 0) >= 1,
+        JSON.stringify(after)
+      );
+      check(
+        "而且明确告诉 agent 该做什么，而不是只给个数字",
+        /交还|接管/.test(after?.userBlockedNote || ""),
+        after?.userBlockedNote
+      );
+
+      const nodes = await hintNodes();
+      check(
+        "屏幕上真的浮出了一句话，指向「接管」",
+        nodes.some((n) => /正在操作/.test(n.value || n.name || n.text || "")),
+        JSON.stringify(nodes.map((n) => n.value || n.name || n.text)).slice(0, 200)
+      );
+
+      // 提示不能挡住那颗按钮 —— 指路的东西把路堵了是最糟的一种好意
+      const chip = lock?.chip;
+      const hint = nodes.find((n) => /正在操作/.test(n.value || n.name || n.text || ""));
+      if (Array.isArray(chip) && hint?.frame) {
+        const [cx, cy, cw, ch] = chip;
+        const [hx, hy, hw, hh] = hint.frame;
+        const overlaps = hx < cx + cw && hx + hw > cx && hy < cy + ch && hy + hh > cy;
+        check("提示不与「接管」按钮重叠", !overlaps, JSON.stringify({ chip, hint: hint.frame }));
+      }
+
+      // 连点不会被喊五遍
+      for (let i = 0; i < 3; i++) {
+        postUserEvent(`click ${px} ${py}`, "aom-fixture");
+        await sleep(120);
+      }
+      await sleep(500);
+      const spammed = await held();
+      check(
+        "连点：次数照记，但两秒内只喊一遍",
+        (spammed?.userBlocked ?? 0) >= 4 && (spammed?.hintsShown ?? 99) <= 2,
+        JSON.stringify({ blocked: spammed?.userBlocked, hints: spammed?.hintsShown })
+      );
+
+      // 被吞掉的按键是同一件事的另一半
+      const beforeKeys = (await held())?.userBlocked ?? 0;
+      await sleep(2200); // 越过节流窗，让这次按键有机会自己喊一声
+      if (postUserEvent("key A", "aom-fixture")) {
+        await sleep(600);
+        const afterKey = await held();
+        check(
+          "被吞掉的按键也记账（只提示鼠标那一半，用户照样莫名其妙）",
+          (afterKey?.userBlocked ?? 0) > beforeKeys,
+          JSON.stringify({ before: beforeKeys, after: afterKey?.userBlocked })
+        );
+      } else {
+        skipHid("按键记账用例 — 守卫拒绝了合成按键");
+      }
+    }
+  }
+}
+
+// 解除托管之后，提示不该还留在屏幕上
+await c.tool("desktop_session", { op: "release", ...APP });
+await sleep(800);
+const leftover = await hintNodes();
+check(
+  "解除托管后提示不再留在屏幕上",
+  !leftover.some((n) => /正在操作/.test(n.value || n.name || n.text || "")),
+  JSON.stringify(leftover.map((n) => n.value || n.name || n.text)).slice(0, 160)
+);
+
+fixture.kill();
+c.kill();
+console.log(failures() ? `\n${failures()} failed` : `\nall passed${skips() ? `, ${skips()} skipped` : ""}`);
+process.exit(failures() ? 1 : 0);

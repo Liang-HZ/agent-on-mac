@@ -1,0 +1,163 @@
+// 被操作的应用自己抢前台时，谁说了算。
+//
+// 我们保证的是「agent 不抢你的前台」，但**应用自己会抢**：弹个窗、下载完了、
+// 或者干脆自己调 activate。托管期间发生这件事，用户看到的就是"窗口自己跳到前面
+// 来了"——正是托管 UI 存在的理由被绕过。
+//
+// 这套断言把边界钉死，因为这个功能唯一的风险就是越界：
+//   · 没托管 → 一概不管（不是所有碰过的应用都归我们管）
+//   · 用户自己切过去 → 绝不撤销（围栏不能变成牢笼）
+//   · agent 自己要的激活 → 绝不撤销（是我们主动要的）
+//   · 应用反复抢 → 打不过就停手，并如实上报（不做无限拉锯）
+//   · 解除托管之后 → 立刻不管了
+import { spawn, execSync } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import {
+  startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, machineIdle,
+} from "./lib/client.mjs";
+
+const FIXTURE = join(ROOT, "bin", "aom-fixture");
+const FIXTURE_SRC = join(ROOT, "test/fixture/FixtureApp.swift");
+if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mtimeMs) {
+  execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${FIXTURE}" "${FIXTURE_SRC}"`, {
+    stdio: "inherit",
+  });
+}
+try {
+  execSync("pkill -f aom-fixture");
+} catch {}
+// 前台相关的断言必须让 fixture 真的能上前台：accessory 策略下它永远拿不到前台，
+// 于是"点击落到遮罩上""按键被吞"这些全都测不到（takeover 用的是同一个开关）。
+const fixture = spawn(FIXTURE, [], {
+  stdio: "ignore",
+  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+});
+await sleep(1500);
+
+const c = startClient();
+await c.rpc("initialize", { protocolVersion: "2024-11-05" });
+const APP = { app: "aom-fixture" };
+const health = await c.tool("desktop_app", { op: "status" });
+if (!health.axTrusted) {
+  console.log("SKIP: Accessibility not granted");
+  fixture.kill();
+  c.kill();
+  process.exit(0);
+}
+const front = async () =>
+  (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name ?? "(none)";
+const isFixtureFront = async () => /fixture/i.test(await front());
+const steal = (which = "Steal Front") =>
+  c.tool("desktop_do", { ...APP, selector: `Button[name=${which}]` });
+const holdStatus = async () =>
+  (await c.tool("desktop_session", { op: "status" })).locks?.find((l) => /fixture/i.test(l.name));
+
+// regular 模式的 fixture 启动时会自己上前台（它得能上前台，这套才测得成），
+// 所以先把"用户在用的应用"显式摆好，再开始。Finder 一定在跑，且切它没有副作用。
+const userApp = "Finder";
+execSync(`osascript -e 'tell application "Finder" to activate' 2>/dev/null || true`);
+await sleep(1200);
+check("前提：用户待在自己的应用里，fixture 不在前台", !(await isFixtureFront()), await front());
+
+// ─────────────────────────────────── 1. 没托管：一概不管
+await steal();
+await sleep(1800);
+const afterFree = await isFixtureFront();
+check(
+  "没托管时，应用自己抢前台我们不插手",
+  afterFree === true,
+  `frontmost = ${await front()}`
+);
+// 把前台还回去，后面的用例才有意义
+execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+await sleep(900);
+
+// ─────────────────────────────────── 2. 托管中：撤销应用的自作主张
+//
+// 只有在**没人碰机器**的时候，这条断言才成立——因为"用户刚动过手就不跟他抢"是
+// 这个功能明写的边界。人在场时它不还前台是对的，把那种情况判成失败，等于要求
+// 功能违反自己的设计。（全量跑里真撞上过一次：那一刻有人在点，userBlocked 就记着。）
+await c.tool("desktop_session", { op: "hold", ...APP, keyboard: false });
+if (!machineIdle()) {
+  skipHid("前台归还用例 — 机器上有人在动，而「有人在动就不抢」正是这个功能的边界");
+} else {
+  const beforeHeld = await front();
+  await steal();
+  await sleep(2200);
+  const afterHeld = await front();
+  check(
+    "托管期间，应用抢走的前台被还回来",
+    !/fixture/i.test(afterHeld),
+    `${beforeHeld} -> ${afterHeld}`
+  );
+  const st = await holdStatus();
+  check(
+    "托管状态里如实记着这件事发生过几次",
+    (st?.focusRestored ?? 0) >= 1,
+    JSON.stringify(st)
+  );
+}
+
+// ─────────────────────────────────── 3. agent 自己要的激活不撤销
+await c.tool("desktop_app", { op: "activate", ...APP });
+await sleep(1600);
+check(
+  "agent 自己要的 activate 不会被自己撤销",
+  await isFixtureFront(),
+  `frontmost = ${await front()}`
+);
+execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+await sleep(900);
+
+// ─────────────────────────────────── 4. 用户刚动过手，就不跟用户较劲
+if (machineIdle()) {
+  const posted = postUserEvent("key 0", null); // 只为刷新"用户刚活动过"的时钟
+  if (posted) {
+    await steal();
+    await sleep(2000);
+    check(
+      "用户刚敲过键盘时，不撤销这次切换（宁可不管，也不跟人抢）",
+      await isFixtureFront(),
+      `frontmost = ${await front()}`
+    );
+    execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+    await sleep(900);
+  } else {
+    skipHid("用户活动窗口用例 — 守卫拒绝了合成事件");
+  }
+} else {
+  skipHid("用户活动窗口用例 — 机器上有人在动，测不准");
+}
+
+// ─────────────────────────────────── 5. 打不过就停手
+// 同样只在没人碰机器时成立：一次都不还，自然也谈不上"还了三次才停手"。
+if (!machineIdle()) {
+  skipHid("停手用例 — 机器上有人在动，此时本来就不该去抢");
+} else {
+  await steal("Steal Front Repeatedly");
+  await sleep(6000);
+  const fought = await holdStatus();
+  check(
+    "应用反复抢时，我们停手并说明，而不是无限拉锯",
+    fought?.focusFightStopped === true,
+    JSON.stringify(fought)
+  );
+}
+
+// ─────────────────────────────────── 6. 解除托管之后立刻不管
+await c.tool("desktop_session", { op: "release", ...APP });
+execSync(`osascript -e 'tell application "${userApp}" to activate' 2>/dev/null || true`);
+await sleep(900);
+await steal();
+await sleep(1800);
+check(
+  "解除托管之后，应用抢前台又变回我们不管的事",
+  await isFixtureFront(),
+  `frontmost = ${await front()}`
+);
+
+fixture.kill();
+c.kill();
+console.log(failures() ? `\n${failures()} failed` : `\nall passed${skips() ? `, ${skips()} skipped` : ""}`);
+process.exit(failures() ? 1 : 0);

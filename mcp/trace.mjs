@@ -2,7 +2,7 @@
 //
 // 移植自姊妹项目 agent-in-chrome 的 mcp/trace.mjs（同作者，Apache-2.0）。
 // 那边的结论在桌面侧同样成立，只换了三处：落盘目录、env 名、以及「打码哪些入参」
-// 的规则（桌面侧要防的是 desktop_type / desktop_set_value 里用户敲进去的密码）。
+// 的规则（桌面侧要防的是 desktop_input / desktop_do 里用户敲进去的密码）。
 //
 // 起因是真实用户的一句话：「抓了这么多步骤，中间断了没有任何日志告诉我进度在哪，
 // 只能从头再来」。实测确认了缺口的形状（见 README「操作留痕」一节）：
@@ -110,7 +110,7 @@ function secretish(key, val) {
 /**
  * 入参打码。除了按字段名认凭据，还有两条硬规则：
  *
- * **desktop_type / desktop_set_value 的内容一律只记长度。** 用户敲进应用的东西——密码、验证码、
+ * **desktop_input / desktop_do / desktop_type_shell 的内容一律只记长度。** 用户敲进应用的东西——密码、验证码、
  * 银行卡号——全从这个字段进去，而 trace 是要落盘的。留个「在哪个输入框敲了几个字」
  * 足够回答「跑到哪一步了」，不值得为了看清关键词把密码写进磁盘。
  *
@@ -120,13 +120,25 @@ function secretish(key, val) {
  * 那套认不出来——不点名处理就是整份 cookie jar 明文落盘。name/domain 留着：
  * 回看「导入了哪些站的哪几个 cookie」正需要它们，值则谁都不需要。
  */
+/// Tools that carry text a PERSON typed. Keyed by tool name, so renaming a tool
+/// without touching this set is exactly how a password reaches the disk — the
+/// list is short on purpose, and every entry says which field carries the text.
+///   desktop_input.text · desktop_do.value / .set.AXValue · desktop_type_shell.text
+const TEXT_BEARING_TOOLS = new Set(["desktop_input", "desktop_do", "desktop_type_shell"]);
+
 export function redactArgs(toolName, args) {
   const out = redactValue(args && typeof args === "object" ? args : {}, 0) || {};
   // 用户敲进应用里的东西一律只记长度：密码框、验证码、私信正文都从这里过。
-  // set_value 同理——它是「不打字直接写值」，内容性质完全一样。
-  if ((toolName === "desktop_type" || toolName === "desktop_set_value") && args) {
+  // desktop_do 走的是「不打字直接写值」（value / set.AXValue），内容性质完全一样；
+  // 名字变了而这条规则没跟着变，等于密码明文落盘，所以这里按工具名列全。
+  if (TEXT_BEARING_TOOLS.has(toolName) && args) {
     if (typeof args.text === "string") out.text = mask(args.text);
     if (typeof args.value === "string") out.value = mask(args.value);
+    if (args.set && typeof args.set === "object" && out.set) {
+      for (const k of Object.keys(args.set)) {
+        if (typeof args.set[k] === "string") out.set[k] = mask(args.set[k]);
+      }
+    }
   }
   return out;
 }
@@ -155,7 +167,7 @@ export function redactMeta(meta) {
  * 把入参里打了码的那些**原值**收集起来，好在结果摘要里也把它们抹掉。
  *
  * 为什么非有这一步不可：入参打了码不等于这个值不会绕道回来。桌面侧同形：
- * `desktop_type` 返回 `typed`，而 `desktop_read` 下一次就会把刚敲进输入框的内容
+ * `desktop_input` 返回 `typed`，而 `desktop_query` 下一次就会把刚敲进输入框的内容
  * 当作元素的 value 读回来。所以规则是「凡是决定要藏的值，从哪条路回来都得藏」。
  */
 export function collectSecrets(toolName, args) {
@@ -171,12 +183,16 @@ export function collectSecrets(toolName, args) {
   // 按字段名认出来的凭据，太短的不清洗：「测试」这种两个字的值会把结果里所有
   // 同名字样一起抹掉，反而看不清发生了什么
   const out = [...found].filter((s) => s.length >= 8);
-  // desktop_type 的 text 不看长度：清洗范围只限这一步自己的结果和报错
+  // 打字类工具的 text 不看长度：清洗范围只限这一步自己的结果和报错
   //（secrets 是逐步记的，不是全局的），而这一步的返回值本来就只有「输了什么」，
   // 抹掉它没有副作用，漏掉它就是密码落盘
-  if (toolName === "desktop_type" && typeof args?.text === "string" && args.text) out.push(args.text);
-  if (toolName === "desktop_set_value" && typeof args?.value === "string" && args.value)
-    out.push(args.value);
+  if (TEXT_BEARING_TOOLS.has(toolName)) {
+    if (typeof args?.text === "string" && args.text) out.push(args.text);
+    if (typeof args?.value === "string" && args.value) out.push(args.value);
+    for (const v of Object.values(args?.set || {})) {
+      if (typeof v === "string" && v) out.push(v);
+    }
+  }
   // cookies_import 的 cookie 值：入参那头点名打了码（见 redactArgs），这里保证
   // 它从结果 / 报错文案绕回来时也被抹掉。>=8 的长度门槛同上——太短的值会把
   // 结果里无关的同名字样一起抹掉
@@ -187,7 +203,11 @@ export function collectSecrets(toolName, args) {
  * 已知会把用户输入原样回显的返回字段。这条是精确规则，不看长度，
  * 所以短密码、6 位验证码也盖得住。以后哪个工具也开始回显输入，加到这里。
  */
-const SECRET_RESULT_FIELDS = { desktop_type: ["typed"], desktop_set_value: ["value"] };
+const SECRET_RESULT_FIELDS = {
+  desktop_input: ["typed", "steps"],
+  desktop_do: ["value", "applied"],
+  desktop_type_shell: ["typed"],
+};
 
 function scrubSecrets(node, secrets, depth = 0) {
   if (!secrets.length || node == null || depth > 6) return node;
@@ -207,7 +227,7 @@ function scrubSecrets(node, secrets, depth = 0) {
 
 // ------------------------------------------------------------------ 结果摘要
 //
-// 记的是「形状」不是全文：desktop_read 的元素表动辄几千字，原样存进 trace 既没用
+// 记的是「形状」不是全文：desktop_query 的节点表动辄几千字，原样存进 trace 既没用
 // 又会把磁盘吃光。数组只留条数和首项，长字符串截断并标注。
 
 function shapeValue(v, depth, strMax) {
@@ -221,7 +241,7 @@ function shapeValue(v, depth, strMax) {
   if (t === "number" || t === "boolean") return v;
   if (Array.isArray(v)) {
     if (!v.length) return [];
-    // 深一层的数组才整体省掉。顶层对象下面那层（desktop_read 的 elements、
+    // 深一层的数组才整体省掉。顶层对象下面那层（desktop_query 的 nodes、
     // network 的 requests）留「条数 + 首项」，回看时才知道那一步到底捞到东西没有
     if (depth >= 2) return `<${v.length} 项，已省略>`;
     const o = { count: v.length, first: shapeValue(v[0], depth + 1, strMax) };
@@ -390,7 +410,7 @@ export function createTrace({ sessionId, dir = defaultTraceDir(), enabled = true
       // revealSecrets 这个字段名本身就命中凭据正则。
       reveal: args?.revealSecrets === true,
       // _meta 里混进凭据一样要在结果/报错里抹掉，和入参同一条规则。
-      // 这里不传工具名：desktop_type 那条「text 一律当密码」的特例只对入参成立
+      // 这里不传工具名：desktop_input 那条「text 一律当密码」的特例只对入参成立
       secrets: collectSecrets(toolName, args).concat(rpcMeta ? collectSecrets("", rpcMeta) : []),
       t0: Date.now(),
     };

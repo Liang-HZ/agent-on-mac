@@ -37,8 +37,8 @@ BG_ONLY=0
 
 # Suites that never take the foreground. Keep this list honest: if a suite starts
 # activating something, move it out rather than quietly degrading --bg.
-BG_SUITES="smoke installer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent"
-FG_SUITES="e2e takeover tapstall multidisplay"
+BG_SUITES="smoke installer primitives reach script bgpointer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent"
+FG_SUITES="e2e takeover tapstall multidisplay focus intercept"
 
 if [ "$BG_ONLY" = "1" ]; then
   SUITES="$BG_SUITES"
@@ -62,18 +62,48 @@ cleanup() {
   sleep 1.2
 }
 
+# A failing run has to say WHICH suite failed. Reporting only a count means the
+# information exists exactly once — in scrollback — and a run captured through
+# `| tail` (or a CI job that keeps the last N lines) loses it entirely. That
+# happened: a red run whose failing suite could not be identified afterwards, and
+# two clean re-runs that proved nothing about it.
+LOGDIR="${TMPDIR:-/tmp}/agent-on-mac-test-$$"
+mkdir -p "$LOGDIR"
 failed=0
+failed_names=""
 for suite in $SUITES; do
   cleanup
   printf '\n=== %s ===\n' "$suite"
-  node "test/$suite.mjs" || failed=$((failed + 1))
+  if node "test/$suite.mjs" 2>&1 | tee "$LOGDIR/$suite.log"; then
+    :
+  else
+    failed=$((failed + 1))
+    failed_names="$failed_names $suite"
+  fi
+  # `tee` makes the pipeline's status node's, not tee's — but only with pipefail,
+  # which /bin/sh does not have. Check the marker the suites themselves print.
+  if grep -qE "^[0-9]+ failed|[1-9][0-9]* failure\(s\)" "$LOGDIR/$suite.log"; then
+    case " $failed_names " in
+      *" $suite "*) ;;
+      *)
+        failed=$((failed + 1))
+        failed_names="$failed_names $suite"
+        ;;
+    esac
+  fi
 done
 cleanup
 
 if [ "$failed" -gt 0 ]; then
   echo "
-$failed suite(s) FAILED"
+$failed suite(s) FAILED:$failed_names"
+  echo "per-suite output kept in $LOGDIR"
+  for s in $failed_names; do
+    echo "--- $s ---"
+    grep -E "^FAIL|^[0-9]+ failed|failure\(s\)" "$LOGDIR/$s.log" | head -10
+  done
   exit 1
 fi
+rm -rf "$LOGDIR"
 echo "
 all suites green"

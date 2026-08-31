@@ -65,22 +65,22 @@ const hello = (client) =>
   });
 // OUR helper's pid from our own client — never pgrep, which grabs whichever
 // helper on the machine started first (see takeover.mjs for the incident).
-const helperPid = async (client) => (await client.tool("desktop_health", {})).pid;
+const helperPid = async (client) => (await client.tool("desktop_app", { op: "status" })).pid;
 
 // ---- a task is running, and the user pauses it ----
 let c = startClient(ENV);
 await hello(c);
-await c.tool("desktop_set_label", { label: "长任务" });
-await c.tool("desktop_lock", { app: "aom-fixture", keyboard: true });
+await c.tool("desktop_session", { op: "label", label: "长任务" });
+await c.tool("desktop_session", { op: "hold", app: "aom-fixture", keyboard: true });
 await sleep(1200);
-const sidBefore = (await c.tool("desktop_lock_status", {})).me?.session;
+const sidBefore = (await c.tool("desktop_session", { op: "status" })).me?.session;
 execSync(`"${MENUBAR}" press ${await helperPid(c)} "aom-fixture" "接管"`);
 await sleep(900);
 check(
   "precondition: the user's takeover is in force",
-  (await c.tool("desktop_lock_status", {})).locks?.[0]?.mode === "user"
+  (await c.tool("desktop_session", { op: "status" })).locks?.[0]?.mode === "user"
 );
-const blockedBefore = await c.toolErr("desktop_type", { app: "aom-fixture", text: "nope" });
+const blockedBefore = await c.toolErr("desktop_input", { app: "aom-fixture", text: "nope" });
 check(
   "precondition: the agent is refused while paused",
   /takeover_by_user/.test(blockedBefore.error || "")
@@ -93,7 +93,7 @@ c = startClient(ENV);
 await hello(c);
 await sleep(2800); // identity is probed just after the handshake; restore rides on it
 
-let view = await c.tool("desktop_lock_status", {});
+let view = await c.tool("desktop_session", { op: "status" });
 check(
   "the session keeps its identity across a server restart",
   !!sidBefore && view.me?.session === sidBefore,
@@ -109,7 +109,7 @@ check(
   (view.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "user",
   JSON.stringify(view.locks)
 );
-const blockedAfter = await c.toolErr("desktop_type", { app: "aom-fixture", text: "LANDED" });
+const blockedAfter = await c.toolErr("desktop_input", { app: "aom-fixture", text: "LANDED" });
 check(
   "the agent is STILL refused after a server restart",
   /takeover_by_user/.test(blockedAfter.error || ""),
@@ -126,12 +126,12 @@ check(
 // being silently lost — which is what "0 failures" would have quietly meant if it
 // simply always skipped now.
 if (process.env.AGENT_ON_MAC_TEST_FOREGROUND === "1") {
-  const before = ((await c.tool("desktop_apps", {})).apps || []).find((a) => a.frontmost)?.name;
-  await c.toolErr("desktop_activate", { app: "aom-fixture" });
+  const before = ((await c.tool("desktop_app", { op: "list" })).apps || []).find((a) => a.frontmost)?.name;
+  await c.toolErr("desktop_app", { op: "activate", app: "aom-fixture" });
   await sleep(900);
-  view = await c.tool("desktop_lock_status", {});
+  view = await c.tool("desktop_session", { op: "status" });
   if (before) {
-    await c.toolErr("desktop_activate", { app: before });
+    await c.toolErr("desktop_app", { op: "activate", app: before });
     await sleep(600);
   }
 }
@@ -148,7 +148,7 @@ if (view.locks?.[0]?.frontmost) {
   );
 }
 
-await c.toolErr("desktop_unlock", { app: "aom-fixture" });
+await c.toolErr("desktop_session", { op: "release", app: "aom-fixture" });
 c.kill();
 fixture.kill();
 execSync(`rm -rf "${STATE}"`);

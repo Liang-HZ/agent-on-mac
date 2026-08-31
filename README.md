@@ -13,40 +13,110 @@ agent 在后台干它的活**。
 ```jsonc
 // 整个「找到输入框 → 点它 → 打字 → 回车」是一次调用，不是四次往返
 desktop_batch { actions: [
-  { tool: "desktop_find",  params: { app: "Numbers", query: "新建" } },
-  { tool: "desktop_click", params: { ref: "$0.elements[0].ref" } },   // ← 取上一步的结果
-  { tool: "desktop_type",  params: { app: "Numbers", text: "第三季度" } },
-  { tool: "desktop_key",   params: { app: "Numbers", key: "return" } },
+  { tool: "desktop_query", params: { app: "Numbers", filter: { text: "新建" } } },
+  { tool: "desktop_do",    params: { ref: "$0.nodes[0].ref" } },      // ← 取上一步的结果
+  { tool: "desktop_input", params: { app: "Numbers", text: "第三季度" } },
+  { tool: "desktop_input", params: { app: "Numbers", keys: ["return"] } },
 ]}
 
-desktop_read { app: "Numbers", roles: ["TextField"] }  // 只读你要的角色
-desktop_read { app: "Numbers", diff: true }            // 只回报「刚才那下改变了什么」
-desktop_wait_stable { app: "Numbers" }                 // 等界面不再变，别猜 sleep 多久
+desktop_query { app: "Numbers", filter: { roles: ["TextField"] } }  // 只要你关心的角色
+desktop_query { app: "Numbers", container: "ref_41" }              // 只扫这棵子树
+desktop_query { app: "Numbers", selector: "Row[text~=三季度]" }      // 不先读就寻址，且不受预算限制
+desktop_query { app: "Numbers", diff: true }                       // 只回报「刚才那下改变了什么」
+desktop_query { app: "Numbers", until: { mode: "appear" } }        // 由通知唤醒，不是每 250ms 读一遍
+
+desktop_do  { app: "Numbers", selector: "Button[name=保存]" }        // 省掉「先读再点」那一轮
+desktop_app { op: "log", app: "Numbers", seconds: 30 }             // 它自己说它怎么了
+
+desktop_script { app: "Numbers", op: "capabilities" }              // 它有没有对象模型可谈
+desktop_script { app: "Numbers", script: "name of every sheet of document 1" }
 ```
 
-26 个工具：观察（read / find / wait_for / wait_stable / windows / menu /
-screenshot / apps / health）、动作（click / click_at / set_value / type / key /
-scroll / drag）、生命周期（open / quit / activate）、托管（lock / unlock /
-lock_status / set_label）、组合（batch）、留痕（trace）。
+**十二个原语，分三层。** 层与层的分界是**代价**，不是功能：
 
-**托管与接管**：长任务开始前 `desktop_lock` 把应用标记为「agent 正在开」——
+| 层 | 原语 | 代价 |
+|---|---|---|
+| 观察 | `query`（读树 / 寻址 / 等待 / 菜单，一个工具）、`screenshot` | 无 |
+| AX 动作 | `do`（Press / 选中 / 聚焦 / 写属性）、`input`（打字与按键） | 无——不抢焦点、不动鼠标 |
+| 逃生舱 | `ax`（原始属性读写、动作、父子导航） | 无 |
+| 应用自身接口 | `script`（Apple Events：应用的对象模型，不是它的界面） | 需要 Apple Events 授权；只有约四分之一的应用有字典 |
+| 物理通道 | `pointer`（点击 / 拖拽 / 滚轮） | 走事件记录时无代价；回落到 HID 时才要窗口可见、短暂抬起、可能被你的鼠标打断 |
+| 生命周期 | `app`（列表 / 窗口 / 打开 / 切前台 / 退出 / 自检 / 日志） | activate 会抢前台，其余不会 |
+| 治理 | `session`（托管 / 交还 / 状态 / 任务名）、`trace`、`batch` | 无 |
+| 例外 | `type_shell` | 终端专用，宿主单独授权 |
+
+**连坐标点击也不抢焦点了。** 公开接口投给后台应用的鼠标事件会带着 windowNumber 0
+到达，AppKit 无处可送就丢掉——缺的不是权限，是**路由**。所以自己路由：把窗口号和
+窗口内坐标写进事件记录，直接投进目标进程的队列。结果是点击**不借焦点、不动光标、
+窗口甚至不需要可见**，`method` 会写明是 `event_record` 还是回落的 `hid_activated`。
+这条路依赖一个没有文档的记录布局，所以 `desktop_app {op:"status"}` 里的
+`backgroundPointer` 是**实测**的：往一个你看不见的离屏窗口投一发点击，收到才启用。
+
+**永远不会悄悄降级。** `do` 走不通就报错，并告诉你这个元素接受什么——要不要
+为一次点击付出「窗口必须可见 + 抢 0.5 秒焦点 + 可能被你的鼠标打断」的代价，
+是调用方的判断，不是封装替它做的选择。
+
+**不先读也能寻址。** ref 回答的是"我刚才看见的那个东西"，而 `selector` 回答的是
+"那个东西"——两者不是一回事。表达式 `Row[text~=张良]`、`Table#1/Row#0` 不经过节点
+预算，因此够得着一次读取放不下的元素；也不依赖任何一次读取，因此 **helper 重启之后
+照样有效**（ref 全废）。命中多个时 `do` 直接拒绝并要求消歧——照着猜点下去，就是"点错
+了行还报成功"。
+
+**等待由通知驱动，不是轮询。** `until: {mode: "appear"}` 订阅无障碍通知
+（`AXCreated` / `AXWindowCreated` / `AXValueChanged` / `AXMenuOpened` …），应用说变了
+才去看。实测等一个 2.5 秒后出现的 sheet：**读了 4 次树**，而不是每 250ms 读一次的十几次；
+返回里写明 `wokeOn: "notification"` 还是 `"poll"`。等不到也不是异常——`met: false`
+外加最后一眼。
+
+**够得着界面之上的那一层。** 无障碍树说的是"界面长什么样"，而应用的脚本字典说的是
+"这个应用有什么对象"——Mail 的 message、Numbers 的 cell、Finder 的 item。
+`desktop_script` 走这条路：不经过窗口、不抢焦点、也不要求那个东西正显示在屏幕上。
+它是**一个档位不是通解**：本机实测 70 个第三方应用里 15 个有字典（加系统自带 12 个），
+没有字典的应用会被明确告知 `not_scriptable`，而不是给个空结果假装成功。
+两件事这条通道**不许做**：`do shell script`（那是绕开你自己 shell 工具的审批）和脚本
+合成按键（那是绕开按应用分档的文本注入闸）——两条都直接拒绝，并指回该走的那条路。
+
+**问得出"它到底怎么了"。** `desktop_app { op: "log" }` 给出这个应用自己写进统一日志
+的内容——浏览器那边是 console，桌面这边就是它。"点了没反应"分三种：没送到、它在忙、
+它收到了但抛了——界面看不出区别，日志能。
+
+**节点靠能力认定，不靠角色白名单。** 有 AX 动作、可选中、或值可写的，都是节点：
+表格行、列表项、自定义卡片因此天然带 ref。静态文本不单列，而是折叠成最近那个
+可操作祖先的标签——99 行会话列表读出来就是 99 行「谁 + 最后一条消息 + 时间」，
+每行都能直接 `do { select: true }` 打开。
+
+**托管与接管**：长任务开始前 `desktop_session { op: "hold" }` 把应用标记为「agent 正在开」——
 窗口上浮出一层走马灯边框，用户一眼看得见；用户对这个窗口的**点击被实体挡住**、
 **键盘输入被吞掉**，而 agent 自己照常操作（两者走的根本不是同一条通道，见下）。
 窗口角上有个按钮，用户随时可以**接管**：按下之后 agent 的每个动作都会收到
 `takeover_by_user` 而不是照做；再按一下**交还**，agent 接着干。
 **接管不是 agent 能自己解除的**——解锁被拒、重新上锁也被拒（这两条原来都能把暂停
-静默取消掉）；回来的路是 `desktop_lock({reclaim:true})`，只在你亲口让它继续时才用。
+静默取消掉）；回来的路是 `desktop_session { op: "hold", reclaim: true }`，只在你亲口让它继续时才用。
 接管还会**熬过 MCP server 被回收重启**：锁和接管态落盘，helper 重启后按会话认回，
 否则你按下的暂停会随着一次闲置回收悄悄失效。
 `Esc`（连着 Cmd-Option-Esc 强制退出）、`Cmd-Tab`/`` Cmd-` ``/`Cmd-Space` 永远放行；
 且**看不见按钮就不拦键盘**——窗口没显示时拦截自动失效，不存在「键盘死了又找不到
 原因」的处境。
 
+**挡住之后要说话。** 用户在被托管的窗口上点一下、敲一下，会被挡住——这本来就有；
+缺的是**告诉他**：点了没反应、再点还是没反应，那圈走马灯并不会说"你可以拿回去"，
+于是"被托管"看起来就像"这台机器坏了"。现在拦下的那一刻会浮出一句话指向那颗
+「接管」按钮（两秒内只说一次，连点五下不会被喊五遍），而且**agent 也看得见**：
+`session status` 里带着 `userBlocked` 和一句"他多半是想自己来，问问要不要交还"——
+有人在敲你正开着的窗口，该问一句，而不是继续埋头干。
+
+**应用自己抢前台，会被还回去。** 我们保证 agent 不抢你的前台，但被操作的应用自己会抢
+（弹窗、下载完成、干脆自己 activate）。托管期间这种自作主张会被撤销——**但只在托管
+期间**，而且四道边界一道都不越：用户自己切过去的不撤销（围栏不能变成牢笼）、agent
+自己要的激活不撤销、用户刚动过键鼠就不跟他抢、应用反复抢就**停手并上报**，不做无限
+拉锯。做法是"还回去"而不是"拦住"——拦住要走私有接口禁止一个进程上前台，那条路最坏
+会把用户自己也关在外面。
+
 ```jsonc
-desktop_lock { app: "Numbers" }            // 走马灯 + 挡住用户的鼠标和键盘
-desktop_lock { app: "Numbers", keyboard: false }  // 只挡鼠标，键盘留给用户
-desktop_lock_status {}                     // 谁被托管着、现在是 agent 还是 user 在开
-desktop_unlock { app: "Numbers" }          // 收工
+desktop_session { op: "hold", app: "Numbers" }   // 走马灯 + 挡住用户的鼠标和键盘
+desktop_session { op: "hold", app: "Numbers", keyboard: false }  // 只挡鼠标，键盘留给用户
+desktop_session { op: "status" }                 // 谁被托管着、现在是 agent 还是 user 在开
+desktop_session { op: "release", app: "Numbers" }  // 收工
 ```
 
 **菜单栏面板**：窗口上的角标只能回答"这一个窗口怎么了"，而你要找的恰恰是
@@ -76,16 +146,19 @@ Claude Desktop · flomo-agent
 覆盖**本机所有 agent**，不只是当前这个：每个 agent 客户端各跑一个 MCP server、各拉
 一个 helper，它们通过 `~/.agent-on-mac/agents/` 共享状态，其中一个赢得面板所有权
 负责画，其余的沉默；对别家 agent 的窗口点「接管」会投进它的信箱由它执行。
-`desktop_lock_status` 返回同一份数据（`me` + `otherAgents`），人看到的和 agent
+`desktop_session { op: "status" }` 返回同一份数据（`me` + `otherAgents`），人看到的和 agent
 看到的是一回事——agent 也因此能知道"这个窗口另一个对话正在用"。
 
-`desktop_set_label` 让 agent 给当前任务起个名（对应 agent-in-chrome 的
+`desktop_session { op: "label" }` 让 agent 给当前任务起个名（对应 agent-in-chrome 的
 `browser_set_label`），没起名就用对话本身的标题。
 
 **操作留痕**：每次调用都记下入参、成败、耗时、结果摘要，以及**驱动了哪个应用、
 当时谁在前台**。长任务断在哪、为什么断（比如「你把别的窗口切到前面了」），
 `desktop_trace` 一问便知；记录落盘，agent 重启后还在。输入内容一律只记长度——
 密码不会进磁盘。`AGENT_ON_MAC_TRACE=off` 可整体关闭。
+
+同类实现（ZCode Computer Use、Claude 桌面版的 app-cu-helper、OpenAI CuaDriver）的
+对照，以及从它们身上吸收了什么，见 [docs/PRIOR-ART.md](docs/PRIOR-ART.md)。
 
 设计取向（详见 [docs/DESIGN.md](docs/DESIGN.md)）：
 
@@ -122,7 +195,7 @@ claude mcp add agent-on-mac -s user -- node "$(pwd)/mcp/server.mjs"
 其他 MCP 客户端：命令为 `node <仓库路径>/mcp/server.mjs`，stdio 传输。
 
 **授权**：首次使用时给「拉起 MCP server 的宿主应用」（终端 / Claude 等）授
-Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`desktop_health`
+Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`desktop_app { op: "status" }`
 会报告当前权限状态。想用 `desktop_screenshot` 再补 Screen Recording，不用可以不给。
 
 ## 测试
@@ -205,13 +278,13 @@ Cmd 快捷键，锁上时不该落，解锁后必须落——单看任何一半�
   忽略，所以菜单栏图标在等待确认时会变成 ⚠️ 并可以直接在那里回答。
   普通的 `delete`/`backspace` **刻意不算**——每次改字都会按到，天天弹窗只会让人
   学会闭眼点掉，那样真正该拦的那次也会被点掉。
-  **按坐标点也算**：`desktop_click_at` 会先对那个像素做 AX 命中测试，读出真正落在
-  那里的控件的标签，走同一套词表——因为控件的坐标是白给的（`desktop_find` 带
+  **按坐标点也算**：`desktop_pointer` 会先对那个像素做 AX 命中测试，读出真正落在
+  那里的控件的标签，走同一套词表——因为控件的坐标是白给的（`desktop_query` 带
   `verbose` 就返回 `frame`），只拦 ref 那条路等于把闸旁边留了扇门。**读不到控件、
   或控件根本没有标签，一律按需要确认处理**（失败偏安全；一次「本会话允许」就把这
   个应用在这段对话里放行）。
   **靠标签识别是尽力而为，不是安全保证**：一个写着「确定」却在删东西的按钮拦不住；
-  **`desktop_drag` 目前不在覆盖范围内**（把文件拖进废纸篓是不可逆的，但落点通常
+  **`desktop_pointer` 的拖拽目前不在覆盖范围内**（把文件拖进废纸篓是不可逆的，但落点通常
   没有标签，用同一套规则会让几乎每次正常拖放都弹窗）。它是减速带，不是围栏
 - 危险操作的默认策略由**你**定：`~/.agent-on-mac/config.json` 里
   `{"destructive":{"mode":"ask"}}`（缺省 / 写坏都按 `ask`），

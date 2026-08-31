@@ -110,18 +110,18 @@ const call = (cmd, params = {}) =>
 /// empty read and proves nothing.
 async function fieldState() {
   for (let i = 0; i < 12; i++) {
-    const r = await call("read", { app: "aom-fixture", roles: ["TextField"] });
-    const f = (r.data?.elements || []).find((e) => e.placeholder === "Fixture Field");
+    const r = await call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
+    const f = (r.data?.nodes || []).find((e) => e.name === "Fixture Field");
     if (f) return { value: f.value ?? "" };
     await sleep(400); // main may still be catching up from a stall
   }
   return null;
 }
 async function focusField() {
-  const r = await call("read", { app: "aom-fixture", roles: ["TextField"] });
-  const ref = (r.data?.elements || []).find((e) => e.placeholder === "Fixture Field")?.ref;
+  const r = await call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
+  const ref = (r.data?.nodes || []).find((e) => e.name === "Fixture Field")?.ref;
   if (!ref) return false;
-  await call("set_value", { ref, value: "" });
+  await call("do", { ref, value: "" });
   await call("click", { ref });
   await sleep(250);
   return true;

@@ -77,8 +77,8 @@ async function client(env) {
 }
 
 async function statusOf(c) {
-  const r = await c.tool("desktop_find", { ...APP, query: "status:" });
-  const hit = (r.elements || []).find((e) => /^status:/.test(e.value || ""));
+  const r = await c.tool("desktop_query", { filter: { text: "status:" }, ...APP });
+  const hit = (r.nodes || []).find((e) => /^status:/.test(e.value || ""));
   return hit?.value ?? (r.texts || []).find((t) => /^status:/.test(t)) ?? "";
 }
 
@@ -87,8 +87,8 @@ async function statusOf(c) {
 async function waitFieldValue(c, needle, ms = 3000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
-    const r = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
-    if ((r.elements || []).some((e) => (e.value || "").includes(needle))) return true;
+    const r = await c.tool("desktop_query", { ...APP, roles: ["TextField"] });
+    if ((r.nodes || []).some((e) => (e.value || "").includes(needle))) return true;
     await sleep(200);
   }
   return false;
@@ -98,14 +98,14 @@ async function waitFieldValue(c, needle, ms = 3000) {
 /// landed. Clears first so a stale value from a previous case cannot pass it. Only
 /// called on clients where set_value/type are expected to be permitted.
 async function typeLands(c, needle) {
-  await c.tool("desktop_activate", APP);
+  await c.tool("desktop_app", { op: "activate", ...(APP) });
   await sleep(500);
-  const ref = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" })).elements?.[0]?.ref;
+  const ref = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP })).nodes?.[0]?.ref;
   if (!ref) return null;
-  await c.tool("desktop_set_value", { ref, value: "" });
-  await c.tool("desktop_click", { ref });
+  await c.tool("desktop_do", { ref, value: "" });
+  await c.tool("desktop_do", { ref });
   await sleep(150);
-  await c.tool("desktop_type", { ...APP, text: needle });
+  await c.tool("desktop_input", { ...APP, text: needle });
   return waitFieldValue(c, needle);
 }
 
@@ -120,14 +120,14 @@ async function typeLands(c, needle) {
     AGENT_ON_MAC_TEXT_INPUT_BLOCK: "aom-fixture",
   });
 
-  const typed = await c.toolErr("desktop_type", { ...APP, text: "echo pwned" });
+  const typed = await c.toolErr("desktop_input", { ...APP, text: "echo pwned" });
   check(
     "default-deny: desktop_type into a terminal-tier app is refused",
     /blocked_shell_input/.test(typed.error || ""),
     JSON.stringify(typed).slice(0, 200)
   );
 
-  const keyed = await c.toolErr("desktop_key", { ...APP, key: "return" });
+  const keyed = await c.toolErr("desktop_input", { keys: ["return"], ...APP });
   check(
     "default-deny: desktop_key into a terminal-tier app is refused",
     /blocked_shell_input/.test(keyed.error || ""),
@@ -136,13 +136,55 @@ async function typeLands(c, needle) {
 
   // set_value rides the OTHER funnel (RefRegistry.lookup), so find its ref first
   // (find is observation, not blocked) and set_value with no read in between.
-  const fieldRef = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" })).elements?.[0]?.ref;
+  const fieldRef = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP })).nodes?.[0]?.ref;
   check("default-deny: find still locates the text field (observation works)", !!fieldRef);
-  const setv = await c.toolErr("desktop_set_value", { ref: fieldRef, value: "pwned" });
+  const setv = await c.toolErr("desktop_do", { ref: fieldRef, value: "pwned" });
   check(
-    "default-deny: desktop_set_value on a terminal-tier field is refused",
+    "default-deny: desktop_do{value} on a terminal-tier field is refused",
     /blocked_shell_input/.test(setv.error || ""),
     JSON.stringify(setv).slice(0, 200)
+  );
+
+  // The gate keys on WHAT IS WRITTEN, not on the tool name — otherwise the escape
+  // hatch and the second text-bearing attribute are two ways around it. Both are
+  // spelled out here because a gate that only knows AXValue is a gate with a door
+  // next to it.
+  const selText = await c.toolErr("desktop_do", {
+    ref: fieldRef,
+    set: { AXSelectedText: "pwned" },
+  });
+  check(
+    "default-deny: writing AXSelectedText is text injection too",
+    /blocked_shell_input/.test(selText.error || ""),
+    JSON.stringify(selText).slice(0, 200)
+  );
+  const rawSet = await c.toolErr("desktop_ax", {
+    ref: fieldRef,
+    op: "set",
+    attribute: "AXValue",
+    value: "pwned",
+  });
+  check(
+    "default-deny: the desktop_ax escape hatch is behind the same gate",
+    /blocked_shell_input/.test(rawSet.error || ""),
+    JSON.stringify(rawSet).slice(0, 200)
+  );
+  const rawSelText = await c.toolErr("desktop_ax", {
+    ref: fieldRef,
+    op: "set",
+    attribute: "AXSelectedText",
+    value: "pwned",
+  });
+  check(
+    "default-deny: …including through AXSelectedText",
+    /blocked_shell_input/.test(rawSelText.error || ""),
+    JSON.stringify(rawSelText).slice(0, 200)
+  );
+  const rawRead = await c.toolErr("desktop_ax", { ref: fieldRef, op: "attributes" });
+  check(
+    "…while READING through the escape hatch still works (observation is not the risk)",
+    !!rawRead.ok,
+    JSON.stringify(rawRead).slice(0, 120)
   );
 
   // the refusal must be actionable — it is the whole UX
@@ -161,19 +203,19 @@ async function typeLands(c, needle) {
     (typed.error || "").slice(0, 400)
   );
 
-  const rd = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+  const rd = await c.tool("desktop_query", { ...APP, roles: ["TextField"] });
   check(
     "default-deny: desktop_read of the blocked app still returns elements",
-    Array.isArray(rd.elements) && rd.elements.length > 0,
-    `elements=${(rd.elements || []).length}`
+    Array.isArray(rd.nodes) && rd.nodes.length > 0,
+    `elements=${(rd.nodes || []).length}`
   );
 
   // reset status so a stale clicked:plain cannot pass the click assertion
-  const cbRef = (await c.tool("desktop_find", { ...APP, query: "Fixture Checkbox" })).elements?.[0]?.ref;
-  if (cbRef) await c.tool("desktop_click", { ref: cbRef });
+  const cbRef = (await c.tool("desktop_query", { filter: { text: "Fixture Checkbox" }, ...APP })).nodes?.[0]?.ref;
+  if (cbRef) await c.tool("desktop_do", { ref: cbRef });
   await sleep(250);
-  const plainRef = (await c.tool("desktop_find", { ...APP, query: "Plain Button" })).elements?.[0]?.ref;
-  await c.tool("desktop_click", { ref: plainRef });
+  const plainRef = (await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP })).nodes?.[0]?.ref;
+  await c.tool("desktop_do", { ref: plainRef });
   await sleep(350);
   check(
     "default-deny: desktop_click (AX press) on the blocked app still works",
@@ -209,7 +251,7 @@ async function typeLands(c, needle) {
     AGENT_ON_MAC_STATE_DIR: stateDir(JSON.stringify({ textInput: { block: ["@ides"] } })),
     AGENT_ON_MAC_IDES_EXTRA: "aom-fixture",
   });
-  const typed = await c.toolErr("desktop_type", { ...APP, text: "echo hi" });
+  const typed = await c.toolErr("desktop_input", { ...APP, text: "echo hi" });
   check(
     "@ides in block refuses text injection into an IDE-classified app",
     /blocked_shell_input/.test(typed.error || ""),
@@ -253,7 +295,7 @@ async function typeLands(c, needle) {
     AGENT_ON_MAC_TEXT_INPUT_BLOCK: "aom-fixture",
     AGENT_ON_MAC_TEXT_INPUT_ALLOW: "aom-fixture",
   });
-  const typed = await c.toolErr("desktop_type", { ...APP, text: "echo hi" });
+  const typed = await c.toolErr("desktop_input", { ...APP, text: "echo hi" });
   check(
     "exact block beats exact allow — the app in both lists is refused",
     /blocked_shell_input/.test(typed.error || ""),
@@ -276,10 +318,10 @@ async function typeLands(c, needle) {
     check("malformed config.json falls back to defaults — a normal type still LANDS", landed);
   }
   // helper is still responsive after the malformed config
-  const rd = await c.tool("desktop_read", { ...APP, roles: ["TextField"] });
+  const rd = await c.tool("desktop_query", { ...APP, roles: ["TextField"] });
   check(
     "helper survives a malformed config and keeps answering",
-    Array.isArray(rd.elements) && rd.elements.length > 0
+    Array.isArray(rd.nodes) && rd.nodes.length > 0
   );
   c.kill();
 }
@@ -292,10 +334,10 @@ async function typeLands(c, needle) {
 // ======================================================================
 {
   const c = await client({ AGENT_ON_MAC_STATE_DIR: stateDir() });
-  const apps = (await c.tool("desktop_apps", {})).apps || [];
+  const apps = (await c.tool("desktop_app", { op: "list" })).apps || [];
   const term = apps.find((a) => /\b(warp|ghostty)\b/i.test(a.name || ""));
   if (term) {
-    const refused = await c.toolErr("desktop_type", { app: term.name, text: "#" });
+    const refused = await c.toolErr("desktop_input", { app: term.name, text: "#" });
     check(
       `built-in default deny: desktop_type into a real terminal (${term.name}) is refused`,
       /blocked_shell_input/.test(refused.error || ""),
@@ -318,15 +360,15 @@ async function typeLands(c, needle) {
     AGENT_ON_MAC_STATE_DIR: stateDir(),
     AGENT_ON_MAC_TERMINALS_EXTRA: "aom-fixture",
   });
-  await c.tool("desktop_activate", APP);
+  await c.tool("desktop_app", { op: "activate", ...(APP) });
   await sleep(500);
-  const ref = (await c.tool("desktop_find", { ...APP, query: "Fixture Field" })).elements?.[0]?.ref;
+  const ref = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP })).nodes?.[0]?.ref;
   if (!ref) {
     skipHid("type_shell-succeeds — Fixture Field not found");
   } else {
     // set_value is refused on this tier target, so focus via a (non-gated) click
     // and don't pre-clear; a unique needle still proves the injection landed.
-    await c.tool("desktop_click", { ref });
+    await c.tool("desktop_do", { ref });
     await sleep(150);
     const r = await c.toolErr("desktop_type_shell", { ...APP, text: "shellok" });
     check(
