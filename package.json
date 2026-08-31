@@ -17,7 +17,8 @@
     "test": "./scripts/test.sh",
     "install-agents": "node scripts/install.mjs",
     "check": "node scripts/install.mjs --check",
-    "uninstall": "node scripts/install.mjs --uninstall"
+    "uninstall": "node scripts/install.mjs --uninstall",
+    "test:bg": "./scripts/test.sh --bg"
   },
   "files": [
     "bin/",

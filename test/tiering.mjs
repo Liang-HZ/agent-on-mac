@@ -45,12 +45,17 @@ const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
 try {
   execSync("pkill -f aom-fixture");
 } catch {}
-// regular (not accessory) so it can be frontmost and key — the permit cases type
 // for real, which is most reliable when the fixture can hold focus.
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   detached: false,
-  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+  // Accessory, NOT regular: an accessory app never becomes frontmost, so this suite
+  // never takes the machine away from the person using it. Nothing here needs the
+  // front — text injection rides AX / CGEventPostToPid, which work on a background
+  // app (e2e-controls proves it: it types unicode into this same fixture, running
+  // accessory, and measured 0%% foreground occupancy). Only the suites that assert
+  // the KEYBOARD BLOCK need the front, because that block is scoped to "the locked
+  // app is frontmost" by design.
 });
 await sleep(1500);
 

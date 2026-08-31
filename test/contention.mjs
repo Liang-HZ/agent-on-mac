@@ -100,7 +100,13 @@ try {
 } catch {}
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
-  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+  // Accessory, NOT regular: an accessory app never becomes frontmost, so this suite
+  // never takes the machine away from the person using it. Nothing here needs the
+  // front — text injection rides AX / CGEventPostToPid, which work on a background
+  // app (e2e-controls proves it: it types unicode into this same fixture, running
+  // accessory, and measured 0%% foreground occupancy). Only the suites that assert
+  // the KEYBOARD BLOCK need the front, because that block is scoped to "the locked
+  // app is frontmost" by design.
 });
 await sleep(1600);
 

@@ -1740,8 +1740,8 @@ final class OverlayManager: NSObject {
     guard Date().timeIntervalSince(slowTickAt) >= 1.6 else { return }
     slowTickAt = Date()
     shared.drainInbox()
-    shared.refreshOwnership()
     shared.publish()
+    shared.refreshOwnership()
     statusBar.refreshTitle()
   }
 
@@ -3011,6 +3011,7 @@ struct AgentIdentity {
   var workspace = ""              // the repo/folder this conversation is about
   var conversationTitle = ""      // the conversation's own name, read from the client
   var session = ""                // one MCP server process == one conversation
+  var helperPid = 0               // which helper published this — the panel owner is derived from it
   var label = ""                  // what the agent says it is working on right now
   var startedAt = Date()
   /// The per-conversation destructive-operation mode the USER picked in the menu
@@ -3524,6 +3525,7 @@ final class SharedState {
       id.workspace = obj["workspace"] as? String ?? ""
       id.conversationTitle = obj["conversationTitle"] as? String ?? ""
       id.session = obj["session"] as? String ?? ""
+      id.helperPid = obj["pid"] as? Int ?? 0
       id.label = obj["label"] as? String ?? ""
       id.destructiveMode = obj["destructiveMode"] as? String ?? ""
       id.pendingConfirm = obj["pendingConfirm"] as? String ?? ""
@@ -3550,62 +3552,35 @@ final class SharedState {
 
   private(set) var isOwner = false
 
+  /// Who draws the panel. DERIVED, not raced for.
+  ///
+  /// This used to be a claim on a shared file, and it produced two menu bar panels
+  /// intermittently — first on simultaneous startup (fixed with an exclusive
+  /// create), then again on FAILOVER, which the exclusive create does not help
+  /// with: when the owner dies, every survivor reads the same stale file at about
+  /// the same tick, and each one deletes it and claims — including deleting the
+  /// file a peer has just legitimately created. Racing to remove-then-create can
+  /// always be lost that way; adding another lock only moves the race.
+  ///
+  /// So there is no election. Ownership is a pure function of state everyone can
+  /// already see: the live helper with the lowest pid owns the panel. Every helper
+  /// computes the same answer from the same directory, so they agree without
+  /// coordinating, and when the owner dies its state file is reaped and everyone
+  /// independently arrives at the same successor on the next tick. Disagreement is
+  /// possible only while a file is mid-write, and it corrects itself.
   func refreshOwnership() {
-    let me = ProcessInfo.processInfo.processIdentifier
-    let now = Date().timeIntervalSince1970
-    if let data = try? Data(contentsOf: ownerFile),
-      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      let pid = obj["pid"] as? Int, let beat = obj["beat"] as? Double
-    {
-      if pid == Int(me) {
-        writeOwner()  // still ours — keep the heartbeat fresh
-        isOwner = true
-        return
-      }
-      let alive = !(NSRunningApplication(processIdentifier: pid_t(pid))?.isTerminated ?? true)
-      // A live owner keeps its heartbeat within a couple of seconds; anything
-      // older means it died without cleaning up and the panel would vanish for good.
-      if alive && (now - beat) < 3.0 {
-        isOwner = false
-        return
-      }
-    }
-    // Nobody holds it, or the holder is gone. Claim it with an EXCLUSIVE create so
-    // that simultaneous starters cannot all decide they won: read-then-write leaves
-    // a window where six helpers booting together each find no owner and each write
-    // their own pid, and every one of them then draws a menu bar panel. (Measured:
-    // two panels out of six starts, intermittently.) The filesystem arbitrates here
-    // for the same reason it does for app custody.
-    let path = ownerFile.path
-    let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-    if fd >= 0 {
-      close(fd)
-      writeOwner()
+    let me = Int(ProcessInfo.processInfo.processIdentifier)
+    // `everything()` already reaps files whose owner process is gone, so this is
+    // the live set. We publish before this runs, so we are in it.
+    let livePids = everything().compactMap { $0.identity.helperPid }.filter { $0 > 0 }
+    guard let lowest = livePids.min() else {
+      // Nobody is published yet (our own first tick). Draw, rather than leaving the
+      // machine with no panel at all; the next tick settles it.
       isOwner = true
       return
     }
-    // The file reappeared between our read and our claim — someone beat us to it.
-    // Re-read once and believe what is there rather than overwriting it.
-    if let data = try? Data(contentsOf: ownerFile),
-      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      let pid = obj["pid"] as? Int
-    {
-      if pid == Int(me) {
-        writeOwner()
-        isOwner = true
-        return
-      }
-      let alive = !(NSRunningApplication(processIdentifier: pid_t(pid))?.isTerminated ?? true)
-      if alive {
-        isOwner = false
-        return
-      }
-    }
-    // Held by a dead owner: clear it and let the next tick race for it cleanly.
-    try? FileManager.default.removeItem(at: ownerFile)
-    isOwner = false
+    isOwner = (me == lowest)
   }
-
   private func writeOwner() {
     let payload: [String: Any] = [
       "pid": ProcessInfo.processInfo.processIdentifier,

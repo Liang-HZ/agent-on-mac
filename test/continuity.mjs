@@ -43,7 +43,17 @@ try {
 } catch {}
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
-  env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
+  // Accessory by default, so a --bg run never takes the machine from the user.
+  // On a FULL run we spawn it REGULAR instead, because the overlay assertion below
+  // needs a window that actually reports as frontmost — an accessory app never
+  // does, so with accessory that check could only ever skip, and a check that can
+  // only skip is a check that has been quietly deleted.
+  env: {
+    ...process.env,
+    ...(process.env.AGENT_ON_MAC_TEST_FOREGROUND === "1"
+      ? { AOM_FIXTURE_REGULAR: "1" }
+      : {}),
+  },
 });
 await sleep(1600);
 
@@ -82,7 +92,7 @@ c = startClient(ENV);
 await hello(c);
 await sleep(2800); // identity is probed just after the handshake; restore rides on it
 
-const view = await c.tool("desktop_lock_status", {});
+let view = await c.tool("desktop_lock_status", {});
 check(
   "the session keeps its identity across a server restart",
   !!sidBefore && view.me?.session === sidBefore,
@@ -106,8 +116,24 @@ check(
 );
 // The promise is visual too: a pause with no scrim and no button is one the user
 // can neither see nor revoke. The overlay is only drawn once the target's window
-// resolves through AX, which needs the app to be in front — so when a human has
-// taken the machine elsewhere, "no overlay" says nothing about the restore.
+// resolves through AX, which needs the app to be in front — and this suite runs an
+// ACCESSORY fixture precisely so it never takes the machine from the user.
+//
+// So this one assertion is the exception: on a FULL run (scripts/test.sh sets
+// AGENT_ON_MAC_TEST_FOREGROUND) we briefly bring the fixture forward to check it,
+// then hand focus straight back. On a --bg run it skips. That keeps the check from
+// being silently lost — which is what "0 failures" would have quietly meant if it
+// simply always skipped now.
+if (process.env.AGENT_ON_MAC_TEST_FOREGROUND === "1") {
+  const before = ((await c.tool("desktop_apps", {})).apps || []).find((a) => a.frontmost)?.name;
+  await c.toolErr("desktop_activate", { app: "aom-fixture" });
+  await sleep(900);
+  view = await c.tool("desktop_lock_status", {});
+  if (before) {
+    await c.toolErr("desktop_activate", { app: before });
+    await sleep(600);
+  }
+}
 if (view.locks?.[0]?.frontmost) {
   check(
     "the overlay is back on screen, so the user can still see and revoke it",
