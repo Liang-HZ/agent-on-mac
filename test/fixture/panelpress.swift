@@ -5,6 +5,7 @@
 // sanctioned way to answer it: a deliberate click on the button you meant.
 //
 // Usage: aom-panelpress list  <helper-pid>              — dump the panel's buttons
+//        aom-panelpress text  <helper-pid>              — dump its static texts
 //        aom-panelpress press <helper-pid> <button-title>
 import AppKit
 import ApplicationServices
@@ -41,7 +42,21 @@ else {
   print("NO_PANEL windows=\(wins.map { str($0, kAXTitleAttribute as String) })")
   exit(1)
 }
+func texts(in root: AXUIElement, depth: Int = 0) -> [String] {
+  guard depth < 8 else { return [] }
+  var out: [String] = []
+  if str(root, kAXRoleAttribute as String) == (kAXStaticTextRole as String) {
+    let v = (attr(root, kAXValueAttribute as String) as? String) ?? ""
+    out.append(v.isEmpty ? str(root, kAXTitleAttribute as String) : v)
+  }
+  for k in kids(root) { out += texts(in: k, depth: depth + 1) }
+  return out
+}
 let btns = buttons(in: panel)
+if args[1] == "text" {
+  print("texts:" + texts(in: panel).joined(separator: "|").replacingOccurrences(of: "\n", with: "⏎"))
+  exit(0)
+}
 if args[1] == "list" {
   print("buttons:" + btns.map { str($0, kAXTitleAttribute as String) }.joined(separator: "|"))
   exit(0)

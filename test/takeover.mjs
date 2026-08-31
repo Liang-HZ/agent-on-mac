@@ -54,8 +54,13 @@ const ZORDER = ensureBuilt("aom-zorder", "test/fixture/zorder.swift");
 // The menu bar panel is only reachable through the accessibility API — status
 // items are invisible to the window list — so reading or pressing it needs a helper.
 const MENUBAR = ensureBuilt("aom-menubar", "test/fixture/menubar.swift");
-const helperPid = () =>
-  execSync("pgrep -f 'bin/axd' || true").toString().trim().split("\n").filter(Boolean)[0];
+// OUR client's helper pid, from its own desktop_health — never pgrep. A pgrep
+// grabs the FIRST axd on the machine, which is whichever helper started earliest;
+// with any other agent (or a demo) alive, that is somebody ELSE's helper, and
+// this suite would drive — or kill — a stranger's panel. Measured, not
+// hypothetical: a live consent prompt died exactly that way.
+let HELPER_PID = 0;
+const helperPid = () => HELPER_PID;
 const menuLines = () =>
   execSync(`"${MENUBAR}" list ${helperPid()}`).toString().trim().split("\n");
 /// Press an item in the panel. Returns the outcome instead of throwing: a failed
@@ -90,6 +95,7 @@ const STATE = mkdtempSync(join(tmpdir(), "aom-takeover-state-"));
 writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: "allow" } }));
 const c = startClient({ AGENT_ON_MAC_STATE_DIR: STATE });
 await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+HELPER_PID = (await c.tool("desktop_health", {})).pid;
 const APP = { app: "aom-fixture" };
 
 // The fixture is an accessory app: it never becomes frontmost on its own, and the
@@ -802,9 +808,9 @@ check(
 await c.tool("desktop_lock", { ...APP, keyboard: true });
 await c.tool("desktop_activate", APP);
 if (await waitFront()) {
-  const helperPids = execSync("pgrep -f 'bin/axd' || true").toString().trim();
-  if (helperPids) {
-    execSync(`kill -9 ${helperPids.split("\n").join(" ")}`);
+  // Kill OUR helper only — see helperPid above for why never "all of them".
+  if (HELPER_PID) {
+    execSync(`kill -9 ${HELPER_PID}`);
     await sleep(1500);
     check(
       "killing the helper takes every overlay window with it",

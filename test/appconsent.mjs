@@ -219,6 +219,22 @@ const settle = () => sleep(2800);
     listed === "buttons:拒绝|允许一次|本会话允许|永久允许",
     listed
   );
+  // The countdown is ALIVE: two reads two seconds apart must show a smaller
+  // number of remaining seconds. A static "60 秒" would pass a screenshot review
+  // and still leave the user guessing how long they have.
+  const secsIn = (t) => {
+    const m = (t.match(/(\d+)\s*s/) || t.match(/(\d+)\s*秒/));
+    return m ? Number(m[1]) : NaN;
+  };
+  const t1 = execSync(`"${PANELPRESS}" text ${helperPid} || true`).toString().trim();
+  await sleep(2100);
+  const t2 = execSync(`"${PANELPRESS}" text ${helperPid} || true`).toString().trim();
+  const s1 = secsIn(t1), s2 = secsIn(t2);
+  check(
+    "the countdown is live — it decreased between two reads",
+    Number.isFinite(s1) && Number.isFinite(s2) && s2 < s1,
+    `first=${s1} (${t1.slice(0, 90)}) second=${s2}`
+  );
   const pressed = execSync(`"${PANELPRESS}" press ${helperPid} 允许一次 || true`)
     .toString().trim();
   check("允许一次 is pressable the way a person would press it", /^PRESSED/.test(pressed), pressed);

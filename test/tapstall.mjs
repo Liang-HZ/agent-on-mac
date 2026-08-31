@@ -74,7 +74,10 @@ await sleep(1600);
 // ---- a direct line to one helper of our own ----
 const helper = spawn(join(ROOT, "bin", "axd"), [], {
   stdio: ["pipe", "pipe", "inherit"],
-  env: { ...process.env, AGENT_ON_MAC_TEST_HOOKS: "1" },
+  // The consent seam, explicitly: without it this suite only passed when an
+  // earlier suite's session grant for the fixture was still lying in the real
+  // state dir — cross-suite leakage, invisible until a standalone run hangs.
+  env: { ...process.env, AGENT_ON_MAC_TEST_HOOKS: "1", AGENT_ON_MAC_TEST_CONSENT: "session" },
 });
 let nextId = 1;
 const waiting = new Map();

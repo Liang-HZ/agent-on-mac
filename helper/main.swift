@@ -2474,11 +2474,11 @@ enum ConfirmKind: String {
       return [("拒绝", .deny), ("允许一次", .once), ("本会话允许", .session), ("永久允许", .forever)]
     }
   }
-  func body(seconds: Int) -> String {
+  /// The small line under the app's name: what KIND of question this is.
+  var subtitle: String {
     switch self {
-    case .destructive: return "这一步不可撤销。\(seconds) 秒内无人回应＝拒绝。"
-    case .consent:
-      return "一个 agent 想开始操作这个应用（包括读取内容）。\(seconds) 秒内无人回应＝拒绝。"
+    case .destructive: return "不可撤销的操作"
+    case .consent: return "应用授权请求"
     }
   }
 }
@@ -2530,33 +2530,6 @@ func axElementPid(_ el: AXUIElement) -> pid_t {
   return AXUIElementGetPid(el, &p) == .success ? p : -1
 }
 
-/// Is ANOTHER application's window the topmost thing at this point?
-///
-/// Read-only twin of the front-to-back scan in `targetIsUnderPointer`, which owns
-/// the interference verdict and sets `lastInterference` as a side effect — this
-/// one only answers the question, because the destructive gate runs BEFORE the
-/// click and must not pre-load a verdict for it. Deliberately a POSITIVE test: it
-/// returns true only when a foreign window is demonstrably on top, so "I could not
-/// establish that" falls through to the fail-closed side rather than out of it.
-/// Our own overlay windows are not foreign — same exemption, same reason.
-func foreignWindowOnTop(at point: CGPoint, pid: pid_t) -> Bool {
-  guard
-    let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-      as? [[String: Any]]
-  else { return false }
-  for w in infos {
-    guard ((w[kCGWindowLayer as String] as? Int) ?? 1) == 0,
-      let b = w[kCGWindowBounds as String] as? [String: CGFloat]
-    else { continue }
-    let rect = CGRect(
-      x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-    guard rect.contains(point) else { continue }
-    let owner = w[kCGWindowOwnerPID as String] as? Int
-    if owner == Int(ProcessInfo.processInfo.processIdentifier) { continue }
-    return owner != Int(pid)
-  }
-  return false
-}
 
 /// What the accessibility API says is under a screen point.
 ///
@@ -2573,25 +2546,66 @@ func foreignWindowOnTop(at point: CGPoint, pid: pid_t) -> Bool {
 /// the same convention `click_at` and the `frame` field already use, so the number
 /// the agent passed is the number we test — no conversion to get wrong.
 ///
-/// One correction is needed: when the target app is locked, OUR OWN scrim covers
-/// it and the hit-test would find the scrim instead of the control. The real click
-/// never hits the scrim (it is ordered out for the duration), so when the first
-/// answer is one of our windows, look again the way the click will actually run.
+/// Scoped to the TARGET APP's own tree, never system-wide, and that scoping is a
+/// security decision, not a convenience: the click this gate fronts runs under
+/// micro-activation, which lifts the target above whatever covered it — so the
+/// element the click will strike is the target app's element at that point,
+/// REGARDLESS of what is on top at check time. The system-wide version read the
+/// covering window instead, classified the click as somebody else's business,
+/// skipped the prompt "because the interference guard would refuse it anyway" —
+/// and then activation removed the cover and an unconfirmed deletion landed
+/// (test/destructive.mjs, the covered-point bypass; found live when a chat window
+/// happened to cover the fixture). Check moment and act moment must see the same
+/// world. Scoping to the app also means our own scrim can never be the answer, so
+/// no overlay-suppressed second look is needed.
+/// …and within the app, by WALKING THE TREE rather than asking the position API.
+/// AXUIElementCopyElementAtPosition — even scoped to the app — leans on window-
+/// server hit-test state, and for a fully occluded window on a busy machine it
+/// was measured returning an unlabelled ancestor at pixels where a titled button
+/// sits, which flipped ordinary coordinate clicks into confirmations (the exact
+/// "prompt during ordinary work" failure the vocabulary is tuned to avoid). The
+/// walk uses only AX geometry — the same frames desktop_find hands to the agent —
+/// so check, aim, and click all read one source of truth.
 func elementAtScreenPoint(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
-  let system = AXUIElementCreateSystemWide()
-  AXUIElementSetMessagingTimeout(system, 1.0)
-  func hit() -> AXUIElement? {
-    var el: AXUIElement?
-    guard
-      AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &el) == .success
-    else { return nil }
-    return el
+  let app = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(app, 1.0)
+  func contains(_ el: AXUIElement) -> Bool {
+    guard let p = axPoint(el, kAXPositionAttribute as String),
+      let z = axSize(el, kAXSizeAttribute as String)
+    else { return false }
+    return CGRect(origin: p, size: z).contains(point)
   }
-  let found = hit()
-  if let e = found, axElementPid(e) == ProcessInfo.processInfo.processIdentifier {
-    return withOverlaySuppressed(pid) { hit() }
+  /// Deepest element whose frame contains the point; among siblings that both
+  /// contain it, one with a usable identity (label or actions) beats a bare
+  /// container, and a later sibling beats an earlier one (later siblings draw on
+  /// top in every AppKit container that overlaps at all).
+  var visited = 0
+  func descend(_ el: AXUIElement, depth: Int) -> AXUIElement? {
+    guard depth < 40, visited < 1500 else { return nil }
+    visited += 1
+    var best: AXUIElement?
+    for kid in axChildren(el) where contains(kid) {
+      let deep = descend(kid, depth: depth + 1) ?? kid
+      if best == nil {
+        best = deep
+        continue
+      }
+      let hasIdentity = { (e: AXUIElement) -> Bool in
+        if let t = axString(e, kAXTitleAttribute as String), !t.isEmpty { return true }
+        if let d = axString(e, kAXDescriptionAttribute as String), !d.isEmpty { return true }
+        var names: CFArray?
+        return AXUIElementCopyActionNames(e, &names) == .success
+          && CFArrayGetCount(names) > 0
+      }
+      if hasIdentity(deep) || !hasIdentity(best!) { best = deep }
+    }
+    return best
   }
-  return found
+  for win in allAXWindows(app) where contains(win) {
+    if let hit = descend(win, depth: 0) { return hit }
+    return win
+  }
+  return nil
 }
 
 /// What — if anything — is irreversible about the command in flight. Returns a
@@ -2627,13 +2641,6 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
     else { return nil }
     let point = CGPoint(x: x, y: y)
     guard let el = elementAtScreenPoint(point, pid: pid) else {
-      // Nothing could be identified there. Before failing closed, ask whether this
-      // click could even land: if somebody else's window is demonstrably on top,
-      // the interference guard is about to refuse it, and asking a human to approve
-      // a click that cannot happen is pure noise — the kind that teaches people to
-      // click the dialog away. (Measured: with Chrome covering the fixture, EVERY
-      // coordinate click started raising a prompt for a click that then aborted.)
-      if foreignWindowOnTop(at: point, pid: pid) { return nil }
       // FAIL CLOSED. The click could land, and there is no evidence either way —
       // on precisely the path that exists to be aimed by raw coordinate. Absence
       // of a label is not absence of consequence. The cost is bounded: one
@@ -2643,14 +2650,6 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
           + "click at a point where nothing could be identified", "")
     }
     if let hit = labelledIntent(el) { return hit }
-    // A foreign owner means someone else's window is over that point — that is the
-    // INTERFERENCE case, which already refuses the click and says so much more
-    // usefully than a confirmation would. We still ran the label check above, so a
-    // destructive control in another app is caught rather than waved through on a
-    // technicality; what we do NOT do is prompt about an unlabelled pixel in a
-    // click that is about to be aborted anyway.
-    let owner = axElementPid(el)
-    if owner != -1, owner != pid { return nil }
     let title = (axString(el, kAXTitleAttribute as String) ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     let desc = (axString(el, kAXDescriptionAttribute as String) ?? "")
@@ -2828,6 +2827,11 @@ final class ConfirmationCenter: NSObject {
   private var sem: DispatchSemaphore?
   private var panel: ConfirmPanel?
   private var timeoutWork: DispatchWorkItem?
+  /// The live countdown: a 1s timer for the numeric label (and the turn-red at
+  /// 10s), plus a single linear CABasicAnimation draining the bar — no per-tick
+  /// layout, so a busy main thread degrades to a slightly stale number, never to
+  /// a rebuilt view. Both die in dismiss().
+  private var countdownTimer: Timer?
   /// Read by the status item and by publish(), both on main.
   private(set) var pending: Pending?
 
@@ -2889,26 +2893,119 @@ final class ConfirmationCenter: NSObject {
     let options = kind.options
     // 3 buttons fit in 380; the consent prompt's 4th (永久允许) needs the room.
     let width: CGFloat = CGFloat(options.count) * 120 + 140
+    let height: CGFloat = 184
     let panel = ConfirmPanel(
-      contentRect: NSRect(x: 0, y: 0, width: width, height: 152),
-      styleMask: [.titled, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: false)
+      contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+      // Borderless: the chrome IS the design now (frosted card, rounded corners,
+      // shadow). Everything that made the old panel safe is kept — nonactivating,
+      // never key, no default button — and the title survives as the panel's AX
+      // name so the panel stays findable by tools and assistive tech.
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     panel.title = "需要你确认 / Confirm"
+    panel.setAccessibilityTitle("需要你确认 / Confirm")
     panel.isFloatingPanel = true
     panel.becomesKeyOnlyIfNeeded = true
     panel.hidesOnDeactivate = false
     panel.level = .floating
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    panel.backgroundColor = .clear
+    panel.isOpaque = false
+    panel.hasShadow = true
+    panel.isMovableByWindowBackground = true  // no title bar, so the card itself drags
 
-    let body = NSTextField(
-      wrappingLabelWithString:
-        "「\(app)」\n\(operation)\n\n\(kind.body(seconds: Int(seconds)))")
-    body.font = .systemFont(ofSize: 12)
-    body.frame = NSRect(x: 16, y: 52, width: width - 32, height: 84)
-    panel.contentView?.addSubview(body)
+    let card = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    card.material = .hudWindow
+    card.blendingMode = .behindWindow
+    card.state = .active
+    card.wantsLayer = true
+    card.layer?.cornerRadius = 14
+    card.layer?.masksToBounds = true
+    panel.contentView = card
 
-    // The kind's own buttons, no keyEquivalent on any of them. See the class
-    // comment: a default button is exactly how a stray Return approves a deletion.
-    var x: CGFloat = 12
+    // ---- header. The APP is the headline: the first thing a person needs is
+    // "what is this about", and that is the app's own name at title size next to
+    // its real icon — not our boilerplate. The second line answers "what kind of
+    // question, from whom": the request type plus the agent and conversation
+    // this project already identifies everywhere else.
+    let iconView = NSImageView(frame: NSRect(x: 18, y: height - 62, width: 44, height: 44))
+    iconView.image =
+      NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == app })?.icon
+      ?? NSImage(named: NSImage.applicationIconName)
+    card.addSubview(iconView)
+    let name = NSTextField(labelWithString: app)
+    name.font = .boldSystemFont(ofSize: 17)
+    name.lineBreakMode = .byTruncatingTail
+    name.frame = NSRect(x: 74, y: height - 42, width: width - 92, height: 22)
+    card.addSubview(name)
+    var fromLine = kind.subtitle
+    let who = identity.origin
+    if !who.isEmpty { fromLine += " · 来自 \(who)" }
+    let conv = identity.conversation
+    if !conv.isEmpty { fromLine += " · \(conv)" }
+    let sub = NSTextField(labelWithString: fromLine)
+    sub.font = .systemFont(ofSize: 11)
+    sub.textColor = .secondaryLabelColor
+    sub.lineBreakMode = .byTruncatingTail
+    sub.frame = NSRect(x: 74, y: height - 60, width: width - 92, height: 15)
+    card.addSubview(sub)
+
+    // ---- the one sentence that matters: the specific action being asked
+    let body = NSTextField(wrappingLabelWithString: operation)
+    body.font = .systemFont(ofSize: 13, weight: .medium)
+    body.textColor = .labelColor
+    body.frame = NSRect(x: 20, y: 80, width: width - 40, height: 36)
+    card.addSubview(body)
+
+    // ---- the live countdown: a number that visibly runs out, and a bar that
+    // drains with it. The number is a plain label (so it reads as AXStaticText),
+    // the bar is one linear animation for the whole duration.
+    let deadline = Date().addingTimeInterval(seconds)
+    let count = NSTextField(labelWithString: "\(Int(seconds))s 后自动拒绝")
+    count.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    count.textColor = .secondaryLabelColor
+    count.alignment = .right
+    count.frame = NSRect(x: width - 152, y: 56, width: 132, height: 15)
+    card.addSubview(count)
+    let track = CALayer()
+    track.frame = CGRect(x: 20, y: 60, width: width - 180, height: 3)
+    track.cornerRadius = 1.5
+    track.backgroundColor = NSColor.separatorColor.cgColor
+    card.layer?.addSublayer(track)
+    let fill = CALayer()
+    fill.frame = CGRect(x: 0, y: 0, width: track.bounds.width, height: 3)
+    fill.cornerRadius = 1.5
+    fill.anchorPoint = CGPoint(x: 0, y: 0.5)
+    fill.position = CGPoint(x: 0, y: 1.5)
+    fill.backgroundColor = NSColor.controlAccentColor.cgColor
+    track.addSublayer(fill)
+    let drain = CABasicAnimation(keyPath: "bounds.size.width")
+    drain.fromValue = track.bounds.width
+    drain.toValue = 0
+    drain.duration = seconds
+    drain.timingFunction = CAMediaTimingFunction(name: .linear)
+    drain.isRemovedOnCompletion = false
+    drain.fillMode = .forwards
+    fill.add(drain, forKey: "drain")
+    let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] t in
+      let left = max(0, Int(deadline.timeIntervalSinceNow.rounded()))
+      count.stringValue = "\(left)s 后自动拒绝"
+      if left <= 10 {
+        count.textColor = .systemRed
+        fill.backgroundColor = NSColor.systemRed.cgColor
+      }
+      if left <= 0 { t.invalidate() }
+      _ = self
+    }
+    timer.tolerance = 0.2
+    // .common, so the countdown keeps running while the user is browsing the
+    // status-bar menu (menu tracking parks the default run-loop mode).
+    RunLoop.main.add(timer, forMode: .common)
+    countdownTimer = timer
+
+    // The kind's own buttons, right-aligned per platform convention, no
+    // keyEquivalent on any of them. See the class comment: a default button is
+    // exactly how a stray Return approves a deletion.
+    var x: CGFloat = width - CGFloat(options.count) * 120 - 8
     for (i, (t, _)) in options.enumerated() {
       let b = FirstMouseButton(frame: NSRect(x: x, y: 12, width: 116, height: 30))
       b.title = t
@@ -2917,7 +3014,7 @@ final class ConfirmationCenter: NSObject {
       b.target = self
       b.tag = i
       b.action = #selector(buttonPressed(_:))
-      panel.contentView?.addSubview(b)
+      card.addSubview(b)
       x += 120
     }
     // Top-right, under the menu bar: next to the status item, which is the
@@ -2944,6 +3041,8 @@ final class ConfirmationCenter: NSObject {
   private func dismiss() {
     timeoutWork?.cancel()
     timeoutWork = nil
+    countdownTimer?.invalidate()
+    countdownTimer = nil
     panel?.orderOut(nil)
     panel = nil
     guard pending != nil else { return }
@@ -3034,7 +3133,7 @@ func guardAppConsent(_ pid: pid_t) throws {
   if shared.consentGranted(key) { return }
   let who = app?.localizedName ?? app?.bundleIdentifier ?? "pid \(pid)"
   switch confirmations.ask(
-    app: who, operation: "agent 请求操作「\(who)」/ start working in this app",
+    app: who, operation: "想开始操作这个应用（包括读取内容）",
     label: "", kind: .consent)
   {
   case .once:

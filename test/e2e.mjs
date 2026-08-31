@@ -21,7 +21,11 @@ const STATE = mkdtempSync(join(tmpdir(), "aom-e2e-state-"));
 writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: "allow" } }));
 const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
   stdio: ["pipe", "pipe", "inherit"],
-  env: { ...process.env, AGENT_ON_MAC_STATE_DIR: STATE },
+  // Consent seam: this suite drives real TextEdit/Calculator and is not the
+  // consent gate's coverage (appconsent.mjs is). Without it, every full run on
+  // an attended machine "passed" only because a human kept answering the live
+  // panel — and hung to a 30s rpc timeout the first time nobody touched it.
+  env: { AGENT_ON_MAC_TEST_CONSENT: "session", ...process.env, AGENT_ON_MAC_STATE_DIR: STATE },
 });
 const rl = createInterface({ input: server.stdout });
 const waiters = new Map();

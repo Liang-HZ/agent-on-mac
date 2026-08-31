@@ -598,6 +598,52 @@ if (!h.axTrusted) {
     );
   }
 
+  // 9d. THE COVERED-POINT BYPASS (TOCTOU). The hit-test used to run against the
+  // SYSTEM-WIDE topmost element: put any other window over the pixel at CHECK
+  // time and the gate read that window instead, classified the click as somebody
+  // else's business, and skipped the prompt "because the interference guard will
+  // refuse it anyway" — but the click itself then MICRO-ACTIVATES the target,
+  // which lifts it above the covering window, so nothing interferes and the
+  // deletion lands unconfirmed. Found live: a chat window happened to cover the
+  // fixture during a full-suite run and the unlabelled-control case sailed
+  // through. Check moment and act moment must see the same world: the hit-test
+  // is scoped to the target app's own tree, exactly what the click will strike.
+  const del2 = await centreOf(c, "Delete Fixture Item");
+  if (!del2) {
+    skipHid("covered-point bypass — setup failed: no frame for 'Delete Fixture Item'");
+  } else {
+    // A third fixture, NON-destructive (so its own tree carries no delete label
+    // anywhere near the point), accessory (orderFrontRegardless puts its window
+    // above A's without taking anyone's focus), positioned so it covers the
+    // delete button's pixel. Cocoa x == global x; cocoa y 60 puts its top at
+    // ~352 on a 1080 primary, above the button row either way — and if the
+    // geometry ever misses, the case degrades to 9c (still a refusal), never to
+    // a false green: the assertion is that the deletion must not happen.
+    const FIXTURE_C = join(ROOT, "bin", "aom-fixture-c");
+    execSync(`cp -f "${FIXTURE}" "${FIXTURE_C}"`);
+    const fx3 = spawn(FIXTURE_C, [], {
+      stdio: "ignore",
+      env: { ...process.env, AOM_FIXTURE_ORIGIN: `${del2.x - 280},60` },
+    });
+    await sleep(1500);
+    const before = await resetStatus(c);
+    const r = await c.toolErr("desktop_click_at", { ...APP, x: del2.x, y: del2.y });
+    checkHid(
+      "a delete button whose pixel is COVERED by another window is still confirmed",
+      /destructive_declined/.test(r.error || ""),
+      r,
+      JSON.stringify(r).slice(0, 220)
+    );
+    await sleep(400);
+    check(
+      "covered-point bypass: the deletion really did not happen",
+      (await statusOf(c)) === before && !(await statusOf(c)).includes("clicked:delete"),
+      `before=${before} after=${await statusOf(c)}`
+    );
+    fx3.kill();
+    await sleep(400);
+  }
+
   // The gate must stay TARGET-specific. If click_at simply started confirming
   // everything, the cure would be worse than the disease: ordinary coordinate
   // work would prompt, and the prompt would be switched off.
@@ -790,8 +836,20 @@ if (!h.axTrusted) {
   const t0 = Date.now();
   const r = await clickDelete(c);
   const elapsed = Date.now() - t0;
+  // A REAL panel on an occupied machine can be answered by the REAL human before
+  // the deadline — measured: it happened at ~5s during a run while the developer
+  // was at the keyboard, and their click is a correct product outcome, not a red
+  // assertion about timeouts. Only an early answer can look like that; an early
+  // MCP-side kill still reads "helper timeout after" and still fails below.
+  const humanAnswered =
+    elapsed < 30_000 && (r?.ok || /destructive_declined/.test(r?.error || ""));
   if (r === null) {
     skipHid("real-panel end-to-end — setup failed: 'Delete Fixture Item' not found");
+  } else if (humanAnswered) {
+    skipHid(
+      `real-panel timeout — a human answered the live panel at ${elapsed}ms, ` +
+        "so the deadline cannot be measured on this run"
+    );
   } else {
     check(
       "real panel: the answer is the HELPER's timeout, not the MCP server killing the call",

@@ -63,8 +63,9 @@ const hello = (client) =>
     capabilities: {},
     clientInfo: { name: "claude-code", title: "Claude Code", version: "2.1" },
   });
-const helperPid = () =>
-  execSync("pgrep -f 'bin/axd' || true").toString().trim().split("\n").filter(Boolean)[0];
+// OUR helper's pid from our own client — never pgrep, which grabs whichever
+// helper on the machine started first (see takeover.mjs for the incident).
+const helperPid = async (client) => (await client.tool("desktop_health", {})).pid;
 
 // ---- a task is running, and the user pauses it ----
 let c = startClient(ENV);
@@ -73,7 +74,7 @@ await c.tool("desktop_set_label", { label: "长任务" });
 await c.tool("desktop_lock", { app: "aom-fixture", keyboard: true });
 await sleep(1200);
 const sidBefore = (await c.tool("desktop_lock_status", {})).me?.session;
-execSync(`"${MENUBAR}" press ${helperPid()} "aom-fixture" "接管"`);
+execSync(`"${MENUBAR}" press ${await helperPid(c)} "aom-fixture" "接管"`);
 await sleep(900);
 check(
   "precondition: the user's takeover is in force",
