@@ -165,7 +165,11 @@ try {
 } catch {}
 const overlay = spawn(BLIND, ["overlay"], { stdio: "ignore" });
 await sleep(1500);
-const OV = { app: "aom-blindwindows" };
+// 按 pid 寻址，不按名字。名字在两个实例同时在跑时是歧义的（另一个会话的套件、
+// 或者有人手工起了一个 fixture 在探测），而 spawn() 返回的 pid 一点都不歧义——
+// 我们手里本来就有它，之前只是没用。撞上时旧写法不会静默出错，但会红在一个和
+// 当次改动毫无关系的地方，查的成本远高于修的成本。
+const OV = { pid: overlay.pid };
 const ovTexts = async () => (await c.tool("desktop_query", { ...OV, max: 60 })).texts || [];
 const ovLine = async (prefix) => (await ovTexts()).find((t) => t.startsWith(prefix)) ?? "";
 
@@ -262,8 +266,16 @@ if (!existsSync(ZORDER) || statSync(ZORDER).mtimeMs < statSync(join(ROOT, "test/
   execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${ZORDER}" "${join(ROOT, "test/fixture/zorder.swift")}"`, { stdio: "inherit" });
 }
 const offlist = spawn(BLIND, ["offlist"], { stdio: "ignore" });
+const OFF = { pid: offlist.pid };
 await sleep(1500);
-const offGeom = await ovLine("geom:");
+// 这一段读的是 **offlist 实例**的几何，不是 overlay 的：overlay 在上面已经被
+// 杀掉了。按名字寻址时这个区别是隐形的（名字会解析到还活着的那个），换成按 pid
+// 之后它就是显式的 —— 这正是按 pid 寻址的价值：谁在被读，代码上写得出来。
+const offLine = async (prefix) =>
+  ((await c.tool("desktop_query", { ...OFF, max: 60 })).texts || []).find((t) =>
+    t.startsWith(prefix)
+  ) ?? "";
+const offGeom = await offLine("geom:");
 const offRect = ((offGeom.match(/offlist=(-?\d+),(-?\d+),(-?\d+),(-?\d+)/) || []).slice(1)).map(Number);
 const offWin = Number((offGeom.match(/offlistwin=(\d+)/) || [])[1]);
 const offMain = Number((offGeom.match(/mainwin=(\d+)/) || [])[1]);
@@ -278,10 +290,10 @@ if (offRect.length === 4 && health.backgroundPointer === "available") {
   const ox = offRect[0] + Math.floor(offRect[2] / 2);
   const oy = offRect[1] + Math.floor(offRect[3] / 2);
   const offHit = await c
-    .tool("desktop_pointer", { ...OV, x: ox, y: oy })
+    .tool("desktop_pointer", { ...OFF, x: ox, y: oy })
     .catch((e) => ({ error: String(e.message) }));
   await sleep(600);
-  const offWhere = await ovLine("hit:");
+  const offWhere = await offLine("hit:");
   check(
     "在屏列表为空时，仍然投给真正压在上面的那个窗口，而不是 AX 认得的那个",
     offHit.window === offWin,

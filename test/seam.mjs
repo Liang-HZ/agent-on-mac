@@ -50,6 +50,10 @@ const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
   console.log("SKIP: Accessibility not granted");
   fixture.kill();
+  // seamchild 是 fixture 自己 spawn 的**孙进程**，kill 父进程到不了它。
+  try {
+    execSync("pkill -f aom-seamchild");
+  } catch {}
   c.kill();
   process.exit(0);
 }
@@ -192,8 +196,12 @@ await sleep(1500);
 const ZORDER = ensureBuilt("aom-zorder", "test/fixture/zorder.swift");
 const onScreen = execSync(`"${ZORDER}"`).toString();
 const blindOnScreen = /aom-blindwindows/.test(onScreen);
+// 按 pid 寻址，不按名字。名字在两个实例同时在跑时是歧义的（另一个会话的套件、
+// 或者有人手工起了一个 fixture 在探测），而 spawn() 返回的 pid 一点都不歧义——
+// 我们手里本来就有它，之前只是没用。撞上时旧写法不会静默出错，但会红在一个和
+// 当次改动毫无关系的地方，查的成本远高于修的成本。
 const bq = blindOnScreen
-  ? await c.tool("desktop_query", { app: "aom-blindwindows", max: 100 }).catch((e) => ({
+  ? await c.tool("desktop_query", { pid: blind.pid, max: 100 }).catch((e) => ({
       error: String(e),
     }))
   : {};
@@ -215,7 +223,7 @@ const panelBtn = (bq.nodes || []).find((n) => n.name === "Panel Target");
 if (panelBtn) {
   await c.tool("desktop_do", { ref: panelBtn.ref });
   await sleep(400);
-  const bAfter = await c.tool("desktop_query", { app: "aom-blindwindows", max: 100 });
+  const bAfter = await c.tool("desktop_query", { pid: blind.pid, max: 100 });
   check(
     "按下去落在浮层自己的按钮上，没有穿透到下面的主窗口",
     textOf(bAfter).includes("btn: panel-button"),

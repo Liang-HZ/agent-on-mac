@@ -127,6 +127,12 @@ writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: 
 /// 屏幕上留下的是一段 node 堆栈：它说的是"测试挂了"，而真相是"被测应用被人关了"。
 /// 这两件事必须分开说，否则下一个看日志的人会去查产品，而问题在椅子上。
 process.on("unhandledRejection", (e) => {
+  // 走这条路退出时也要收掉 fixture。它必须能上前台、是个真窗口，活过这个套件
+  // 就会让下一个套件的同名 fixture 被单实例守卫拒掉——而那时报出来的是几条不
+  // 相干的断言红，跟这里的异常再也连不上。
+  try {
+    fixture.kill();
+  } catch {}
   const msg = String(e?.message || e);
   if (/no running application matching/.test(msg) && fixture.exitCode !== null) {
     console.log(

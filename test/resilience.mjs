@@ -226,7 +226,11 @@ try {
 } catch {}
 let blind = spawn(BLIND_BIN, [], { stdio: "ignore" });
 await sleep(1500);
-const BLIND = { app: "aom-blindwindows" };
+// 按 pid 寻址，不按名字。名字在两个实例同时在跑时是歧义的（另一个会话的套件、
+// 或者有人手工起了一个 fixture 在探测），而 spawn() 返回的 pid 一点都不歧义——
+// 我们手里本来就有它，之前只是没用。撞上时旧写法不会静默出错，但会红在一个和
+// 当次改动毫无关系的地方，查的成本远高于修的成本。
+let BLIND = { pid: blind.pid };
 
 /// 换模式：等旧进程**真的退出**再起新的，不靠 sleep 猜。
 ///
@@ -245,6 +249,9 @@ async function restartBlind(...args) {
     await exited;
   }
   blind = spawn(BLIND_BIN, args, { stdio: "ignore" });
+  // 寻址跟着新进程走。忘了这一步的话，按 pid 寻址会指向一个刚被杀掉的 pid——
+  // 报出来是 app_gone，比读到别人的窗口好查，但同样是白红一轮。
+  BLIND = { pid: blind.pid };
   await sleep(1500);
 }
 

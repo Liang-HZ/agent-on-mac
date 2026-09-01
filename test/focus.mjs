@@ -64,6 +64,7 @@ const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
   console.log("SKIP: Accessibility not granted");
   fixture.kill();
+  other.kill();  // 替身也是我们起的：跳过路径漏掉它，它就活过这个套件
   c.kill();
   process.exit(0);
 }

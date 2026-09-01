@@ -206,11 +206,23 @@ fi
 
 cleanup() {
   pkill -x aom-fixture 2>/dev/null
+  # -x 是精确匹配，够不到 cp 出来的副本。destructive 起 -b/-c，focus 起 -b，
+  # 而 destructive 排在 focus 前面 —— 漏掉这两行，前者的残留会活到后者。
+  pkill -x aom-fixture-b 2>/dev/null
+  pkill -x aom-fixture-c 2>/dev/null
   pkill -f aom-blindwindows 2>/dev/null
   # axflake's wedged fixture blocks its own main thread for tens of seconds by
   # design; one that outlived its suite would make the NEXT suite's reads time out
   # and look exactly like the bug this whole branch is about.
   pkill -f aom-wedged 2>/dev/null
+  # 接缝那几个同理。fixture 现在自己会拒绝"已经有同名实例在跑"（见
+  # test/fixture 里的 exitIfAnotherInstanceIsRunning），所以一个活过自己套件的
+  # 残留会让下一轮那个套件的 fixture 直接起不来 —— 报出来是几条不相干的断言红，
+  # 不是"fixture 没起来"。漏掉任何一个名字，代价就是这个。
+  pkill -f aom-seamfixture 2>/dev/null
+  pkill -f aom-seamchild 2>/dev/null
+  pkill -f aom-remoteseam 2>/dev/null
+  pkill -f aom-remoterender 2>/dev/null
   osascript -e 'tell application "TextEdit" to close every window saving no' \
             -e 'tell application "TextEdit" to quit' 2>/dev/null
   sleep 1.2

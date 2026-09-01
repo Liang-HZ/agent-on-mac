@@ -66,6 +66,21 @@ func find(_ root: AXUIElement, _ needle: String, depth: Int = 0) -> AXUIElement?
   return nil
 }
 
+/// 按序收集**全部**匹配。press 只取第一个匹配是不够的：对话头的标题是
+/// 「agent · 工作区路径（本会话）」，而测试常在以应用目录命名的工作区里跑
+/// （aom-fixture-collisions），头的标题就含有 "aom-fixture" 这个子串，会
+/// 抢在真正的行之前被匹配到——2026-09-01 下午 continuity 在 worktree 里
+/// 三次必现的 NOT_FOUND 就是它。press 拿到候选列表后按「是否带子菜单」
+/// 过滤出真正的条目行（见 press 分支内的注释），头这种纯展示的假命中
+/// 根本不去按。
+func findAll(_ root: AXUIElement, _ needle: String, into out: inout [AXUIElement], depth: Int = 0) {
+  if depth > 4 { return }
+  for c in kids(root) {
+    if title(c).contains(needle) { out.append(c) }
+    findAll(c, needle, into: &out, depth: depth + 1)
+  }
+}
+
 if args[1] == "list" {
   func dump(_ el: AXUIElement, _ indent: String, _ depth: Int) {
     if depth > 3 { return }
@@ -83,27 +98,41 @@ if args[1] == "list" {
 if args[1] == "press", args.count >= 5 {
   let rowNeedle = args[3]
   let itemNeedle = args[4]
-  var target: AXUIElement?
-  if rowNeedle == "-" {
-    target = find(statusItem, itemNeedle)
-  } else if let row = find(statusItem, rowNeedle) {
-    // Opening a submenu is asynchronous, so poll for the item instead of pressing
-    // once and hoping the tree has caught up.
+  // Opening a submenu is asynchronous, so poll for the item instead of pressing
+  // once and hoping the tree has caught up.
+  func pressRowAndHunt(_ row: AXUIElement) -> AXUIElement? {
     AXUIElementPerformAction(row, kAXPressAction as CFString)
     for _ in 0..<10 {
       usleep(200_000)
-      if let hit = find(row, itemNeedle) {
-        target = hit
-        break
-      }
+      if let hit = find(row, itemNeedle) { return hit }
+    }
+    return nil
+  }
+  if rowNeedle == "-" {
+    if let t = find(statusItem, itemNeedle) {
+      AXUIElementPerformAction(t, kAXPressAction as CFString)
+      print("pressed:\(title(t))")
+      exit(0)
+    }
+    print("NOT_FOUND item=\(itemNeedle)")
+    closeMenu()
+    exit(1)
+  }
+  // 候选必须在同一次打开的菜单里逐个试：关掉重开会让 menuNeedsUpdate 重建
+  // 全部条目，手里的 AX 句柄全部作废。行候选只认带子菜单的（实测：条目行
+  // kids=1，对话头与「来自…」信息行 kids=0）——无动作的展示行按下不但无
+  // 效，还会终结菜单跟踪，让后续候选全部落空，所以直接不按它们。
+  var candidates: [AXUIElement] = []
+  findAll(statusItem, rowNeedle, into: &candidates)
+  let rows = candidates.filter { !kids($0).isEmpty }
+  for row in rows {
+    if let hit = pressRowAndHunt(row) {
+      AXUIElementPerformAction(hit, kAXPressAction as CFString)
+      print("pressed:\(title(hit))")
+      exit(0)
     }
   }
-  if let t = target {
-    AXUIElementPerformAction(t, kAXPressAction as CFString)
-    print("pressed:\(title(t))")
-    exit(0)
-  }
-  print("NOT_FOUND row=\(rowNeedle) item=\(itemNeedle)")
+  print("NOT_FOUND row=\(rowNeedle) item=\(itemNeedle) matched=\(candidates.count) rows=\(rows.count)")
   closeMenu()
   exit(1)
 }

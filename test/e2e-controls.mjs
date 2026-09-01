@@ -328,7 +328,11 @@ try {
 } catch {}
 const menuFixture = spawn(BLIND, [], { stdio: "ignore" });
 await sleep(1500);
-const MENUAPP = { app: "aom-blindwindows" };
+// 按 pid 寻址，不按名字。名字在两个实例同时在跑时是歧义的（另一个会话的套件、
+// 或者有人手工起了一个 fixture 在探测），而 spawn() 返回的 pid 一点都不歧义——
+// 我们手里本来就有它，之前只是没用。撞上时旧写法不会静默出错，但会红在一个和
+// 当次改动毫无关系的地方，查的成本远高于修的成本。
+const MENUAPP = { pid: menuFixture.pid };
 const menuState = async (prefix) =>
   ((await c.tool("desktop_query", { ...MENUAPP, max: 60 })).texts || []).find((t) =>
     t.startsWith(prefix)
