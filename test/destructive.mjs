@@ -31,7 +31,10 @@ import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startClient, check, checkHid, skipHid, failures, skips, sleep, ROOT } from "./lib/client.mjs";
+import {
+  startClient, check, checkHid, skipHid, failures, skips, sleep, ROOT, waitMachineIdle,
+  humanIdleSeconds,
+} from "./lib/client.mjs";
 
 /// Build when the binary is missing OR older than its source. The plain
 /// existsSync check keeps a stale fixture running after every edit, and the
@@ -970,6 +973,11 @@ if (!h.axTrusted) {
 //     focus could capture the user's next Return and approve a deletion itself.
 // ======================================================================
 {
+  // 这条要 33 秒**没有人**应答才测得到时限，而面板是真的浮在屏幕上等人答的。
+  // 人在机器前的时候，他多半会答——那是产品的正确行为，可这条断言就测不成了。
+  // 先等他离开（最多 FG_WAIT_MS），等到了就真跑，等不到才跳过：比一见到有人
+  // 就跳过多测到很多次。appconsent 的真面板用例同理。
+  const idleForPanel = await waitMachineIdle();
   const c = await client({
     AGENT_ON_MAC_STATE_DIR: stateDir(),
     AGENT_ON_MAC_CONFIRM_TIMEOUT_MS: "33000",
@@ -989,7 +997,8 @@ if (!h.axTrusted) {
     skipHid("real-panel end-to-end — setup failed: 'Delete Fixture Item' not found");
   } else if (humanAnswered) {
     skipHid(
-      `real-panel timeout — a human answered the live panel at ${elapsed}ms, ` +
+      `real-panel timeout — a human answered the live panel at ${elapsed}ms` +
+        `（开始前机器${idleForPanel ? "是空闲的" : "上就有人在动"}，空闲 ${humanIdleSeconds()}s），` +
         "so the deadline cannot be measured on this run"
     );
   } else {

@@ -575,8 +575,19 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       : platform === "win32"
         ? path.join(appData, "Claude", "claude_desktop_config.json")
         : path.join(home, ".config", "Claude", "claude_desktop_config.json");
-  // WorkBuddy 是 Electron 桌面端，配置就是标准的 mcpServers 形状（~/.workbuddy/.mcp.json）
-  const workbuddyConfig = path.join(home, ".workbuddy", ".mcp.json");
+  // WorkBuddy 是 Electron 桌面端（CodeBuddy 引擎）。自定义 MCP server 读的是
+  // ~/.workbuddy/mcp.json（**非隐藏**）：二进制里 readMcpConfig 的注释原文就是它，
+  // UI 的「载入示例 MCP Apps」也 append 到这里，条目形状带 type/disabled——
+  // 本机真机上能用的 agent-in-chrome 条目就在这个文件里，形状即证。
+  //
+  // 同目录那个隐藏的 .mcp.json 是 WorkBuddy 自己的**输出**文件：每次启动
+  // writeProxyMcpConfig 把 connector-proxy 聚合条目写进去（只删它自己的
+  // connector:* 键、其余原样保留）。往里写注册条目它根本不当输入读——
+  // 姊妹项目从第一版就写错在那里（它能用是因为用户在 UI 里另存了一份），
+  // 移植时把这个错也搬了过来。2026-09-01 真机踩实：写对了文件名、写错了
+  // 隐藏性，重启 WorkBuddy 后照样看不到。安装时顺带把写错地方的旧条目摘掉。
+  const workbuddyConfig = path.join(home, ".workbuddy", "mcp.json");
+  const workbuddyLegacyConfig = path.join(home, ".workbuddy", ".mcp.json");
   // ZCode 桌面端：注册在自家 cli 配置里，段落是 mcp.servers（不是顶层 mcpServers）
   const zcodeConfig = path.join(home, ".zcode", "cli", "config.json");
   // 下面三家的路径与形状都按各自官方文档，2026-08 核对：
@@ -692,6 +703,8 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
   const claudeEntry = { type: "stdio", command: "node", args: [serverPath], env: {} };
   // GUI 应用没有终端的 PATH，`node` 常找不到——必须走固化了 node 绝对路径的 launcher
   const desktopEntry = { command: mcpLauncher, args: [] };
+  // WorkBuddy 自家 UI 写出来的形状（真机取证）：type/disabled 都带，disabled:false 即启用
+  const workbuddyEntry = { type: "stdio", command: mcpLauncher, args: [], disabled: false };
 
   return [
     {
@@ -772,15 +785,31 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       uninstall: () => uninstallJsonEntry("Claude Desktop", desktopConfig),
     },
     {
-      // 和 Claude Desktop 同理：GUI 应用拿不到终端的 PATH，必须走固化 node 路径的 launcher
+      // GUI 应用拿不到终端的 PATH，必须走固化 node 路径的 launcher，同 Claude Desktop
       id: "workbuddy",
       name: "WorkBuddy",
       detected: fs.existsSync(path.join(home, ".workbuddy")),
       target: workbuddyConfig,
-      preview: previewJson(desktopEntry),
-      install: () => installJsonEntry("WorkBuddy", workbuddyConfig, desktopEntry),
-      check: () => checkJsonEntry("WorkBuddy", workbuddyConfig, desktopEntry, { execCheck: true }),
-      uninstall: () => uninstallJsonEntry("WorkBuddy", workbuddyConfig),
+      preview: previewJson(workbuddyEntry),
+      install() {
+        // 摘掉写错地方的旧条目（本安装器 ≤0.1.0 和姊妹项目都写过隐藏的 .mcp.json，
+        // 那是 WorkBuddy 的输出文件，它不读）。不摘的话两个文件各躺一条，将来
+        // 卸载完那里还剩一条死的，排障的人会被它误导。
+        uninstallJsonEntry("WorkBuddy", workbuddyLegacyConfig);
+        installJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry);
+      },
+      check() {
+        // 那边有我们的条目就是残留（或姊妹项目写的）：提醒一句，别让人对着死条目排障
+        try {
+          if (JSON.parse(fs.readFileSync(workbuddyLegacyConfig, "utf8"))?.mcpServers?.[MCP_NAME])
+            warn(`WorkBuddy: ${workbuddyLegacyConfig} 里有一条没人读的注册（那是 WorkBuddy 自己的输出文件），重跑 install 会摘掉它`);
+        } catch {}
+        checkJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry, { execCheck: true });
+      },
+      uninstall() {
+        uninstallJsonEntry("WorkBuddy", workbuddyConfig);
+        uninstallJsonEntry("WorkBuddy", workbuddyLegacyConfig);
+      },
     },
     {
       // ZCode 桌面端。GUI 应用 → launcher。段落是 mcp.servers，别写成顶层 mcpServers

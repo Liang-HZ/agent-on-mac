@@ -1,3 +1,8 @@
-bin/
+# 构建产物（axd 由 scripts/build.sh 编，fixture 由测试按需编）。
+# 排除的是目录**内容**而不是目录本身：父目录被整个排除时 `!` 救不回来，
+# 而 bin/agent-on-mac.mjs 是手写源码、package.json 的 bin 字段指着它，
+# 必须进仓库——否则克隆下来没有 CLI 入口，npx agent-on-mac 拿不到东西。
+bin/*
+!bin/agent-on-mac.mjs
 node_modules/
 .DS_Store

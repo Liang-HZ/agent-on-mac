@@ -97,6 +97,18 @@ function ensureHelper() {
     pending.clear();
     child = null;
   });
+  // spawn 失败（EACCES / EMFILE / 内核拒绝 exec…）走的是 'error' 事件而不是抛异常；
+  // 没有这条处理器，它就是未捕获异常，把整个 server 带崩——客户端只看到一句
+  // Connection closed，真正的失败原因谁都不知道。真机踩过：一个换坏的 helper
+  // 文件让每次 spawn 都失败，server 在 tools/list 完成 19ms 后崩溃。
+  child.on("error", (e) => {
+    for (const [id, p] of pending) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`helper failed to start: ${e.message}`));
+    }
+    pending.clear();
+    child = null;
+  });
 }
 
 function helperCall(cmd, params = {}) {

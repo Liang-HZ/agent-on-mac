@@ -124,24 +124,41 @@ function buildHelper() {
 
 // ------------------------------------------------------------------ 运行时同步
 
+/**
+ * 原子替换：拷到同目录的临时名，再 rename 盖上去。三件事都靠它——
+ *   不存在「文件缺失」的窗口（正在并发拉起的进程不会 ENOENT）；
+ *   正在运行的旧进程继续用旧 inode，内核层面互不干扰；
+ *   也从不「原地截断重写」一个可能正被读取或执行的文件。
+ * 真机踩过反例（2026-09-01）：先 rm 再 cp 出来的新 helper 文件被内核毒化——
+ * 此后每次 exec 它都楔死在不可中断等待里（kill -9 无效，重启才清得掉），
+ * 所有客户端的工具调用一起挂，同字节的任何副本都正常。成因无法从用户态
+ * 确证，但把替换做成不留窗口、不动原 inode 的原子操作，是能收掉这类
+ * 窗口的最小改法。
+ */
+function replaceAtomically(from, to, mode) {
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  const tmp = `${to}.incoming-${process.pid}`;
+  fs.copyFileSync(from, tmp);
+  fs.chmodSync(tmp, mode);
+  fs.renameSync(tmp, to);
+}
+
 function syncRuntime() {
   for (const rel of RUNTIME_FILES) {
     const from = path.join(ROOT, rel);
     if (!fs.existsSync(from)) continue;
     const to = path.join(RUNTIME_DIR, rel);
-    // 镜像语义：先删后拷。仓库里删掉的文件不许在运行时里残留——否则 server 可能
+    // 镜像语义：仓库里删掉的文件不许在运行时里残留——否则 server 可能
     // import 到一个只存在于旧版本的模块，装了「更新」跑的还是拼不齐的旧目录。
-    fs.rmSync(to, { recursive: true, force: true });
     if (fs.statSync(from).isDirectory()) {
+      fs.rmSync(to, { recursive: true, force: true });
       fs.cpSync(from, to, { recursive: true });
     } else {
-      fs.mkdirSync(path.dirname(to), { recursive: true });
-      fs.copyFileSync(from, to);
+      replaceAtomically(from, to, 0o644);
     }
   }
-  fs.mkdirSync(path.dirname(HELPER_PATH), { recursive: true });
-  fs.copyFileSync(path.join(ROOT, "bin", "axd"), HELPER_PATH);
-  fs.chmodSync(HELPER_PATH, 0o755);
+  // helper 是唯一会被 exec 的运行时文件，也是唯一必须带可执行位的
+  replaceAtomically(path.join(ROOT, "bin", "axd"), HELPER_PATH, 0o755);
 }
 
 /**

@@ -28,8 +28,13 @@ const GUARDED = [
 ];
 // Content, not mtime: ~/.claude.json is rewritten constantly by whatever Claude
 // Code session is running right now, so an mtime guard cries wolf. What must
-// hold is narrower and exact — our key appears in no real config, and the files
-// we are not the live writer of are byte-identical.
+// hold is narrower and exact: whatever agent-on-mac state a real config had
+// BEFORE the run — absent, or exactly the entry the user installed — is what it
+// has after. "Our key must be absent" was the pre-install-era invariant; on a
+// machine that genuinely runs agent-on-mac a mere presence check can no longer
+// tell a leak from a real registration (2026-09-01: it cried wolf right after
+// the first real install). ~/.claude.json additionally tolerates unrelated
+// churn from live sessions but must not grow our sandbox paths.
 const readOr = (f) => {
   try {
     return fs.readFileSync(f, "utf8");
@@ -37,9 +42,18 @@ const readOr = (f) => {
     return null;
   }
 };
-const ourKeyInReal = () =>
-  GUARDED.filter((f) => (readOr(f) || "").includes('"agent-on-mac"') || (readOr(f) || "").includes("[mcp_servers.agent-on-mac]"));
-const REAL_BEFORE = GUARDED.map((f) => `${f}:${(readOr(f) || "").length}`).join("|");
+const entrySnapshot = (text) => {
+  if (text == null) return null;
+  try {
+    const e = JSON.parse(text)?.mcpServers?.["agent-on-mac"];
+    return e === undefined ? null : JSON.stringify(e);
+  } catch {
+    return text.includes("[mcp_servers.agent-on-mac]") ? "toml" : null;
+  }
+};
+const LIVE_WRITTEN = path.join(REAL_HOME, ".claude.json");
+const REAL_SNAPSHOT = Object.fromEntries(GUARDED.map((f) => [f, readOr(f)]));
+const REAL_ENTRY_BEFORE = Object.fromEntries(GUARDED.map((f) => [f, entrySnapshot(readOr(f))]));
 const SERVER = path.join(HOME, "runtime", "mcp", "server.mjs");
 const LAUNCHER = path.join(HOME, "mcp-launcher.sh");
 const opts = { home: HOME, platform: "darwin", serverPath: SERVER, mcpLauncher: LAUNCHER, yes: true };
@@ -65,6 +79,20 @@ write(
   codexToml,
   `model = "o3"\n\n[mcp_servers.other]\ncommand = "node"\nargs = ["/tmp/other.mjs"]\n\n[tui]\ntheme = "dark"\n`
 );
+// WorkBuddy 种子按真机形状：自定义 server 住在**非隐藏**的 mcp.json；隐藏的 .mcp.json
+// 是 WorkBuddy 自己的输出文件（connector-proxy 每次启动由它重写），那里还躺着一条
+// 旧版安装器写错地方的我们的注册——install 必须把它摘掉，而不是留着误导人。
+const workbuddyLive = path.join(HOME, ".workbuddy", "mcp.json");
+write(workbuddyLive, {
+  mcpServers: { "someone-else": { type: "stdio", command: "/bin/true", args: [], disabled: false } },
+});
+const workbuddyOut = path.join(HOME, ".workbuddy", ".mcp.json");
+write(workbuddyOut, {
+  mcpServers: {
+    "connector-proxy": { type: "http", url: "http://127.0.0.1:49297/mcp" },
+    "agent-on-mac": { command: "/stale/wrong-place.mjs", args: [] },
+  },
+});
 
 const detected = buildAgents(opts).filter((a) => a.detected).map((a) => a.id);
 check("detects the seeded clients", detected.includes("codex") && detected.includes("claude-code"), detected.join(","));
@@ -129,6 +157,23 @@ check(
   toml.includes('[mcp_servers.other]') && toml.includes('model = "o3"') && toml.includes('[tui]')
 );
 
+// ---- WorkBuddy: registered in the file the app READS, cleaned out of the one it WRITES
+const wbLive = j(workbuddyLive);
+check(
+  "workbuddy: our entry in the live mcp.json, in the app's own shape",
+  wbLive.mcpServers["agent-on-mac"]?.command === LAUNCHER &&
+    wbLive.mcpServers["agent-on-mac"]?.disabled === false,
+  JSON.stringify(wbLive.mcpServers["agent-on-mac"])
+);
+check("workbuddy: other servers in mcp.json untouched", !!wbLive.mcpServers["someone-else"]);
+const wbOut = j(workbuddyOut);
+check(
+  "workbuddy: stale entry removed from its OUTPUT file .mcp.json",
+  !wbOut.mcpServers["agent-on-mac"],
+  JSON.stringify(wbOut.mcpServers)
+);
+check("workbuddy: connector-proxy in .mcp.json untouched", !!wbOut.mcpServers["connector-proxy"]);
+
 // ---- idempotence: reinstall writes nothing new and creates no extra backups
 const backupsAfterFirst = () =>
   fs.readdirSync(path.dirname(claudeJson)).filter((f) => f.startsWith(".claude.json.bak-")).length;
@@ -157,6 +202,13 @@ check(
   "uninstall: other toml content survives",
   finalToml.includes("[mcp_servers.other]") && finalToml.includes('model = "o3"') &&
     finalToml.includes("[tui]")
+);
+const wbFinalLive = j(workbuddyLive);
+const wbFinalOut = j(workbuddyOut);
+check(
+  "uninstall: workbuddy clean in both files, everyone else survives",
+  !wbFinalLive.mcpServers["agent-on-mac"] && !!wbFinalLive.mcpServers["someone-else"] &&
+    !wbFinalOut.mcpServers["agent-on-mac"] && !!wbFinalOut.mcpServers["connector-proxy"]
 );
 
 // ---- --agents scoping
@@ -190,17 +242,19 @@ check("cli: misspelled flag is rejected, not silently ignored", typoRejected);
 check("cli: install --help does not install", cli(["install", "--help"]).includes("用法"));
 
 // ---- the safety net itself is an assertion, checked last
-const leaked = ourKeyInReal();
+const leaked = GUARDED.filter((f) => {
+  const now = readOr(f);
+  if (f === LIVE_WRITTEN)
+    // live-written file: our entry must be value-identical, and no sandbox path
+    // may appear anywhere in it (a leaked `claude mcp add` always writes the
+    // throwaway HOME into the entry)
+    return entrySnapshot(now) !== REAL_ENTRY_BEFORE[f] || (now || "").includes(HOME);
+  return now !== REAL_SNAPSHOT[f];
+});
 check(
-  "SAFETY: our entry was never written into a real config",
+  "SAFETY: real configs untouched by this run",
   leaked.length === 0,
-  leaked.join(", ") || "clean"
-);
-const sizesNow = GUARDED.map((f) => `${f}:${(readOr(f) || "").length}`).join("|");
-check(
-  "SAFETY: real config sizes unchanged",
-  sizesNow === REAL_BEFORE,
-  sizesNow === REAL_BEFORE ? "unchanged" : "a real config grew or shrank — investigate before shipping"
+  leaked.length ? `${leaked.join(", ")} — investigate before shipping` : "clean"
 );
 
 fs.rmSync(HOME, { recursive: true, force: true });
