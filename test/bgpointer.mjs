@@ -120,7 +120,9 @@ if (pad) {
   check(
     "拖拽也走后台通道，不借焦点",
     drag.method === "event_record" && drag.activated === false,
-    JSON.stringify(drag).slice(0, 180)
+    // 自检的答案一起带上：这条红是"产品走错了路"还是"这台机器上这条路本来就不可用"，
+    // 分辨点只有它，而点击那条是靠它来决定跳过的。缺了它，现场无法归因。
+    `通道=${health.backgroundPointer} ${JSON.stringify(drag).slice(0, 180)}`
   );
   check(
     "拖拽真的落进了应用（自绘板报出了终点坐标）",
@@ -135,7 +137,7 @@ const scroll = await c
 check(
   "滚轮不借焦点（走 AX 滚动条或事件记录，就是不走微激活）",
   scroll.method !== "hid_activated",
-  JSON.stringify(scroll).slice(0, 180)
+  `通道=${health.backgroundPointer} ${JSON.stringify(scroll).slice(0, 180)}`
 );
 check(
   "整段鼠标操作下来，用户的前台一次都没被动过",

@@ -673,13 +673,15 @@ final class RefRegistry {
   /// growing a second copy inside cmdClick.
   func lookup(_ ref: String) throws -> (AXUIElement, pid_t)? {
     guard let el = map[ref], let pid = pidOf[ref] else { return nil }
-    guard let running = NSRunningApplication(processIdentifier: pid) else {
+    if processIsGone(pid) {
       throw HelperError(
         "app_gone: \(ref) belonged to pid \(pid), which is no longer running. Reopen the app "
           + "(desktop_app {op:\"open\"}) and query again — every ref from that process is void.")
     }
+    // pid 复用检查要靠进程表拿 bundle id。查不到时**不能**顺势判成"应用没了"——上面
+    // 那句已经问过内核了；这里查不到只意味着这一刻答不出复用与否，那就不答。
     if let was = appIdentity[pid], !was.isEmpty,
-      let now = running.bundleIdentifier, now != was
+      let now = workspaceApp(pid)?.bundleIdentifier, now != was
     {
       throw HelperError(
         "app_gone: \(ref) was issued for \(was) at pid \(pid), and that pid now belongs to "
@@ -695,6 +697,42 @@ final class RefRegistry {
     try enforceBoundaries(pid: pid, element: el)
     return (el, pid)
   }
+}
+
+/// 让进程表"查不到" —— 应用启停密集时它本来就会这样。
+///
+/// 触发条件是**复现过的**（见 processIsGone 上的实测），但要在跑测里撞上它，得持续
+/// 制造几十秒的应用启停风暴才等到一次，太慢也太靠运气。这条缝把那一刻变成确定的，
+/// 好让"进程表失手时，活着的应用不掉锁、ref 也不报 app_gone"成为一条跑得起来的断言。
+/// 和别的缝同规矩：只认 env 变量，任何 MCP 命令都设不了，并在 health.testSeams 里报
+/// 出来，带缝的一跑不会被当成真的。
+let TEST_SEAM_WORKSPACE_BLIND: Bool = {
+  let v = ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_WORKSPACE_BLIND"] ?? ""
+  return !v.isEmpty
+}()
+
+/// 凡是拿进程表回答"这个进程还在吗"的地方，都从这里走。
+func workspaceApp(_ pid: pid_t) -> NSRunningApplication? {
+  if TEST_SEAM_WORKSPACE_BLIND { return nil }
+  return NSRunningApplication(processIdentifier: pid)
+}
+
+/// 这个进程是不是真的没了 —— 问内核，不问 NSWorkspace。
+///
+/// `NSRunningApplication(processIdentifier:)` 读的是 NSWorkspace 那份**通知驱动的**
+/// 进程表。应用启停密集时它会对一个活得好好的进程返回 nil：实测一个全程存活的
+/// fixture 在启停风暴里被问 1436 次，23 次查不到（isTerminated 一次都没为真，失手的
+/// 是查表本身），而同一时刻 kill(pid,0) 每次都说进程在。
+///
+/// 把那个 nil 读成"应用没了"，两处会当场出事，都已实测：托管锁被 reaper 摘掉——
+/// 遮罩和「接管」按钮一起消失、键盘阻断解除、agent 收不到任何说法，而且**再也不会
+/// 回来**（320 次检查里 295 次锁是空的）；以及 ref 查找报 app_gone，一句"这个应用
+/// 已经不在运行"送给一个就在屏幕上的窗口。
+///
+/// 注意 EPERM：那是进程在、只是不归我们管，同样不叫"没了"。
+func processIsGone(_ pid: pid_t) -> Bool {
+  if kill(pid, 0) == 0 { return false }
+  return errno != EPERM
 }
 
 let refs = RefRegistry()
@@ -1027,7 +1065,8 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
     // is read: a run with one active must never be mistaken for production
     // behaviour (each affected result also marks itself, e.g. seamsBlocked.why).
     "testSeams": (TEST_SEAM_NO_TIER1 ? ["seam_no_tier1"] : [])
-      + (TEST_SEAM_SESSION.map { ["seam_session=\($0)"] } ?? []),
+      + (TEST_SEAM_SESSION.map { ["seam_session=\($0)"] } ?? [])
+      + (TEST_SEAM_WORKSPACE_BLIND ? ["seam_workspace_blind"] : []),
   ]
   // The session the AX tree lives in. Reported ALWAYS, not only when it is bad:
   // this is the field a caller polls to decide whether an empty read means
@@ -4491,7 +4530,10 @@ func axObserverCallback(
     DispatchQueue.main.async {
       guard let l = overlays.locks[pid] else { return }
       overlays.retarget(l)
-      if l.windowEl == nil { overlays.unlock(pid) }
+      if l.windowEl == nil {
+        noteLockDrop(pid, "windowGone")
+        overlays.unlock(pid)
+      }
     }
     return
   }
@@ -4575,7 +4617,12 @@ final class OverlayManager: NSObject {
     // Polling liveness on a timer that is already running costs nothing and makes
     // "the lock outlives the app" impossible — an orphaned overlay with a live
     // keyboard tap is the failure mode worth spending a poll on.
-    for pid in locks.keys where NSRunningApplication(processIdentifier: pid)?.isTerminated ?? true {
+    // 判据是"内核说这个 pid 没了"，或者"进程表说它已终止"——而不是"进程表这一刻
+    // 查不到它"。后者在应用启停密集时会对活着的进程为真，见 processIsGone。
+    for pid in locks.keys
+    where processIsGone(pid) || (workspaceApp(pid)?.isTerminated ?? false)
+    {
+      noteLockDrop(pid, "reaper")
       unlock(pid)
     }
     for (_, l) in locks {
@@ -4632,7 +4679,10 @@ final class OverlayManager: NSObject {
 
   @objc func appTerminated(_ n: Notification) {
     let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-    if let pid = app?.processIdentifier, locks[pid] != nil { unlock(pid) }
+    if let pid = app?.processIdentifier, locks[pid] != nil {
+      noteLockDrop(pid, "terminatedNote")
+      unlock(pid)
+    }
   }
 
   // ---- public API (always called on the main thread via onMain) ----
@@ -5176,6 +5226,16 @@ final class OverlayManager: NSObject {
 }
 
 let overlays = OverlayManager()
+
+/// 不是 agent 自己 release 的掉锁，留一行。托管消失是无声的——遮罩、「接管」按钮和
+/// 键盘阻断一起没了，status 里那条记录也跟着不见，没有任何东西说过它发生。这一行
+/// 是本轮那个 bug 唯一能被抓住的把手，留着它比留一条断言便宜。
+func noteLockDrop(_ pid: pid_t, _ why: String) {
+  FileHandle.standardError.write(
+    "axd: lock dropped pid=\(pid) why=\(why) pidAlive=\(kill(pid, 0) == 0)\n"
+      .data(using: .utf8)!)
+}
+
 
 // Tap callback: top-level C function (references the `overlays` singleton, no
 // captured context). Fast path only — no AX calls, which would deadlock the tap.

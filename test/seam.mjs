@@ -367,7 +367,13 @@ if (!(await waitMachineIdle())) {
     "结果标明这次动了什么（reach: move_window + containers 里 seam: move_window）",
     reached.reach === "move_window" &&
       (reached.containers || []).some((x) => x.seam === "move_window"),
-    JSON.stringify({ reach: reached.reach, containers: reached.containers })
+    // 两个字段都缺时 JSON.stringify 会把它们丢掉、打印成 {}，看起来像"结果是空的"。
+    // 把实际有哪些键也带上，才分得清是没报告还是报告错了。
+    JSON.stringify({
+      reach: reached.reach ?? null,
+      containers: reached.containers ?? null,
+      keys: Object.keys(reached),
+    })
   );
   check(
     "前台应用没有因为挪窗口而改变",

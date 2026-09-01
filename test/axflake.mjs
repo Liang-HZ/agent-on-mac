@@ -246,6 +246,59 @@ check(
 );
 control.kill("SIGKILL");
 
+// ---------------------------------------------------------------------------
+// 5. 进程表失手：触发条件已复现，缝只是让它变成确定的
+// ---------------------------------------------------------------------------
+// `NSRunningApplication(processIdentifier:)` 读的是 NSWorkspace 那份通知驱动的进程
+// 表。应用启停密集时，它会对一个**活得好好的**进程返回 nil —— 实测：一个全程存活的
+// fixture 在启停风暴里被问 1436 次，23 次查不到（isTerminated 一次都没为真，失手的是
+// 查表本身），同一时刻 kill(pid,0) 每次都说进程在。
+//
+// 那个 nil 曾被读成"应用没了"，两个后果都在同一场风暴里量到过：托管锁被摘掉（一次
+// 之后就再也不回来，320 次检查里 295 次锁是空的），以及 ref 查找报 app_gone —— 一句
+// "这个应用已经不在运行"送给一个就在屏幕上的窗口。跑测里的样子是几条换着套件出现
+// 的红，查了很久。
+//
+// 撞上真触发器要几十秒风暴等一次，进不了套件；这条缝把那一刻变成确定的。
+const blind = startClient({ AGENT_ON_MAC_TEST_SEAM_WORKSPACE_BLIND: "1" });
+await blind.rpc("initialize", { protocolVersion: "2024-11-05" });
+const blindHealth = await blind.tool("desktop_app", { op: "status" });
+check(
+  "进程表失手（测试缝）：health 标出缝开着，这一跑不会被当成真的",
+  (blindHealth.testSeams || []).some((x) => /seam_workspace_blind/.test(x)),
+  JSON.stringify(blindHealth.testSeams)
+);
+const blindFixture = launch(FIXTURE, []);
+await sleep(1800);
+await blind.tool("desktop_session", { op: "hold", app: "aom-fixture", keyboard: true });
+const blindRef = (await blind.tool("desktop_query", { app: "aom-fixture", scope: "app", max: 5 }))
+  .nodes?.[0]?.ref;
+await sleep(2000); // reaper 每 0.4s 跑一次，这里给它五次机会
+const stillLocked = await blind.tool("desktop_session", { op: "status" });
+check(
+  "进程表失手时，活着的应用不掉锁（掉了就是遮罩和键盘阻断一起无声消失）",
+  (stillLocked.locks || []).length === 1,
+  JSON.stringify(stillLocked.locks)
+);
+const blindLook = await blind
+  .toolErr("desktop_do", { ref: blindRef, op: "read" });
+check(
+  "进程表失手时，ref 不会被判成 app_gone（应用就在屏幕上）",
+  !/app_gone/.test(blindLook.error || ""),
+  (blindLook.error || "ok").slice(0, 160)
+);
+// 反向那一半，必须同样成立：应用真的没了，锁就得摘掉。少了这条，"别摘锁"可以
+// 用"永远不摘"来满足，而孤儿遮罩配一个还活着的键盘拦截比原来的毛病更糟。
+blindFixture.kill("SIGKILL");
+await sleep(2000);
+const afterExit = await blind.tool("desktop_session", { op: "status" });
+check(
+  "应用真的退出时，锁照样被摘掉（缝只蒙住进程表，没蒙住内核）",
+  (afterExit.locks || []).length === 0,
+  JSON.stringify(afterExit.locks)
+);
+blind.kill();
+
 killAll();
 c.kill();
 console.log(failures() ? `\n${failures()} FAILED` : "\nall green");
