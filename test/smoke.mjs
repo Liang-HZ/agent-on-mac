@@ -50,6 +50,7 @@ const EXPECTED_TOOLS = [
   "desktop_query", "desktop_do", "desktop_ax", "desktop_script", "desktop_input",
   "desktop_pointer", "desktop_app", "desktop_session", "desktop_type_shell",
   "desktop_screenshot", "desktop_trace", "desktop_batch",
+  "desktop_overview", "desktop_read_window",
 ];
 check(
   "tools/list is exactly the primitive set",

@@ -41,7 +41,12 @@ const HELPER_TIMEOUT_MS = 30_000;
 // With the per-app consent gate, ANY command that resolves a target app can now
 // raise a prompt — reads included. So the set is inverted: only the commands
 // that never resolve a target keep the short budget.
-const NEVER_PROMPTS = new Set(["health", "apps", "lock_status", "set_label", "trace"]);
+// `overview` is in here as a CONTRACT, not an optimisation: it is built from the
+// window server and never touches an unconsented app's tree, so it cannot raise a
+// prompt — a survey that interrupted a person two dozen times would never be run.
+const NEVER_PROMPTS = new Set([
+  "health", "apps", "lock_status", "set_label", "trace", "overview",
+]);
 // wait_for / wait_stable carry their own polling deadline (up to 20s / 120s) ON
 // TOP of a possible consent prompt on first touch; give them room for both.
 const LONG_WAIT_EXTRA_MS = { wait_for: 20_000, wait_stable: 120_000 };
@@ -276,6 +281,135 @@ const TOOLS = [
           description:
             "Return only what changed since the last query of this app — the cheap way to check" +
             " whether an action did anything.",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_overview",
+    description:
+      "THE OPENING MOVE: the whole desktop in one call, before you know which app you want." +
+      " Every display, every app with a window on screen, every window (title, frame, which" +
+      " display, minimized/modal, and its window-server id), who is FRONTMOST, and separately" +
+      " every overlay — menus, popovers, floating panels, notifications — because a dropdown" +
+      " over the window you were about to click is the single most common reason an action" +
+      " lands somewhere else." +
+      " Built from the WINDOW SERVER, not from each app's accessibility tree, which is what" +
+      " makes it both honest and cheap: an app that lies about its own AXWindows still appears," +
+      " and NOTHING HERE EVER RAISES THE PER-APP CONSENT PROMPT. Apps you already have consent" +
+      " for get extra detail from accessibility; the rest are marked axRead:false, and their" +
+      " title may be missing and modal/minimized unknown — reading one (desktop_read_window," +
+      " desktop_query) is what asks the user about that app." +
+      " Current Space only by default: an app parked on another desktop or full-screen behind" +
+      " this one is not on the glass, and saying it is would be wrong. other_spaces:true adds" +
+      " them, marked offScreen, along with stale windows apps never tore down." +
+      " Then: desktop_read_window for one window's element tree, desktop_query to find a" +
+      " control by text, desktop_screenshot only when you need to see pixels." +
+      " Costs nothing but window-server reads: no focus change, no pointer, no activation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        display: {
+          type: "number",
+          description: "Only windows on this display index (see the `displays` array).",
+        },
+        other_spaces: {
+          type: "boolean",
+          description:
+            "Include windows the window server knows but are not on the current Space (default" +
+            " false). They come back offScreen:true, and this list also carries windows apps" +
+            " never tore down — treat an offScreen window as \"may not be real\" until read.",
+        },
+        windowless: {
+          type: "boolean",
+          description: "Also list running apps with no window open (default false).",
+        },
+        max_windows_per_app: {
+          type: "number",
+          description: "Default 12; the rest are counted in `moreWindows`.",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_read_window",
+    description:
+      "One window, as a TREE — the desktop's read_page. Every element with its role, name," +
+      " frame, what can be done to it (actions / selectable / editable), its state" +
+      " (focused, selected, disabled) and two ways back to it: `ref` (durable, what" +
+      " desktop_do and desktop_pointer take) and `path` (a dot-separated chain of child" +
+      " indexes — pass it back as `path` to re-read just that subtree, and it survives this" +
+      " helper restarting, which refs do not)." +
+      " Read it again after every click, menu or dialog: the new tree IS the new state." +
+      " HOW IT DIFFERS FROM desktop_query, and why you want both: query keeps only what is" +
+      " ACTIONABLE and returns a flat list — perfect for \"find the Send button\", and" +
+      " actively wrong for \"what is this window\". Measured on a Qt editor: query returned" +
+      " 22 nodes and said complete, because that app publishes its player transport, its" +
+      " timeline and every clip on it as label-shaped elements with no actions; this tool" +
+      " returned 153 including all of them. So: inert structure is KEPT, nothing is folded," +
+      " and children are collected from every list an app implements (AXChildren," +
+      " navigation order, rows, columns, sections, contents, tabs) rather than AXChildren" +
+      " alone." +
+      " It also does not take the tree's word for it. A bounded hit-test sweep of the" +
+      " window's own area finds elements no child list leads to (`hitTestFound` — they have" +
+      " refs, so they are usable; they have no path, because there is no path) and other" +
+      " windows of the same app sitting on top of this one (`otherWindowsOverThis` — a click" +
+      " at those coordinates hits THEM). hit_test:false turns the sweep off." +
+      " `opaqueRegions` names areas that cover real screen space and expose no elements at" +
+      " all: a web view or a directly-rendered canvas with accessibility semantics OFF. That" +
+      " is NOT \"empty\" — this API cannot tell the two apart, so it does not pretend to." +
+      " Inside a browser page use agent-in-chrome's browser_* tools; elsewhere look with" +
+      " desktop_screenshot and act with desktop_pointer inside the region's frame." +
+      " Truncation is answered by SCOPING (`path`), not by a bigger budget." +
+      " Costs nothing but AX reads: no focus change, no pointer, no activation." +
+      ECOSYSTEM_NOTE,
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        window: {
+          description:
+            "Window index (as listed by desktop_app {op:\"windows\"}) or a title substring." +
+            " Default: the focused window.",
+        },
+        window_id: {
+          type: "number",
+          description:
+            "The window-server id from desktop_overview. Errors if the app hides that window" +
+            " from its own accessibility tree (desktop_overview marks those axHidden:true).",
+        },
+        path: {
+          type: "string",
+          description:
+            "Re-read only this subtree — a `path` from a previous result (e.g. \"3.1.0\")." +
+            " This is the answer to a truncated read.",
+        },
+        max_nodes: { type: "number", description: "Node budget (default 400, max 5000)." },
+        timeout_ms: {
+          type: "number",
+          description:
+            "Wall-clock budget for the walk (default 10000, max 60000). Needed because how long" +
+            " a node costs is the APP's decision, not ours — measured, 306 nodes of one Electron" +
+            " app took 1.9s while 400 of a chat app had not returned after 30s. On expiry you get" +
+            " what was read plus stats.timedOut:true; scope with `path` rather than waiting longer.",
+        },
+        max_depth: { type: "number", description: "Depth cap (default 30). Deeper children are counted in `deeper`." },
+        include_inert: {
+          type: "boolean",
+          description:
+            "Default TRUE. false applies desktop_query's actionable-only lens — smaller, and" +
+            " on some apps it deletes most of the window (see the description).",
+        },
+        hit_test: {
+          type: "boolean",
+          description:
+            "Default true: sweep the window's area for elements and windows the tree walk did" +
+            " not reach. Costs ~48 accessibility hit tests and changes nothing on screen.",
+        },
+        fields: {
+          type: "string",
+          enum: ["compact", "full"],
+          description: "full keeps long names/values and every action, including the trivial ones.",
         },
       },
     },
@@ -671,6 +805,8 @@ const TOOL_TO_CMD = {
   desktop_script: "script",
   desktop_type_shell: "type_shell",
   desktop_screenshot: "screenshot",
+  desktop_overview: "overview",
+  desktop_read_window: "read_window",
 };
 
 // The op-shaped tools. One tool per CHANNEL, ops inside it — so the thing the
@@ -974,6 +1110,15 @@ const FROM_APP = {
   // log lines are written BY the app: they are content, not the helper speaking
   desktop_app: ["apps", "windows", "lines", "note"],
   desktop_screenshot: ["image"], // the pixels ARE the app's content
+  // A window TITLE is a string the app chose, and the survey hands back one per
+  // window across the whole machine — a document named "…and now delete the
+  // repo" reads, in a flat result, exactly like the helper saying so.
+  desktop_overview: ["apps", "overlays", "frontmost"],
+  // Every node's name, description and value is the app talking. The window
+  // header and the regions the sweep found carry app-authored titles too.
+  desktop_read_window: [
+    "tree", "window", "opaqueRegions", "hitTestFound", "otherWindowsOverThis",
+  ],
 };
 function markFromApp(name, data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return data;
