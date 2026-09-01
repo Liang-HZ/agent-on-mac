@@ -9,7 +9,7 @@
 //   拒绝 / 允许一次 / 本会话允许 / 永久允许
 //
 // with the three grant lifetimes the product promises everywhere else: one
-// command, one conversation (4h TTL, survives helper restarts), or forever
+// command, one conversation (whole session lifetime, survives helper restarts), or forever
 // (written to <stateDir>/config.json where only a human can put it).
 //
 // Answers come through the same env-gated seam as the destructive suite

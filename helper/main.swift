@@ -4534,16 +4534,19 @@ func destructiveAppKey(_ pid: pid_t) -> String {
   return "pid\(pid)"
 }
 
-/// How long a 本会话允许 grant (and an "allow" conversation mode) stays good.
+/// How long a persisted 本会话允许 file (and an "allow" conversation mode) stays
+/// restorable after the helper exits.
 ///
-/// Four hours. The user granting it is answering about the task they are watching
-/// right now — "clean up these 50 files", not "this app is fine forever". A
-/// conversation still open four hours later is a different sitting, quite possibly
-/// with nobody in front of it, and a grant that outlives the person who gave it is
-/// the thing this feature exists to prevent. Long enough that no real task is
-/// interrupted twice; short enough that a forgotten window does not carry consent
-/// into tomorrow. A "deny" mode is deliberately NOT expired — see restoreDestructive.
-let DESTRUCTIVE_GRANT_TTL: TimeInterval = 4 * 3600
+/// 本会话允许 means the SESSION: while the conversation that granted it is alive,
+/// the grant holds — no wall-clock expiry (see destructiveGranted). Time enters
+/// only when the helper dies and a successor restores the file: the session id
+/// can be inherited by a later sitting (mcp/session-id.mjs, fingerprint
+/// inheritance), so an orphaned grant file must not resurrect consent long after
+/// the sitting ended. Seven days matches the sid layer's own claim-staleness
+/// horizon — both bounds answer the same question: how long "the same session"
+/// can plausibly still be the same session.
+/// A "deny" mode is deliberately NOT expired — see restoreDestructive.
+let DESTRUCTIVE_GRANT_TTL: TimeInterval = 7 * 24 * 3600
 
 /// 60 seconds, then the answer is 拒绝. Nobody was there, and absence is not
 /// consent — least of all for something that cannot be undone. Env-overridable as
@@ -5480,12 +5483,10 @@ final class SharedState {
   func destructiveGranted(_ key: String) -> Bool {
     policyLock.lock()
     defer { policyLock.unlock() }
-    guard let at = destructiveGrants[key] else { return false }
-    if Date().timeIntervalSince(at) > DESTRUCTIVE_GRANT_TTL {
-      destructiveGrants.removeValue(forKey: key)
-      return false
-    }
-    return true
+    // 本会话允许 = for the session's lifetime. The helper holding the grant in
+    // memory IS the session being alive; no wall-clock check belongs here. The
+    // staleness bound applies only when restoring a file after a restart.
+    return destructiveGrants[key] != nil
   }
 
   /// Consent grants ride the same store, TTL, persistence and restore as the
