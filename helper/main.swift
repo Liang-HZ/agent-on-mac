@@ -550,7 +550,10 @@ func visibleRect(_ el: AXUIElement) -> CGRect? {
 
 /// AXUIElement wrapped for dictionary use — CFEqual/CFHash are the identity the
 /// accessibility API itself uses.
-private struct ElementKey: Hashable {
+/// File-internal rather than `private` because read_window's walk also needs an
+/// identity for AXUIElement — deduplicating the union of child lists, and telling
+/// "the hit test found something new" from "it found a node I already have".
+struct ElementKey: Hashable {
   let el: AXUIElement
   static func == (a: ElementKey, b: ElementKey) -> Bool { CFEqual(a.el, b.el) }
   func hash(into h: inout Hasher) { h.combine(CFHash(el)) }
@@ -736,7 +739,8 @@ var currentParams: [String: Any] = [:]
 /// person deciding whether to interrupt.
 func actionVerb(_ cmd: String) -> String? {
   switch cmd {
-  case "read", "query", "ax", "find", "wait_for", "wait_stable", "windows", "menu", "screenshot":
+  case "read", "query", "ax", "find", "wait_for", "wait_stable", "windows", "menu", "screenshot",
+    "read_window":
     return "查看"
   case "do": return "操作"
   case "click", "click_at": return "点击"
@@ -7360,6 +7364,883 @@ func cmdLockStatus(_ params: [String: Any]) -> [String: Any] {
   ]
 }
 
+// MARK: - overview: the whole desktop in one look
+//
+// Everything above answers "what is in THIS app". Nothing answered the question
+// an agent actually opens with — what is on the screen right now, whose window is
+// in front, is there a dialog waiting for someone. Without it the opening move is
+// a screenshot, and a screenshot cannot be acted on: it has no refs, no pids and
+// no window identity, so the next call is a guess about which app to read.
+//
+// THIS COMMAND NEVER PROMPTS, and that is a design constraint, not an accident.
+// Reading a window's contents goes through the per-app consent gate (§app
+// consent); a survey across two dozen apps would therefore raise two dozen
+// prompts before the agent has learned anything — the exact "prompt during
+// ordinary work" failure the vocabulary is tuned to avoid. So the survey is built
+// from sources that are NOT the app's accessibility tree:
+//
+//   window server   CGWindowList — owner pid, layer, bounds, on-screen, title.
+//                   Titles come from the Screen Recording grant this helper
+//                   already holds for desktop_screenshot.
+//   NSWorkspace     identity and who is frontmost (cmdApps' source).
+//
+// Accessibility is consulted for exactly the apps whose consent is ALREADY
+// granted (or allowed by policy) — free extra truth for apps the agent is already
+// working in, and silence for the rest. Which apps got it is reported per app, so
+// "no title" never has to be guessed at.
+
+/// A display, in the AX/window-server coordinate space (origin top-left of the
+/// zero screen) — the same space every frame in this helper is quoted in.
+struct DisplayInfo {
+  let index: Int
+  let id: Int
+  let name: String
+  let frame: CGRect
+  let visible: CGRect
+  let main: Bool
+  let scale: Double
+}
+
+func displaysAX() -> [DisplayInfo] {
+  let screens = NSScreen.screens
+  let zero = screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
+  let H = zero?.frame.height ?? 0
+  let mainScreen = NSScreen.main
+  func flip(_ r: CGRect) -> CGRect {
+    CGRect(x: r.minX, y: H - r.maxY, width: r.width, height: r.height)
+  }
+  return screens.enumerated().map { (i, s) in
+    DisplayInfo(
+      index: i,
+      id: (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0,
+      name: s.localizedName,
+      frame: flip(s.frame),
+      visible: flip(s.visibleFrame),
+      main: mainScreen.map { $0 === s } ?? false,
+      scale: Double(s.backingScaleFactor))
+  }
+}
+
+/// Which display a rect mostly lives on. Overlap area, not the origin: a window
+/// straddling two screens belongs to the one showing more of it, and a window
+/// whose origin is off-screen still belongs somewhere.
+func displayIndexFor(_ r: CGRect, _ ds: [DisplayInfo]) -> Int? {
+  var best: (i: Int, area: CGFloat)? = nil
+  for d in ds {
+    let hit = r.intersection(d.frame)
+    if hit.isEmpty { continue }
+    let a = hit.width * hit.height
+    if best == nil || a > best!.area { best = (d.index, a) }
+  }
+  return best?.i
+}
+
+/// One window as the window server sees it. This is the only enumeration that is
+/// not filtered by the app's own accessibility implementation, which is why the
+/// survey is built on it: an app whose AXWindows lies (§7) still shows up here.
+struct WSWindow {
+  let id: CGWindowID
+  let pid: pid_t
+  let owner: String
+  let title: String
+  let layer: Int
+  let frame: CGRect
+  let onScreen: Bool
+}
+
+/// Window levels asked of the system rather than hard-coded — the numbers are
+/// stable in practice but they are the window server's to define, and a wrong
+/// constant here would silently reclassify every menu as an ordinary window.
+let LEVEL_FLOATING = Int(CGWindowLevelForKey(.floatingWindow))
+let LEVEL_POPUP = Int(CGWindowLevelForKey(.popUpMenuWindow))
+let LEVEL_STATUS = Int(CGWindowLevelForKey(.statusWindow))
+
+func windowServerWindows(includeOtherSpaces: Bool) -> [WSWindow] {
+  var onScreenIDs = Set<CGWindowID>()
+  var out: [WSWindow] = []
+  var seen = Set<CGWindowID>()
+  func collect(_ option: CGWindowListOption, onScreen: Bool) {
+    guard let infos = CGWindowListCopyWindowInfo(option, kCGNullWindowID) as? [[String: Any]]
+    else { return }
+    for w in infos {
+      guard let num = w[kCGWindowNumber as String] as? Int,
+        let pid = w[kCGWindowOwnerPID as String] as? Int,
+        let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+      else { continue }
+      let wid = CGWindowID(num)
+      if onScreen { onScreenIDs.insert(wid) }
+      if seen.contains(wid) { continue }
+      // Fully transparent and pinpoint windows are plumbing — same rule appWindows
+      // uses for aiming clicks, for the same reason: nobody is looking at them.
+      if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+      let rect = CGRect(
+        x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+      guard rect.width >= 2, rect.height >= 2 else { continue }
+      seen.insert(wid)
+      out.append(
+        WSWindow(
+          id: wid, pid: pid_t(pid), owner: (w[kCGWindowOwnerName as String] as? String) ?? "",
+          title: (w[kCGWindowName as String] as? String) ?? "",
+          layer: (w[kCGWindowLayer as String] as? Int) ?? 0, frame: rect,
+          onScreen: onScreenIDs.contains(wid)))
+    }
+  }
+  collect(.optionOnScreenOnly, onScreen: true)
+  // `.optionAll` is the ONLY way to see an app parked on another Space — and it
+  // also carries windows an app never tore down (measured: 22-24 stale ones for
+  // WeChat). So it is opt-in, and everything it adds is marked onScreen:false,
+  // never mixed in as if it were on the glass.
+  if includeOtherSpaces { collect(.optionAll, onScreen: false) }
+  return out
+}
+
+/// Has this app's consent already been answered, WITHOUT asking anybody?
+/// Deliberately not a call into guardAppConsent: that function's job is to put the
+/// question to a person, and the survey's whole contract is that it never does.
+func appConsentAlreadyGranted(_ pid: pid_t) -> Bool {
+  let policy = configAppConsent()
+  if policy.mode == "off" { return true }
+  let app = NSRunningApplication(processIdentifier: pid)
+  let bid = (app?.bundleIdentifier ?? "").lowercased()
+  let nm = (app?.localizedName ?? "").lowercased()
+  let matches = { (e: String) in !e.isEmpty && (e == bid || e == nm) }
+  if policy.deny.contains(where: matches) { return false }
+  if policy.allow.contains(where: matches) { return true }
+  return shared.consentGranted(destructiveAppKey(pid))
+}
+
+/// What a window at this level IS, in words an agent can branch on. Layer is the
+/// window server's own answer to "what kind of surface is this", and it is the
+/// only one available without reading into the app.
+func overlayKind(owner: String, layer: Int) -> String? {
+  if owner == "Notification Center" { return "notification" }
+  if layer >= LEVEL_POPUP { return "menu" }
+  if layer >= LEVEL_STATUS { return "statusitem" }
+  if layer >= LEVEL_FLOATING { return "floating" }
+  return nil
+}
+
+/// Owners whose "windows" are the desktop itself. Listing them would put the
+/// wallpaper and the Dock's backing store in every survey.
+let DESKTOP_CHROME_OWNERS: Set<String> = [
+  "Window Server", "Wallpaper", "Dock", "Spotlight", "loginwindow",
+]
+
+func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
+  let includeOtherSpaces = (params["other_spaces"] as? Bool) ?? false
+  let includeWindowless = (params["windowless"] as? Bool) ?? false
+  let maxPerApp = min((params["max_windows_per_app"] as? Int) ?? 12, 200)
+  let displays = displaysAX()
+  let onlyDisplay = params["display"] as? Int
+
+  let ws = windowServerWindows(includeOtherSpaces: includeOtherSpaces)
+  let running = runningApps()
+  var byPid: [pid_t: NSRunningApplication] = [:]
+  for a in running { byPid[a.processIdentifier] = a }
+
+  // ---- overlays first: they are the reason a survey exists at all ----
+  var overlays: [[String: Any]] = []
+  var statusItems = 0
+  for w in ws where w.layer > 0 || w.owner == "Notification Center" {
+    guard let kind = overlayKind(owner: w.owner, layer: w.layer) else { continue }
+    if kind == "statusitem" {
+      statusItems += 1
+      continue
+    }
+    if DESKTOP_CHROME_OWNERS.contains(w.owner) { continue }
+    if !w.onScreen && !includeOtherSpaces { continue }
+    var d: [String: Any] = [
+      "kind": kind, "app": w.owner, "pid": Int(w.pid),
+      "frame": [Int(w.frame.minX), Int(w.frame.minY), Int(w.frame.width), Int(w.frame.height)],
+    ]
+    if !w.title.isEmpty { d["title"] = w.title }
+    if let di = displayIndexFor(w.frame, displays) { d["display"] = di }
+    if onlyDisplay == nil || (d["display"] as? Int) == onlyDisplay { overlays.append(d) }
+  }
+
+  // ---- ordinary windows, grouped by app ----
+  var windowsByPid: [pid_t: [WSWindow]] = [:]
+  // Level 0 exactly. Below it are the desktop, the wallpaper and the icon layer —
+  // real windows to the window server, and not what anyone means by "a window".
+  for w in ws where w.layer == 0 {
+    if DESKTOP_CHROME_OWNERS.contains(w.owner) { continue }
+    windowsByPid[w.pid, default: []].append(w)
+  }
+
+  let front = frontmostApp()
+  var apps: [[String: Any]] = []
+  var axReadCount = 0
+  var consentPending = 0
+
+  // Every app the window server knows a window for, plus every ordinary app —
+  // union, because either list alone lies in a direction that matters: an app can
+  // own a window under a pid NSWorkspace calls accessory, and an app can be
+  // running with nothing open.
+  var pids = Set(windowsByPid.keys)
+  for a in running where a.activationPolicy == .regular { pids.insert(a.processIdentifier) }
+
+  // The app in front is never omitted, whatever the window server says about it.
+  // A survey whose `frontmost` names an app that does not appear in `apps` reads
+  // as a bug in the survey; the real situation — full-screen on another Space, so
+  // none of its windows are on this one — is a fact worth stating out loud.
+  let frontPid = front?.processIdentifier
+  if let f = frontPid { pids.insert(f) }
+
+  for pid in pids {
+    let app = byPid[pid]
+    let isFront = pid == frontPid
+    // Accessory processes with no window of their own are menu-bar plumbing.
+    if app == nil && windowsByPid[pid] == nil && !isFront { continue }
+    var wins = windowsByPid[pid] ?? []
+
+    // AX enrichment, only where it costs nobody an interruption.
+    var axByID: [CGWindowID: AXUIElement] = [:]
+    var axExtra: [AXUIElement] = []
+    var focusedID: CGWindowID? = nil
+    let mayRead = AXIsProcessTrusted() && appConsentAlreadyGranted(pid)
+    if mayRead && (!wins.isEmpty || includeWindowless || isFront) {
+      axReadCount += 1
+      let axApp = AXUIElementCreateApplication(pid)
+      AXUIElementSetMessagingTimeout(axApp, 0.8)
+      for w in allAXWindows(axApp) {
+        if let wid = axWindowID(w) { axByID[wid] = w } else { axExtra.append(w) }
+      }
+      if let f = axAttr(axApp, kAXFocusedWindowAttribute as String) {
+        focusedID = axWindowID(f as! AXUIElement)
+      }
+    } else if !wins.isEmpty {
+      consentPending += 1
+    }
+
+    // A window AX knows about but the window server did not list (another Space,
+    // and `other_spaces` off) still belongs in the answer — it is the app's own
+    // account of itself. Including the ones with no window id at all: an app that
+    // answers AXFocusedWindow with something _AXUIElementGetWindow cannot number
+    // is still telling us a window is there, and dropping it for want of an id
+    // would be the same omission this survey exists to catch.
+    // Windows the app describes but _AXUIElementGetWindow cannot number get a
+    // local placeholder id so the rest of this loop can look them up; the
+    // placeholder is stripped from the output, because an id the caller cannot
+    // pass to anything is worse than no id.
+    var synthetic = Set<CGWindowID>()
+    var nextSynthetic: CGWindowID = 0xFFFF_0000
+    for el in Array(axByID.values) + axExtra {
+      let wid = axWindowID(el)
+      if let wid = wid, wins.contains(where: { $0.id == wid }) { continue }
+      guard let f = elementFrame(el) else { continue }
+      var id = wid
+      if id == nil {
+        id = nextSynthetic
+        synthetic.insert(nextSynthetic)
+        axByID[nextSynthetic] = el
+        nextSynthetic += 1
+      }
+      wins.append(
+        WSWindow(
+          id: id!, pid: pid, owner: app?.localizedName ?? "",
+          title: axString(el, kAXTitleAttribute as String) ?? "", layer: 0, frame: f,
+          onScreen: false))
+    }
+
+    if wins.isEmpty && !includeWindowless && !isFront { continue }
+
+    var wd: [[String: Any]] = []
+    // Frontmost app's windows first, then bigger before smaller: an agent reading
+    // top-down should meet the window it is most likely to want first.
+    wins.sort { ($0.onScreen ? 1 : 0, $0.frame.width * $0.frame.height)
+      > ($1.onScreen ? 1 : 0, $1.frame.width * $1.frame.height) }
+    var elided = 0
+    for w in wins {
+      let di = displayIndexFor(w.frame, displays)
+      if let want = onlyDisplay, di != want { continue }
+      if wd.count >= maxPerApp {
+        elided += 1
+        continue
+      }
+      var d: [String: Any] = [
+        "frame": [Int(w.frame.minX), Int(w.frame.minY), Int(w.frame.width), Int(w.frame.height)]
+      ]
+      if !synthetic.contains(w.id) { d["id"] = Int(w.id) }
+      var title = w.title
+      let el = axByID[w.id]
+      if let el = el {
+        if title.isEmpty { title = axString(el, kAXTitleAttribute as String) ?? "" }
+        if axBool(el, kAXMinimizedAttribute as String) == true { d["minimized"] = true }
+        if axBool(el, kAXModalAttribute as String) == true { d["modal"] = true }
+        let role = axString(el, kAXRoleAttribute as String) ?? ""
+        if role != (kAXWindowRole as String) { d["role"] = role }
+        if let sub = axString(el, kAXSubroleAttribute as String), sub != "AXStandardWindow" {
+          d["subrole"] = sub
+        }
+        if axBool(el, kAXMainAttribute as String) == true { d["main"] = true }
+        if let f = focusedID, f == w.id { d["focused"] = true }
+      } else if mayRead {
+        // AX was available and still did not admit to this window. That is the §7
+        // failure — say so here rather than let a caller read the omission as
+        // "there is nothing there".
+        d["axHidden"] = true
+      }
+      if !title.isEmpty { d["title"] = title }
+      if let di = di { d["display"] = di }
+      if !w.onScreen { d["offScreen"] = true }
+      wd.append(d)
+    }
+    if wd.isEmpty && !includeWindowless && !isFront { continue }
+
+    var ad: [String: Any] = ["pid": Int(pid), "windows": wd]
+    ad["name"] = app?.localizedName ?? wins.first?.owner ?? "pid \(pid)"
+    if let b = app?.bundleIdentifier { ad["bundleId"] = b }
+    if app?.isActive == true { ad["frontmost"] = true }
+    if app?.activationPolicy == .accessory { ad["accessory"] = true }
+    if elided > 0 { ad["moreWindows"] = elided }
+    if wd.isEmpty && isFront {
+      // Named as frontmost with nothing listed. Say which of the two reasons it
+      // is, because the agent's next move differs: a full-screen app on another
+      // Space is read normally, an app with nothing open has to be opened.
+      ad["noWindowsListed"] =
+        appRealWindows(pid).isEmpty
+        ? "this app has no window at all — the window server has none for it either"
+        : "in front but none of its windows are on a Space listed here (full-screen or another "
+          + "desktop); pass other_spaces:true, or read it directly — desktop_read_window resolves "
+          + "windows through the app's own tree, which is not Space-filtered"
+    }
+    if !mayRead && !wd.isEmpty { ad["axRead"] = false }
+    apps.append(ad)
+  }
+
+  // Frontmost first, then the apps with the most windows. Name breaks ties so two
+  // runs a second apart do not reorder the list — the pid set is a Set, and an
+  // answer an agent has to re-read because it shuffled is a worse answer.
+  apps.sort {
+    let a = (($0["frontmost"] as? Bool) == true ? 1 : 0, ($0["windows"] as? [Any])?.count ?? 0)
+    let b = (($1["frontmost"] as? Bool) == true ? 1 : 0, ($1["windows"] as? [Any])?.count ?? 0)
+    if a != b { return a > b }
+    return (($0["name"] as? String) ?? "") < (($1["name"] as? String) ?? "")
+  }
+
+  var notes: [String] = []
+  if !AXIsProcessTrusted() {
+    notes.append(
+      "accessibility is NOT granted, so every window here is the window server's account only: "
+        + "no titles from the app, no modal/minimized flags, and nothing can be read or clicked "
+        + "until it is granted in System Settings > Privacy & Security > Accessibility.")
+  }
+  if consentPending > 0 {
+    notes.append(
+      "\(consentPending) app(s) carry axRead:false — this survey never raises the per-app consent "
+        + "prompt, so their windows are listed from the window server alone (a title may be "
+        + "missing, and modal/minimized are unknown). Reading one with desktop_read_window or "
+        + "desktop_query is what asks the user about that app.")
+  }
+  if !includeOtherSpaces {
+    notes.append(
+      "current Space only (plus whatever each consented app's own tree admits to). An app parked "
+        + "on another Space or in full-screen behind this one is NOT here: pass "
+        + "other_spaces:true, which also brings in stale windows apps never tore down.")
+  }
+
+  var out: [String: Any] = [
+    "displays": displays.map { d -> [String: Any] in
+      var e: [String: Any] = [
+        "index": d.index, "id": d.id, "name": d.name,
+        "frame": [Int(d.frame.minX), Int(d.frame.minY), Int(d.frame.width), Int(d.frame.height)],
+        "scale": d.scale,
+      ]
+      if d.main { e["main"] = true }
+      return e
+    },
+    "apps": apps,
+    "overlays": overlays,
+    "stats": [
+      "apps": apps.count, "windows": apps.reduce(0) { $0 + (($1["windows"] as? [Any])?.count ?? 0) },
+      "overlays": overlays.count, "menuBarExtras": statusItems, "appsReadThroughAX": axReadCount,
+    ],
+    "notes": notes,
+  ]
+  if let f = front { out["frontmost"] = appInfo(f) }
+  return out
+}
+
+// MARK: - read_window: one window, as a tree
+//
+// desktop_query answers "what can I ACT on here" and answers it as a flat list —
+// the right shape for finding a button, the wrong one for understanding a window
+// you have never seen. Two things it deliberately does are exactly what a first
+// look must not do:
+//
+//   1. It keeps only ACTIONABLE nodes. Measured on 剪映 11.3.0 (Qt), 2026-09-01:
+//      a 1920x1080 editor read as 22 nodes and reported complete:true. The window
+//      really does expose 67 direct children — but Qt's bridge publishes the
+//      player's transport, the timeline root and every clip on it as bare
+//      AXStaticText with no actions and no AXSelected, so the actionable lens
+//      dropped them and the folding turned them into loose text, where the
+//      `max_texts` cap dropped them AGAIN. Nothing was under-enumerated; the
+//      whole timeline was filtered away by policy and then reported as complete.
+//      So: read_window keeps inert structure by default, and folds nothing.
+//   2. It flattens. A flat list cannot say what is inside what, which is the one
+//      question "give me a window I have never seen" is asking.
+//
+// Enumeration is also widened, because AXChildren is not the only child list an
+// app can implement — a table that answers AXRows and an empty AXChildren is a
+// real and common shape. childrenUnion asks all of them; it costs one IPC call
+// per attribute name and it is the difference between a table and an empty box.
+//
+// And when the geometry says a large part of the window is covered by nothing the
+// walk found, the walk is not believed: a bounded hit-test sweep asks the one API
+// that does not go through AXChildren at all. That is how a window an app hides
+// from AXWindows gets seen (measured, same session: 剪映's 用户协议 dialog).
+
+let RW_CHILD_ATTRS: [String] = [
+  kAXChildrenAttribute as String,
+  "AXChildrenInNavigationOrder",
+  kAXVisibleChildrenAttribute as String,
+  kAXRowsAttribute as String,
+  kAXColumnsAttribute as String,
+  "AXSections",
+  kAXContentsAttribute as String,
+  kAXSplittersAttribute as String,
+  kAXTabsAttribute as String,
+]
+
+/// Every child list this element implements, deduplicated, AXChildren order kept
+/// first so the tree still reads in the order the app draws it.
+func childrenUnion(_ el: AXUIElement) -> [AXUIElement] {
+  var out: [AXUIElement] = []
+  var seen = Set<ElementKey>()
+  for name in RW_CHILD_ATTRS {
+    guard let v = axAttr(el, name), let kids = v as? [AXUIElement] else { continue }
+    for k in kids where seen.insert(ElementKey(el: k)).inserted { out.append(k) }
+  }
+  return out
+}
+
+/// Roles that are legitimately opaque leaves versus roles that should have had
+/// something inside them. A big empty AXGroup is the signature of a rendering
+/// surface with its semantics switched off (Chromium before AXManualAccessibility,
+/// a WKWebView that never asked, a Metal canvas).
+let RW_SHOULD_HAVE_CHILDREN: Set<String> = [
+  "AXWebArea", "AXGroup", "AXUnknown", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
+]
+
+struct ReadWindowOpts {
+  var maxNodes = 400
+  var maxDepth = 30
+  var includeInert = true
+  var full = false
+  var hitTest = true
+  /// Wall clock, not just a node count. Every field of every node is an IPC call
+  /// into another process, and how long that takes is the APP's to decide:
+  /// measured 2026-09-01, 306 nodes of Notion cost 1.9s while 400 nodes of WeCom
+  /// had not come back after 30 seconds and killed the call. A budget expressed
+  /// only in nodes cannot bound that, and a read that never returns is worse than
+  /// a partial one that says it is partial.
+  var deadline = Date().addingTimeInterval(10)
+  /// The window being read, so per-node visibility does not have to re-derive it
+  /// by walking AXParent — that walk is O(depth) IPC calls PER NODE and was most
+  /// of the cost of a deep read.
+  var windowFrame: CGRect? = nil
+  var screens: [CGRect] = []
+}
+
+struct ReadWindowState {
+  var emitted = 0
+  var visited = 0
+  var truncated = false
+  var timedOut = false
+  var seen = Set<ElementKey>()
+  var opaque: [[String: Any]] = []
+}
+
+/// One node, described for a structural read: what it is, where it is, what can
+/// be done to it, and how to get back to it.
+func rwDescribe(
+  _ el: AXUIElement, pid: pid_t, role: String, path: String, opts: ReadWindowOpts
+) -> [String: Any] {
+  var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role, "path": path]
+  if let sub = axString(el, kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
+    d["subrole"] = sub
+  }
+  if let n = nodeName(el) { d["name"] = String(n.prefix(opts.full ? 400 : 160)) }
+  if let desc = axString(el, kAXDescriptionAttribute as String), !desc.isEmpty,
+    desc != (d["name"] as? String)
+  {
+    d["desc"] = String(desc.prefix(opts.full ? 400 : 160))
+  }
+  if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
+    d["value"] = String(v.prefix(opts.full ? 400 : 160))
+  }
+  // Same rule visibleRect applies — clipped to the window, then to a display —
+  // but with the window handed in rather than rediscovered per node.
+  if let f = elementFrame(el) {
+    d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
+    var r = f
+    if let wf = opts.windowFrame {
+      r = r.intersection(wf)
+    }
+    if r.isEmpty || !opts.screens.contains(where: { !$0.intersection(r).isEmpty }) {
+      d["offscreen"] = true
+    }
+  } else {
+    d["offscreen"] = true
+  }
+  let cap = capability(el, role: role)
+  // Deduplicated: Qt's bridge advertises AXIncrement/AXDecrement twice on every
+  // scroll bar (measured on 剪映), and a list that repeats itself reads as two
+  // different things an agent could do.
+  var notable: [String] = []
+  for a in (opts.full ? cap.actions : cap.actions.filter { $0 != "AXShowDefaultUI" })
+  where !notable.contains(a) { notable.append(a) }
+  if !notable.isEmpty { d["actions"] = notable.map { $0.replacingOccurrences(of: "AX", with: "") } }
+  if cap.selectable { d["selectable"] = true }
+  if cap.editable { d["editable"] = true }
+  if axBool(el, kAXEnabledAttribute as String) == false { d["disabled"] = true }
+  if axBool(el, kAXFocusedAttribute as String) == true { d["focused"] = true }
+  if cap.selectable, axBool(el, kAXSelectedAttribute as String) == true { d["selected"] = true }
+  return d
+}
+
+func rwWalk(
+  _ el: AXUIElement, pid: pid_t, depth: Int, path: String, opts: ReadWindowOpts,
+  state: inout ReadWindowState
+) -> [String: Any]? {
+  guard let role = axString(el, kAXRoleAttribute as String) else { return nil }
+  state.visited += 1
+  state.seen.insert(ElementKey(el: el))
+  // Checked on EVERY node, not every Nth. A single attribute read can block for
+  // the messaging timeout, so a coarse check overshoots by (stride x that) —
+  // measured 28s on the first contact with an app parked on another Space, where
+  // every node cost ~180ms. Date() is free next to an IPC round trip.
+  if Date() > opts.deadline {
+    state.truncated = true
+    state.timedOut = true
+  }
+  if state.emitted >= opts.maxNodes || state.timedOut {
+    state.truncated = true
+    return nil
+  }
+  let kids = childrenUnion(el)
+  // include_inert:false is the desktop_query lens — actionable things only. It is
+  // NOT the default here, and the comment above says why: on a Qt app that lens
+  // deletes the entire timeline and then reports the read as complete.
+  if !opts.includeInert, kids.isEmpty, !capability(el, role: role).isActionable { return nil }
+  var d = rwDescribe(el, pid: pid, role: role, path: path, opts: opts)
+  state.emitted += 1
+
+  if kids.isEmpty {
+    // A leaf that covers real estate and whose role promises structure is not a
+    // leaf — it is a region this API cannot see into. Reported as such, never as
+    // "empty": those are different facts and only one of them is knowable here.
+    if RW_SHOULD_HAVE_CHILDREN.contains(role), let f = elementFrame(el),
+      f.width * f.height >= 40000
+    {
+      d["opaque"] = true
+      state.opaque.append(d)
+    }
+    return d
+  }
+  if depth >= opts.maxDepth {
+    d["deeper"] = kids.count
+    return d
+  }
+  var children: [[String: Any]] = []
+  for (i, k) in kids.enumerated() {
+    if state.emitted >= opts.maxNodes || state.timedOut {
+      state.truncated = true
+      d["more"] = kids.count - i
+      break
+    }
+    if state.seen.contains(ElementKey(el: k)) { continue }  // a cycle, or two lists sharing a child
+    let childPath = path.isEmpty ? String(i) : path + "." + String(i)
+    if let cd = rwWalk(k, pid: pid, depth: depth + 1, path: childPath, opts: opts, state: &state) {
+      children.append(cd)
+    }
+  }
+  if !children.isEmpty { d["children"] = children }
+  return d
+}
+
+/// Follow a `path` from a previous read back down to the node it named.
+func rwResolvePath(_ root: AXUIElement, _ path: String) throws -> AXUIElement {
+  var cur = root
+  for seg in path.split(separator: ".") {
+    guard let i = Int(seg) else {
+      throw HelperError("path: \"\(path)\" is not a dot-separated chain of child indexes")
+    }
+    let kids = childrenUnion(cur)
+    guard i >= 0 && i < kids.count else {
+      throw HelperError(
+        "path_no_match: \"\(path)\" ran off the tree at index \(i) (that node has \(kids.count) "
+          + "children now). Paths describe the tree as it WAS — read the window again and take a "
+          + "fresh one, or address the node by its ref or a selector, which do not depend on "
+          + "position.")
+    }
+    cur = kids[i]
+  }
+  return cur
+}
+
+/// The bounded sweep that does not go through AXChildren.
+///
+/// Cost is one hit test per grid point, and the grid is coarse on purpose: this is
+/// a check on the walk, not a second way to read the window. Anything it finds is
+/// marked `via: "hit_test"` — a subtree recovered this way is a fact about the
+/// app's accessibility implementation, and dressing it up as an ordinary child
+/// would hide that.
+func rwHitTestSweep(
+  window: AXUIElement, area: AXUIElement, pid: pid_t, opts: ReadWindowOpts,
+  state: inout ReadWindowState
+) -> (missed: [[String: Any]], otherWindows: [[String: Any]]) {
+  // The grid covers what was WALKED, not the whole window: a read scoped with
+  // `path` walked one subtree, and sweeping the rest of the window would report
+  // every element outside that subtree as a discovery — and the window itself as
+  // a window sitting on top of itself.
+  guard let wf = elementFrame(area), wf.width > 4, wf.height > 4 else { return ([], []) }
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 1.0)
+  var missed: [[String: Any]] = []
+  var others: [String: [String: Any]] = [:]
+  let cols = 8, rows = 6
+  // The sweep gets its own, shorter clock: it is a CHECK on the walk, and a check
+  // that can double the cost of the thing it checks would just be turned off.
+  let sweepDeadline = Date().addingTimeInterval(4)
+  for r in 0..<rows {
+    for c in 0..<cols {
+      if Date() > sweepDeadline { return (missed, Array(others.values)) }
+      let x = wf.minX + wf.width * (Double(c) + 0.5) / Double(cols)
+      let y = wf.minY + wf.height * (Double(r) + 0.5) / Double(rows)
+      var hit: AXUIElement?
+      guard AXUIElementCopyElementAtPosition(axApp, Float(x), Float(y), &hit) == .success,
+        let e = hit
+      else { continue }
+      if state.seen.contains(ElementKey(el: e)) { continue }
+      // Which window does it belong to? The parent chain is the only honest
+      // answer — the hit test is scoped to the APP, so a dialog the walk never
+      // saw comes back here, and attaching it under the window we were asked for
+      // would be a lie about where it lives.
+      var cursor: AXUIElement? = e
+      var owner: AXUIElement? = nil
+      var reachedWalked = false
+      for _ in 0..<40 {
+        guard let cu = cursor else { break }
+        if state.seen.contains(ElementKey(el: cu)) {
+          reachedWalked = true
+          break
+        }
+        if axString(cu, kAXRoleAttribute as String) == (kAXWindowRole as String) { owner = cu }
+        cursor = axAttr(cu, kAXParentAttribute as String).map { $0 as! AXUIElement }
+      }
+      if reachedWalked {
+        // Inside the window we walked, and the walk never reached it: this is the
+        // enumeration gap, caught.
+        let role = axString(e, kAXRoleAttribute as String) ?? "?"
+        var d = rwDescribe(e, pid: pid, role: role, path: "", opts: opts)
+        d["via"] = "hit_test"
+        d["at"] = [Int(x), Int(y)]
+        d.removeValue(forKey: "path")
+        state.seen.insert(ElementKey(el: e))
+        missed.append(d)
+        continue
+      }
+      // The window we were asked to read is not "another window over this one",
+      // however the chain got there.
+      guard let w = owner, !CFEqual(w, window) else { continue }
+      let key = "\(CFHash(w))"
+      if others[key] != nil { continue }
+      var d: [String: Any] = [
+        "ref": refs.register(w, pid: pid),
+        "role": axString(w, kAXRoleAttribute as String) ?? "AXWindow",
+      ]
+      if let t = axString(w, kAXTitleAttribute as String) { d["title"] = t }
+      if let f = elementFrame(w) {
+        d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
+      }
+      if axBool(w, kAXModalAttribute as String) == true { d["modal"] = true }
+      d["at"] = [Int(x), Int(y)]
+      others[key] = d
+    }
+  }
+  return (missed, Array(others.values))
+}
+
+func cmdReadWindow(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 2.0)
+
+  var opts = ReadWindowOpts()
+  opts.maxNodes = min((params["max_nodes"] as? Int) ?? 400, 5000)
+  opts.maxDepth = min((params["max_depth"] as? Int) ?? 30, 60)
+  opts.includeInert = (params["include_inert"] as? Bool) ?? true
+  opts.full = (params["fields"] as? String) == "full"
+  opts.hitTest = (params["hit_test"] as? Bool) ?? true
+  // Floor of 1ms, not a "sensible" 500: a caller who asks for a millisecond gets
+  // an honest empty answer that says timedOut, which is a better contract than
+  // silently giving them half a second and calling the result complete. It is
+  // also the only way to test the clock without a slow app to hand.
+  let budgetMs = min(max((params["timeout_ms"] as? Int) ?? 10_000, 1), 60_000)
+  opts.screens = screenRectsAX()
+
+  // Chromium/Electron publish nothing until an assistive client asks. Same switch
+  // desktop_query throws, thrown from the same place, so the two commands cannot
+  // disagree about whether an app is readable.
+  var isChromiumApp = false
+  if !BROWSER_BUNDLES.contains(app.bundleIdentifier ?? "") {
+    isChromiumApp =
+      AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+      == .success
+  }
+
+  let all = allAXWindows(axApp)
+  var window: AXUIElement
+  if let idx = params["window"] as? Int {
+    guard idx >= 0 && idx < all.count else {
+      throw HelperError(
+        "window index \(idx) out of range (\(all.count) window(s) — desktop_overview lists them, "
+          + "and its per-window `id` plus `title` are what to address by).")
+    }
+    window = all[idx]
+  } else if let q = (params["window"] as? String)?.lowercased() {
+    guard
+      let hit = all.first(where: {
+        axString($0, kAXTitleAttribute as String)?.lowercased().contains(q) == true
+      })
+    else {
+      let titles = all.compactMap { axString($0, kAXTitleAttribute as String) }
+      throw HelperError(
+        "no window with title containing \"\(q)\" — this app's tree offers "
+          + (titles.isEmpty ? "no titled window at all" : titles.map { "\"\($0)\"" }.joined(separator: ", "))
+          + ". desktop_overview sees windows through the window server too, including ones an "
+          + "app hides from its own AXWindows.")
+    }
+    window = hit
+  } else if let wid = params["window_id"] as? Int {
+    guard let hit = all.first(where: { axWindowID($0) == CGWindowID(wid) }) else {
+      throw HelperError(
+        "window_id \(wid) is not among the \(all.count) window(s) this app exposes through "
+          + "accessibility. desktop_overview marks such a window axHidden:true — the window "
+          + "server can see it and the app will not describe it; read it by title or index, or "
+          + "look at it with desktop_screenshot.")
+    }
+    window = hit
+  } else if let first = all.first {
+    window = first
+  } else {
+    let visible = appRealWindows(pid)
+    throw HelperError(
+      "\(NO_WINDOWS_PREFIX) \(app.localizedName ?? "pid \(pid)") exposes no window through "
+        + "AXFocusedWindow, AXMainWindow or AXWindows"
+        + (visible.isEmpty
+          ? " and the window server has none for it either — this app really has nothing open."
+          : ", while the window server counts \(visible.count). NOTHING WAS READ."))
+  }
+
+  var state = ReadWindowState()
+  var root: [String: Any]? = nil
+  // Cold Electron apps answer with an empty tree for 10-15s after launch; the
+  // retry is the same one desktop_query does, for the same measured reason.
+  let cold = isChromiumApp && !warmApps.contains(pid)
+  var scopedPath: String? = nil
+  var sweepArea = window
+  for attempt in 0..<(isChromiumApp ? (cold ? 12 : 2) : 1) {
+    if attempt > 0 {
+      usleep(cold ? 700_000 : 250_000)
+      AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+    state = ReadWindowState()
+    opts.deadline = Date().addingTimeInterval(Double(budgetMs) / 1000.0)
+    opts.windowFrame = elementFrame(window)
+    var start = window
+    if let p = params["path"] as? String, !p.isEmpty {
+      start = try rwResolvePath(window, p)
+      scopedPath = p
+    }
+    root = rwWalk(start, pid: pid, depth: 0, path: scopedPath ?? "", opts: opts, state: &state)
+    sweepArea = start
+    if state.emitted > 1 { break }
+  }
+  if state.emitted > 1 { warmApps.insert(pid) }
+
+  var out: [String: Any] = ["app": appInfo(app)]
+  var wd: [String: Any] = [:]
+  if let t = axString(window, kAXTitleAttribute as String) { wd["title"] = t }
+  if let f = elementFrame(window) {
+    wd["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
+    if let di = displayIndexFor(f, displaysAX()) { wd["display"] = di }
+  }
+  if let wid = axWindowID(window) { wd["id"] = Int(wid) }
+  if axBool(window, kAXModalAttribute as String) == true { wd["modal"] = true }
+  if axBool(window, kAXMinimizedAttribute as String) == true { wd["minimized"] = true }
+  wd["index"] = all.firstIndex(where: { CFEqual($0, window) }) ?? 0
+  out["window"] = wd
+  if let s = scopedPath { out["scopedToPath"] = s }
+  if let r = root { out["tree"] = r }
+
+  var notes: [String] = []
+  if opts.hitTest && !state.truncated {  // an incomplete walk has nothing to audit
+    let sweep = rwHitTestSweep(
+      window: window, area: sweepArea, pid: pid, opts: opts, state: &state)
+    if !sweep.missed.isEmpty {
+      out["hitTestFound"] = sweep.missed
+      notes.append(
+        "\(sweep.missed.count) element(s) in `hitTestFound` are inside this window but are NOT "
+          + "reachable by walking child lists from the root — the app publishes them to a hit "
+          + "test and not to AXChildren. They have refs and frames like any other node, so they "
+          + "can be acted on; what they do not have is a `path`, because there is no path to "
+          + "them. Their presence means the tree above is a LOWER BOUND on what is in this "
+          + "window.")
+    }
+    if !sweep.otherWindows.isEmpty {
+      out["otherWindowsOverThis"] = sweep.otherWindows
+      notes.append(
+        "\(sweep.otherWindows.count) other window(s) of this same app cover part of the area this "
+          + "window occupies — a dialog, sheet or panel sitting on top. Anything clicked at those "
+          + "coordinates hits THEM, not this window. Read them by title with desktop_read_window.")
+    }
+  }
+  if !state.opaque.isEmpty {
+    out["opaqueRegions"] = state.opaque.map { d -> [String: Any] in
+      var e: [String: Any] = ["ref": d["ref"] ?? "", "role": d["role"] ?? "", "frame": d["frame"] ?? []]
+      if let p = d["path"] { e["path"] = p }
+      if let n = d["name"] { e["name"] = n }
+      return e
+    }
+    notes.append(
+      "\(state.opaque.count) region(s) in `opaqueRegions` cover real screen area and expose NO "
+        + "elements at all — accessibility semantics are OFF for them, which is what a web view "
+        + "(CEF / Electron / WKWebView) or a directly-rendered canvas looks like from here. This "
+        + "is NOT an empty region: nothing can be read from it through this API and this command "
+        + "cannot tell \"empty\" from \"unreadable\". For a web view inside a browser use "
+        + "agent-in-chrome's browser_* tools; otherwise look with desktop_screenshot and act with "
+        + "desktop_pointer coordinates inside the region's frame.")
+  }
+  if state.timedOut {
+    notes.append(
+      "TIMED OUT after \(budgetMs)ms with \(state.emitted) node(s) read — this app answers "
+        + "accessibility calls slowly (every field is an IPC call into it), NOT necessarily "
+        + "because the window is large. What is below is real and usable; what is missing is "
+        + "unknown. Scope with `path` to a subtree, or raise timeout_ms if you are willing to "
+        + "wait. Never read the counts here as \"that is all there is\".")
+  } else if state.truncated {
+    notes.append(
+      "TRUNCATED at max_nodes=\(opts.maxNodes): every count below is a lower bound, and `more` on "
+        + "a node says how many of its children were never opened. The answer is to scope, not to "
+        + "raise the budget — read again with `path` set to the subtree you care about.")
+  }
+  if isChromiumApp {
+    notes.append(
+      "AXManualAccessibility was accepted by this app (Chromium/Electron), so its tree is being "
+        + "published on request; the first read after launch can take 10-15s to fill in.")
+  }
+  out["stats"] = [
+    "visited": state.visited, "emitted": state.emitted, "truncated": state.truncated,
+    "complete": !state.truncated, "maxDepth": opts.maxDepth, "timedOut": state.timedOut,
+  ]
+  out["notes"] = notes
+  return out
+}
+
 /// Block the MAIN thread for a while, on purpose.
 ///
 /// The keyboard block's worst failure is invisible: if the tap's callback cannot
@@ -7407,6 +8288,8 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "open": return try cmdOpen(params)
   case "quit": return try cmdQuit(params)
   case "windows": return try cmdWindows(params)
+  case "overview": return try cmdOverview(params)
+  case "read_window": return try cmdReadWindow(params)
   case "scroll": return try cmdScroll(params)
   case "drag": return try cmdDrag(params)
   case "click_at": return try cmdClickAt(params)

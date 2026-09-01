@@ -19,6 +19,10 @@ desktop_batch { actions: [
   { tool: "desktop_input", params: { app: "Numbers", keys: ["return"] } },
 ]}
 
+desktop_overview {}                                                // 开场白：所有显示器 / 所有窗口 / 谁在前台 / 有没有浮层
+desktop_read_window { app: "Numbers" }                             // 一个窗口的元素树，带 ref 和 path
+desktop_read_window { app: "Numbers", path: "3.1" }                // 截断了就往下钻，不是把预算调大
+
 desktop_query { app: "Numbers", filter: { roles: ["TextField"] } }  // 只要你关心的角色
 desktop_query { app: "Numbers", container: "ref_41" }              // 只扫这棵子树
 desktop_query { app: "Numbers", selector: "Row[text~=三季度]" }      // 不先读就寻址，且不受预算限制
@@ -32,11 +36,11 @@ desktop_script { app: "Numbers", op: "capabilities" }              // 它有没�
 desktop_script { app: "Numbers", script: "name of every sheet of document 1" }
 ```
 
-**十二个原语，分三层。** 层与层的分界是**代价**，不是功能：
+**十四个原语，分三层。** 层与层的分界是**代价**，不是功能：
 
 | 层 | 原语 | 代价 |
 |---|---|---|
-| 观察 | `query`（读树 / 寻址 / 等待 / 菜单，一个工具）、`screenshot` | 无 |
+| 观察 | `overview`（整台机器：显示器 / 应用 / 窗口 / 弹层）、`read_window`（一个窗口的元素树）、`query`（读树 / 寻址 / 等待 / 菜单，一个工具）、`screenshot` | 无 |
 | AX 动作 | `do`（Press / 选中 / 聚焦 / 写属性）、`input`（打字与按键） | 无——不抢焦点、不动鼠标 |
 | 逃生舱 | `ax`（原始属性读写、动作、父子导航） | 无 |
 | 应用自身接口 | `script`（Apple Events：应用的对象模型，不是它的界面） | 需要 Apple Events 授权；只有约四分之一的应用有字典 |
@@ -56,6 +60,24 @@ desktop_script { app: "Numbers", script: "name of every sheet of document 1" }
 **永远不会悄悄降级。** `do` 走不通就报错，并告诉你这个元素接受什么——要不要
 为一次点击付出「窗口必须可见 + 抢 0.5 秒焦点 + 可能被你的鼠标打断」的代价，
 是调用方的判断，不是封装替它做的选择。
+
+**先看整台机器，再看一个窗口。** `overview` 是开场白：所有显示器、每个应用的每个窗口
+（标题、frame、在哪块屏、是否模态）、谁在前台，以及**单独一栏的弹层**——菜单、浮层、
+通知。盖在你要点的窗口上的下拉菜单，是"操作打到别处"最常见的单一原因。它建立在
+**窗口服务器**而不是各应用的无障碍树上：应用对自己 `AXWindows` 撒谎照样会被列出来，
+而且**它永远不会弹授权面板**（按应用的授权闸对读取也生效，一次总览若走那条路会连问
+二十几遍）。没授权过的应用标 `axRead: false`，缺什么如实写在 notes 里。
+
+`read_window` 是下钻：一个窗口的**元素树**，每个节点带角色、名字、frame、能做什么、
+状态，以及两种回址方式——`ref`（`do`/`pointer` 直接吃）和 `path`（子元素下标链，
+helper 重启后仍然有效，回传即可只读那棵子树）。每次点击、开菜单、弹对话框之后再读
+一次，**新的树就是新的状态**。它和 `query` 的分工是镜头不同：`query` 只留**可操作**
+的、给你扁平清单，适合"找到发送按钮"；`read_window` **保留惰性结构、不折叠文本**，
+适合"这窗口到底是什么"。实测剪映（Qt）1920×1080 编辑窗口：`query` 22 个节点并报
+complete（整条时间轴被"只留可操作"的镜头删掉了），`read_window` 153 个，片段各自带
+ref 和 frame。它还不信自己——走完树再用命中测试扫一遍窗口区域，捞出任何子列表都走不
+到的元素（`hitTestFound`），以及**压在这个窗口上的同应用其他窗口**
+（`otherWindowsOverThis`，实测当场抓到一个三个窗口属性都不承认的模态对话框）。
 
 **不先读也能寻址。** ref 回答的是"我刚才看见的那个东西"，而 `selector` 回答的是
 "那个东西"——两者不是一回事。表达式 `Row[text~=张良]`、`Table#1/Row#0` 不经过节点
