@@ -828,7 +828,7 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
   let bg: (available: Bool, note: String) =
     AXIsProcessTrusted()
     ? BackgroundPointer.status() : (false, "accessibility not granted")
-  return [
+  var out: [String: Any] = [
     "version": VERSION,
     "axTrusted": AXIsProcessTrusted(),
     "screenCapture": CGPreflightScreenCaptureAccess(),
@@ -838,6 +838,12 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
     "backgroundPointer": bg.available ? "available" : "unavailable",
     "backgroundPointerNote": bg.note,
   ]
+  // Only present when it has actually happened — health is read constantly, and a
+  // permanent "no problems here" line is noise that trains people to skim past it.
+  if let note = onMain({ shared.unpersistableGrantNote }) {
+    out["consentNotPersisted"] = note
+  }
+  return out
 }
 
 func cmdApps(_ params: [String: Any]) -> [String: Any] {
@@ -5760,7 +5766,49 @@ final class SharedState {
     policyLock.unlock()
     // Called from the stdin thread; persisting reads `identity` and writes a file,
     // both of which every other caller does from main. Keep it single-threaded.
-    onMain { self.persistDestructive() }
+    onMain {
+      self.noteIfUnpersistable(key)
+      self.persistDestructive()
+    }
+  }
+
+  // ---- why the same question keeps coming back ----
+  //
+  // Grants are keyed by session, so a client that never sent `identify` has an
+  // empty session and nothing can be written down. That is the correct rule —
+  // an unidentified caller must not inherit anyone's consent — but it used to be
+  // SILENT, and silence here is indistinguishable from a bug: the person clicks
+  // 本会话允许, the click works, the next call asks again. With one-shot
+  // invocations (`printf … | axd`) every call is a fresh process with a fresh
+  // empty session, so it asks *every single time*. That cost hours to diagnose
+  // once already. The rule stays; the silence does not.
+  private(set) var unpersistableGrants = 0
+  private(set) var unpersistableGrantKey = ""
+  private var unpersistableWarned = false
+
+  var unpersistableGrantNote: String? {
+    guard unpersistableGrants > 0 else { return nil }
+    return
+      "\(unpersistableGrants) grant(s) — most recently \(unpersistableGrantKey) — "
+      + "could not be saved because this client never sent `identify`, so its "
+      + "session id is empty. They hold for THIS helper process only; a new "
+      + "process asks again. Send `identify` with a stable session id before "
+      + "asking for anything that prompts (and keep one long-lived axd process "
+      + "rather than piping a command per call)."
+  }
+
+  /// Detecting this in persistDestructive would miss it entirely: that function
+  /// also requires `destructiveRestoreAttempted`, which only `restoreDestructive`
+  /// sets — and that one bails on an empty session too. So the check lives here,
+  /// where the human's answer actually lands.
+  func noteIfUnpersistable(_ key: String) {
+    guard identity.session.isEmpty else { return }
+    unpersistableGrants += 1
+    unpersistableGrantKey = key
+    guard !unpersistableWarned else { return }  // once per process, not per grant
+    unpersistableWarned = true
+    FileHandle.standardError.write(
+      Data(("[consent] " + (unpersistableGrantNote ?? "") + "\n").utf8))
   }
 
   func persistDestructive() {

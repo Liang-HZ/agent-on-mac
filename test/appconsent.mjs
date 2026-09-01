@@ -274,6 +274,72 @@ const settle = () => sleep(2800);
   c.kill();
 }
 
+// ---- 10. a grant that cannot be saved says so ----
+//
+// Grants are keyed by session, so a client that never sent `identify` has an
+// empty session and nothing can be written down. That rule is right — an
+// unidentified caller must not inherit anyone's consent — but it used to be
+// SILENT, which is indistinguishable from a bug: the person clicks 本会话允许,
+// it works, the next call asks again. With `printf … | axd` every call is a
+// fresh process, so it asks every single time. That cost hours to diagnose.
+//
+// Every case above drives the MCP server, which always identifies — so this one
+// has to talk to bin/axd directly. That is also the shape of the client that hit
+// the problem.
+{
+  const rawAxd = (env, lines) =>
+    new Promise((resolve) => {
+      const p = spawn(join(ROOT, "bin", "axd"), {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, ...env },
+      });
+      let out = "", err = "";
+      p.stdout.on("data", (d) => (out += d));
+      p.stderr.on("data", (d) => (err += d));
+      p.on("close", () => resolve({ out, err }));
+      for (const l of lines) p.stdin.write(JSON.stringify(l) + "\n");
+      p.stdin.end();
+    });
+  const replies = (out) =>
+    out.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } });
+  const healthNote = (out) =>
+    replies(out).find((r) => r?.id === 9)?.data?.consentNotPersisted || "";
+
+  // no identify: the grant is real for this process but cannot be written down
+  {
+    const dir = stateDir();
+    const { out, err } = await rawAxd(
+      { AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "session" },
+      [{ id: 8, cmd: "query", params: { ...APP, timeout: 60 } },
+       { id: 9, cmd: "health", params: {} }]
+    );
+    const note = healthNote(out);
+    check(
+      "no identify: health explains why the grant was not saved",
+      /never sent `identify`/.test(note),
+      note.slice(0, 120) || "(no consentNotPersisted field)"
+    );
+    check("…and it says what to do about it", /stable session id/.test(note));
+    check("…and it also lands on stderr", /\[consent\]/.test(err));
+  }
+  // with identify: no warning at all — a permanent "all clear" line is noise
+  {
+    const dir = stateDir();
+    const { out, err } = await rawAxd(
+      { AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "session" },
+      [{ id: 1, cmd: "identify", params: { agent: "test", session: "sess-ok" } },
+       { id: 8, cmd: "query", params: { ...APP, timeout: 60 } },
+       { id: 9, cmd: "health", params: {} }]
+    );
+    check("identified client: no warning, and none on stderr",
+      healthNote(out) === "" && !/\[consent\]/.test(err), healthNote(out).slice(0, 90));
+    check(
+      "…because the grant really did get written down",
+      existsSync(join(dir, "agents", "sess-ok.destructive.json"))
+    );
+  }
+}
+
 fixture.kill();
 for (const d of stateDirs) { try { execSync(`rm -rf "${d}"`); } catch {} }
 await sleep(300);
