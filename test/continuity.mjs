@@ -38,6 +38,11 @@ const STATE = join(process.env.TMPDIR || "/tmp", `aom-continuity-${process.pid}`
 execSync(`rm -rf "${STATE}" && mkdir -p "${STATE}"`);
 const ENV = { AGENT_ON_MAC_STATE_DIR: STATE };
 
+// 开跑先说一声要等多久。这个套件前 ~10 秒零输出（spawn fixture、握手、hold、
+// 菜单栏按键全是静默等待），2026-09-01 晚上有人在第 10 秒把它当卡死打断了，
+// 留下一个空输出文件，被读成「立马失败」。一行心跳，让人等得起。
+console.log("启动：spawn fixture → 握手 → hold → 菜单栏按「接管」，全程约 30 秒，前段安静是正常的");
+
 try {
   execSync("pkill -f aom-fixture");
 } catch {}
@@ -87,6 +92,8 @@ check(
 );
 
 // ---- the client reaps the idle server and starts a fresh one ----
+// 杀旧 server、起新的、等身份恢复，这里有 ~6 秒静默，先打个招呼。
+console.log("—— 重启 MCP server，验证接管与身份延续（约 6 秒静默）…");
 c.kill();
 await sleep(1800);
 c = startClient(ENV);
@@ -125,10 +132,23 @@ check(
 // then hand focus straight back. On a --bg run it skips. That keeps the check from
 // being silently lost — which is what "0 failures" would have quietly meant if it
 // simply always skipped now.
+//
+// 这一段会**偶发地**走到下面的 skip（实测 7 次里 1 次）。根因未知，所以这里不猜着
+// 改行为——只把现场记全。一条"只能跳过的检查等于被悄悄删掉的检查"的断言，自己偶发
+// 变成了那样，而事后什么线索都不留，是这套件里最不该有的形状。
+//
+// 记三样，缺一样就定不了案：activate 到底成没成（原来被 toolErr 吞掉了）、那一刻
+// 前台真正是谁、以及 fixture 进程还活着吗（它可能被单实例守卫拒掉、或被人 Cmd+Q）。
+let activateOutcome = "not attempted";
+let frontAtCheck = "unknown";
 if (process.env.AGENT_ON_MAC_TEST_FOREGROUND === "1") {
   const before = ((await c.tool("desktop_app", { op: "list" })).apps || []).find((a) => a.frontmost)?.name;
-  await c.toolErr("desktop_app", { op: "activate", app: "aom-fixture" });
+  const act = await c.toolErr("desktop_app", { op: "activate", app: "aom-fixture" });
+  activateOutcome = act.error ? `error: ${String(act.error).slice(0, 120)}` : JSON.stringify(act.ok);
   await sleep(900);
+  frontAtCheck =
+    ((await c.tool("desktop_app", { op: "list" })).apps || []).find((a) => a.frontmost)?.name ??
+    "(none)";
   view = await c.tool("desktop_session", { op: "status" });
   if (before) {
     await c.toolErr("desktop_app", { op: "activate", app: before });
@@ -144,7 +164,10 @@ if (view.locks?.[0]?.frontmost) {
 } else {
   skip(
     "overlay-redrawn assertion — the fixture is not in front, so its window does not " +
-      "resolve and the overlay cannot be drawn either way"
+      "resolve and the overlay cannot be drawn either way" +
+      `  [现场：activate ${activateOutcome} · 检查那一刻前台是 ${frontAtCheck}` +
+      ` · fixture 进程 ${fixture.exitCode === null ? "还活着" : `已退出 exit=${fixture.exitCode}`}` +
+      ` · locks=${JSON.stringify(view.locks || [])}]`
   );
 }
 
