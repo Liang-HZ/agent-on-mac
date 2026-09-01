@@ -1,0 +1,216 @@
+// 一个"应用元素自己不承认有窗口"的应用 —— 四种模式，全是实测到的形状。
+//
+// 2026-09-01 在企业微信（com.tencent.WeWorkMac）和微信（com.tencent.xinWeChat）
+// 上量到的：应用元素的 AXWindows 返回空数组，AXFocusedWindow 却是一个活窗口；
+// desktop_query {scope:"app"} 从应用元素往下走，什么都走不到，返回 window 缺失、
+// nodes 空、texts 空、complete:true —— 和"这个应用根本没有界面"长得一模一样。
+//
+// 同一天在微信上量到的第二件事更要命：搜索下拉是**另一个窗口**浮在主窗口上，而
+// 无障碍树里完全没有它（AXWindows 看不到，desktop_app{op:"windows"} 也列不出）。
+// 照着截图算准的坐标点下去，事件按窗口寻址投给了主窗口，穿透到下面的会话列表，
+// 打开了错误的会话 —— 返回却是 {"ok": true}。
+//
+// 复现这两件事都需要一个会这样撒谎的应用，否则断言就得依赖装了微信并且登录着。
+// 四种模式：
+//
+//   （默认）  AXWindows 空、AXFocusedWindow 是活窗口     —— 微信/企业微信的形状
+//   none     三个属性全空，什么都不承认（窗口还在屏幕上）—— 读失败了，必须报错
+//   nowindow 干脆一个窗口都不开                         —— 真的没有，空结果才是实话
+//   overlay  主窗口正常暴露，另一个面板浮在它上面、
+//            但对 AX 完全不存在                         —— 搜索下拉的形状
+//   offlist  另开一个真实窗口，不在在屏列表里、与主窗口不重叠 —— 跨 Space 的形状
+//
+// 附属应用，永不成为 key、永不激活：和主 fixture 一样，绝不碰用户的焦点。
+import AppKit
+
+let modeArg = CommandLine.arguments.dropFirst().first ?? ""
+let hideEverything = modeArg == "none"
+let overlayMode = modeArg == "overlay"
+/// 连窗口都不开：用来钉住"真的什么都没有"和"有窗口但 AX 不承认"是两件事。
+let noWindowAtAll = modeArg == "nowindow"
+/// 主窗口照常，另开一个**不在在屏列表里、但真实存在**的窗口，且和主窗口不重叠。
+/// 这是为了钉住投递路由的第二级：CGWindowList 的 `.optionOnScreenOnly` 会被当前
+/// Space 过滤（应用被全屏应用挤到别的桌面时就是空的），那时只有 `.optionAll` 还
+/// 认得这个窗口。orderOut 的窗口在两个列表里的差异和"在别的 Space"完全一致——
+/// 都是"真实窗口、有有效坐标、不在在屏列表里"，正是那一级要处理的东西。
+let offListMode = modeArg == "offlist"
+
+final class BlindApp: NSApplication {
+  /// 窗口是真的，被压住的只是"通过应用元素对外承认它"这一步 —— 一个应用回答哪个
+  /// 属性、回答什么，本来就是应用自己说了算。
+  var realWindow: NSWindow?
+  /// overlay 模式里浮在主窗口上的那个面板：屏幕上看得见，AX 里根本不存在。
+  var hiddenPanel: NSWindow?
+  override func accessibilityWindows() -> [Any]? {
+    // overlay 模式只承认主窗口 —— 面板是这个模式要藏的东西。
+    overlayMode ? (realWindow.map { [$0] } ?? []) : []
+  }
+  /// AXChildren 也得是空的，否则症状不成立：窗口只要还挂在这儿，从应用元素往下走
+  /// 照样能走到它。实测的那两个应用上走不到。overlay 模式同理，只承认主窗口。
+  override func accessibilityChildren() -> [Any]? {
+    overlayMode ? (realWindow.map { [$0] } ?? []) : []
+  }
+  override func accessibilityFocusedWindow() -> Any? { hideEverything ? nil : realWindow }
+  override func accessibilityMainWindow() -> Any? { hideEverything ? nil : realWindow }
+}
+
+/// Cocoa 的全局坐标以主屏左下角为原点、y 向上；AX 和 CGWindowList 用左上角、y 向下。
+/// fixture 自己换算，测试就不必在断言里做坐标数学 —— 那种数学错了会伪装成产品 bug。
+func screenFrame(_ w: NSWindow) -> CGRect {
+  let f = w.frame
+  let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+  return CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+}
+
+final class Delegate: NSObject, NSApplicationDelegate {
+  var window: NSWindow!
+  var panel: NSPanel?
+  /// offlist 模式那个"名单外"的窗口。
+  var offList: NSWindow?
+  let status = NSTextField(labelWithString: "hit: none")
+  let geom = NSTextField(labelWithString: "geom: pending")
+  /// 事件进了哪个窗口（status）和哪个控件真的被按了（btn）分开报：前者是投递对不对，
+  /// 后者是点击有没有落地。两件事挤进一行的话，先写的那条会被后写的盖掉。
+  let btn = NSTextField(labelWithString: "btn: none")
+  /// 键盘那一路分成两格报，而且**不能合成一格**：真注入一个 cmd+j，应用既会收到
+  /// keyDown、又可能顺带触发自己的菜单快捷键，两者写同一格就会互相覆盖，断言随之
+  /// 变成掷骰子。分开之后，"收到过真按键"和"菜单动作跑过"各自可查。
+  let key = NSTextField(labelWithString: "key: none")
+  let menu = NSTextField(labelWithString: "menu: none")
+
+  @objc func mainButtonPressed(_ sender: Any) { btn.stringValue = "btn: main-button" }
+  @objc func panelButtonPressed(_ sender: Any) { btn.stringValue = "btn: panel-button" }
+  /// 绑在 cmd+j 上的菜单项。helper 对 `cmd+<单字符>` 会优先去按同键位的菜单项而不是
+  /// 发按键——这两件事在语义上不一定是一回事，所以必须能分辨到底发生了哪一件。
+  @objc func menuActionFired(_ sender: Any) { menu.stringValue = "menu: fired" }
+  @objc func offListPressed(_ sender: Any) { btn.stringValue = "btn: offlist-button" }
+
+  func applicationDidFinishLaunching(_ n: Notification) {
+    // 一个窗口都不开的模式：连界面都没有，剩下的全部跳过。
+    if noWindowAtAll { return }
+    window = NSWindow(
+      contentRect: NSRect(x: 200, y: 200, width: 480, height: 320),
+      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    window.title = "Blind Windows"
+
+    // 上半部分：AX 读得到的东西 —— 状态、几何、以及一个普通按钮。
+    let button = NSButton(title: "Blind Button", target: nil, action: nil)
+    button.frame = NSRect(x: 30, y: 250, width: 160, height: 32)
+    status.frame = NSRect(x: 30, y: 215, width: 420, height: 20)
+    geom.frame = NSRect(x: 30, y: 190, width: 420, height: 20)
+    btn.frame = NSRect(x: 30, y: 165, width: 420, height: 20)
+    key.frame = NSRect(x: 30, y: 140, width: 420, height: 20)
+    menu.frame = NSRect(x: 30, y: 115, width: 420, height: 20)
+    window.contentView?.addSubview(button)
+    window.contentView?.addSubview(status)
+    window.contentView?.addSubview(geom)
+    window.contentView?.addSubview(btn)
+    window.contentView?.addSubview(key)
+    window.contentView?.addSubview(menu)
+
+    // 一个带快捷键的真菜单：cmd+j。附属应用的菜单栏不显示给人看，但 AX 里照样在，
+    // 这正好让"按菜单项 vs 发按键"能在不抢前台的情况下测。
+    let mainMenu = NSMenu()
+    let appItem = NSMenuItem()
+    mainMenu.addItem(appItem)
+    let sub = NSMenu(title: "Blind")
+    sub.addItem(
+      NSMenuItem(title: "Blind Menu Action", action: #selector(menuActionFired(_:)), keyEquivalent: "j"))
+    appItem.submenu = sub
+    NSApp.mainMenu = mainMenu
+
+    // 真的收到按键时记一笔。菜单项被按不会走到这里——两条路的区别就是这么看出来的。
+    NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] e in
+      self?.key.stringValue = "key: keydown-\(e.keyCode)"
+      return e
+    }
+
+    // 下半部分：会被面板盖住的那个按钮。它就是"下面的会话列表"——事件要是投错了
+    // 窗口，落地的就是它，于是"点错了"变成看得见、可断言的事实，而不是靠推断。
+    let under = NSButton(title: "Main Under Panel", target: self, action: #selector(mainButtonPressed(_:)))
+    under.frame = NSRect(x: 60, y: 60, width: 360, height: 60)
+    window.contentView?.addSubview(under)
+
+    window.orderFrontRegardless()  // 可见，但永远不是 key —— 不抢焦点
+
+    if overlayMode {
+      // 不激活的浮动面板：微信的搜索下拉就是这么一个东西 —— 屏幕上盖在主窗口上，
+      // 无障碍树里完全不存在。
+      let p = NSPanel(
+        contentRect: NSRect(x: 240, y: 220, width: 400, height: 140),
+        styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+      p.level = .floating
+      p.isFloatingPanel = true
+      p.hidesOnDeactivate = false
+      p.backgroundColor = .systemYellow
+      let pb = NSButton(title: "Panel Target", target: self, action: #selector(panelButtonPressed(_:)))
+      pb.frame = NSRect(x: 20, y: 40, width: 360, height: 60)
+      p.contentView?.addSubview(pb)
+      p.orderFrontRegardless()
+      panel = p
+      (NSApp as? BlindApp)?.hiddenPanel = p
+    }
+
+    if offListMode {
+      // 微信那个形状的忠实复现：两个**重叠**的真窗口，都不在在屏列表里，AX 只认
+      // 下面那个。跨 Space 时在屏列表对整个应用都是空的（被全屏应用挤走），所以
+      // 主窗口也必须一起离开那个列表，否则第一级就命中它、第二级永远轮不到。
+      //
+      // orderOut 之后窗口依然真实：坐标有效、进程收得到投给它的事件（实测窗口内
+      // 坐标一字不差）。按钮不会被按下——不可见窗口没有鼠标跟踪——所以这条用例断言
+      // 的是**投递到了哪个窗口**，那正是第二级负责决定的事，也正是当时投错的那一格。
+      let o = NSWindow(
+        contentRect: NSRect(x: 260, y: 240, width: 360, height: 200),
+        styleMask: [.borderless], backing: .buffered, defer: false)
+      o.title = "Off Top"
+      o.level = .floating
+      o.orderFrontRegardless()
+      o.setFrameOrigin(NSPoint(x: 260, y: 240))
+      offList = o
+      window.orderOut(nil)  // 主窗口也离开在屏列表：跨 Space 时整个应用都不在
+      o.orderOut(nil)
+    }
+
+    (NSApp as? BlindApp)?.realWindow = window
+
+    // 事件到底进了哪个窗口 —— 这是本文件存在的核心证据，推断不出来，只能由收到
+    // 事件的进程自己报。windowNumber 就是 CGWindowID，和 helper 投递时写进事件
+    // 记录里的那个字段是同一个东西。
+    NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
+      guard let self else { return e }
+      let which: String
+      switch e.windowNumber {
+      case self.window.windowNumber: which = "main"
+      case self.panel?.windowNumber ?? -1: which = "panel"
+      case self.offList?.windowNumber ?? -2: which = "offlist"
+      default: which = "other"
+      }
+      let p = e.locationInWindow
+      self.status.stringValue = "hit: \(which)@\(Int(p.x)),\(Int(p.y)) win:\(e.windowNumber)"
+      return e
+    }
+
+    // 几何和窗口号都用 AX 读得到的那条文本报出去。面板的 frame 无论如何都不在 AX
+    // 里，测试要点它就必须从这儿拿 —— 这也正是被测应用的真实处境。
+    let mainRect = screenFrame(window)
+    var line = "geom: main=\(Int(mainRect.minX)),\(Int(mainRect.minY)),"
+      + "\(Int(mainRect.width)),\(Int(mainRect.height)) mainwin=\(window.windowNumber)"
+    if let p = panel {
+      let pr = screenFrame(p)
+      line += " panel=\(Int(pr.minX)),\(Int(pr.minY)),\(Int(pr.width)),\(Int(pr.height))"
+        + " panelwin=\(p.windowNumber)"
+    }
+    if let o = offList {
+      let orr = screenFrame(o)
+      line += " offlist=\(Int(orr.minX)),\(Int(orr.minY)),\(Int(orr.width)),\(Int(orr.height))"
+        + " offlistwin=\(o.windowNumber)"
+    }
+    geom.stringValue = line
+  }
+}
+
+let app = BlindApp.shared
+app.setActivationPolicy(.accessory)
+let delegate = Delegate()
+app.delegate = delegate
+app.run()

@@ -1,7 +1,7 @@
 // Resilience & edge-case suite: crash recovery, concurrent sessions, error
 // semantics, truncation, timeouts. Uses the fixture app and Calculator.
 import { spawn, execSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, sleep, check, failures, ROOT } from "./lib/client.mjs";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -202,6 +202,150 @@ if (!health.screenCapture) {
   const shot = await c.tool("desktop_screenshot", APP);
   check("screenshot: works with permission", shot.width > 0);
 }
+
+// 13. 一个"应用元素自己说没有窗口"的应用：读不到必须报错，不能报成功
+//
+// WeCom 和 WeChat 实测（2026-09-01）：应用元素的 AXWindows 返回空数组，
+// AXFocusedWindow 却是一个活着的窗口。scope:"app" 从应用元素往下走，一步也走不动，
+// 返回 window 缺失 / nodes 空 / texts 空 / complete:true —— 和"这个应用根本没有界面"
+// 长得一模一样。同一个应用隔几秒用默认的 scope:"window" 再读，整棵树都在。
+//
+// 这不是"少读到几个节点"，是**两个不同的事实用同一个形状回答**：agent 没有任何办法
+// 把"我没找到窗口"和"窗口是空的/窗口没了"分开，于是会当成后者继续往下做。
+// 契约：AXWindows 为空的应用，要么照样把它的焦点窗口读出来，要么大声报错。
+const BLIND_BIN = join(ROOT, "bin", "aom-blindwindows");
+const BLIND_SRC = join(ROOT, "test/fixture/blindwindows.swift");
+if (!existsSync(BLIND_BIN) || statSync(BLIND_BIN).mtimeMs < statSync(BLIND_SRC).mtimeMs) {
+  execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${BLIND_BIN}" "${BLIND_SRC}"`, {
+    stdio: "inherit",
+  });
+}
+try {
+  execSync("pkill -f aom-blindwindows");
+} catch {}
+let blind = spawn(BLIND_BIN, [], { stdio: "ignore" });
+await sleep(1500);
+const BLIND = { app: "aom-blindwindows" };
+
+// 前提：fixture 真的复现了那个形状。复现不了的话，下面几条断言测的是别的东西。
+const blindAx = await c.tool("desktop_ax", {
+  ...BLIND,
+  root: "app",
+  op: "get",
+  names: ["AXWindows", "AXFocusedWindow"],
+});
+check(
+  "前提：这个应用的 AXWindows 是空的，AXFocusedWindow 是活窗口",
+  blindAx.values?.AXWindows?.count === 0 && blindAx.values?.AXFocusedWindow?.role === "AXWindow",
+  JSON.stringify(blindAx.values)
+);
+
+const blindApp = await c.toolErr("desktop_query", { ...BLIND, scope: "app", max: 40 });
+check(
+  'scope:"app"：AXWindows 为空时回落到焦点窗口，而不是交一份空树',
+  (blindApp.ok?.nodes || []).some((n) => /Blind Button/.test(n.name || "")),
+  blindApp.error || JSON.stringify(blindApp.ok?.nodes || []).slice(0, 160)
+);
+const blindWin = await c.tool("desktop_query", { ...BLIND, max: 40 });
+check(
+  '两个 scope 不能对"这个应用有没有界面"给出相反的答案',
+  ((blindApp.ok?.nodes || []).length > 0) === (blindWin.nodes.length > 0),
+  `app=${(blindApp.ok?.nodes || []).length} window=${blindWin.nodes.length}`
+);
+check(
+  'scope:"app" 读到窗口就要报出窗口标题，null 是当时最误导人的那一格',
+  blindApp.ok?.window === "Blind Windows",
+  JSON.stringify(blindApp.ok?.window)
+);
+
+// until 也不能被吞掉：等待要么等到，要么明说没等到
+const blindUntil = await c.toolErr("desktop_query", {
+  ...BLIND,
+  scope: "app",
+  filter: { text: "Blind Button" },
+  until: { mode: "appear", timeout_ms: 4000 },
+});
+check(
+  'scope:"app" + until：等到了就说等到了，until 段不能消失',
+  blindUntil.ok?.until?.met === true && (blindUntil.ok?.nodes || []).length > 0,
+  blindUntil.error || JSON.stringify(blindUntil.ok?.until)
+);
+
+// 换成"哪个属性都不说"的模式：这时候确实没有窗口可读，那就必须报错
+blind.kill();
+await sleep(600);
+blind = spawn(BLIND_BIN, ["none"], { stdio: "ignore" });
+await sleep(1500);
+
+const nothing = await c.toolErr("desktop_query", { ...BLIND, scope: "app", max: 40 });
+check(
+  "一个窗口都找不到时：报错，而不是 complete:true 的空成功",
+  /no_windows/.test(nothing.error || ""),
+  nothing.error || JSON.stringify(nothing.ok)
+);
+check(
+  "…而且这条错误要说清是「没找到窗口」，不是「窗口是空的」，并给下一步",
+  /window/i.test(nothing.error || "") && /desktop_app|menubar|open/.test(nothing.error || ""),
+  nothing.error
+);
+const nothingWin = await c.toolErr("desktop_query", { ...BLIND, max: 40 });
+check(
+  "默认 scope 也一样：不能把应用元素的进程名冒充成窗口标题交出去",
+  /no_windows/.test(nothingWin.error || "") && nothingWin.ok?.window !== "aom-blindwindows",
+  nothingWin.error || JSON.stringify(nothingWin.ok)
+);
+
+// 等待没有窗口的应用：第一眼不能就把等待打死（窗口本来就可能是等出来的），
+// 但等到超时也不能报成"稳定了"——对着不存在的树，两次读一样毫无意义。
+const stableOnNothing = await c.toolErr("desktop_query", {
+  ...BLIND,
+  scope: "app",
+  until: { mode: "stable", timeout_ms: 2000 },
+  max: 40,
+});
+check(
+  "until stable 不会在「什么都没有」上宣布稳定",
+  /no_windows/.test(stableOnNothing.error || ""),
+  stableOnNothing.error || JSON.stringify(stableOnNothing.ok)
+);
+const looks = Number((stableOnNothing.error || "").match(/across (\d+) look/)?.[1] || 0);
+check(
+  "…但也不是第一眼就把等待打死：应用还在启动时，窗口本来就是等出来的",
+  looks >= 2,
+  `looks=${looks}`
+);
+// disappear 是唯一的例外，而且是故意的：等一个东西消失，窗口整个没了就是消失了。
+// 这条断言在这里，是为了让以后"把没窗口一律改成报错"的改动必须先看见它。
+const goneOnNothing = await c.toolErr("desktop_query", {
+  ...BLIND,
+  filter: { text: "Blind Button" },
+  until: { mode: "disappear", timeout_ms: 2000 },
+});
+check(
+  "until disappear：窗口整个没了算消失，但结果要说明是没有窗口",
+  goneOnNothing.ok?.until?.met === true && /no window|no_windows/i.test(goneOnNothing.ok?.hint || ""),
+  goneOnNothing.error || JSON.stringify(goneOnNothing.ok?.until) + " " + (goneOnNothing.ok?.hint || "")
+);
+// 真的一个窗口都没开的应用：这时候空结果才是实话，报错反而是错的。
+// 分辨这两件事不能只问无障碍树 —— 树本身就是可能在撒谎的那一方；窗口服务器是
+// 独立证人。（这条不是设计出来的，是 intercept 套件撞出来的：托管解除之后 helper
+// 自己的提示窗口没了，"读它还剩什么"是个正当的问题，答案就是"什么都没有"。）
+blind.kill();
+await sleep(600);
+blind = spawn(BLIND_BIN, ["nowindow"], { stdio: "ignore" });
+await sleep(1500);
+const reallyNothing = await c.toolErr("desktop_query", { ...BLIND, scope: "app", max: 40 });
+check(
+  "应用真的一个窗口都没开时：空结果是诚实的答案，不该报错",
+  !!reallyNothing.ok && (reallyNothing.ok.nodes || []).length === 0,
+  reallyNothing.error || JSON.stringify(reallyNothing.ok)
+);
+check(
+  "…而且说清了是「没开窗口」，不是「读失败了」",
+  /no window at all/.test(reallyNothing.ok?.hint || ""),
+  reallyNothing.ok?.hint || JSON.stringify(reallyNothing.ok)
+);
+blind.kill();
 
 fixture.kill();
 c.kill();

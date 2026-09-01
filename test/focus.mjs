@@ -14,7 +14,7 @@ import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
-  startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, machineIdle,
+  startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, waitMachineIdle,
   frontmostName,
 } from "./lib/client.mjs";
 
@@ -112,7 +112,7 @@ await sleep(900);
 // 这个功能明写的边界。人在场时它不还前台是对的，把那种情况判成失败，等于要求
 // 功能违反自己的设计。（全量跑里真撞上过一次：那一刻有人在点，userBlocked 就记着。）
 await c.tool("desktop_session", { op: "hold", ...APP, keyboard: false });
-if (!machineIdle()) {
+if (!(await waitMachineIdle())) {
   skipHid("前台归还用例 — 机器上有人在动，而「有人在动就不抢」正是这个功能的边界");
 } else {
   const beforeHeld = await front();
@@ -144,7 +144,7 @@ await c.tool("desktop_app", { op: "activate", app: userApp });
 await sleep(900);
 
 // ─────────────────────────────────── 4. 用户刚动过手，就不跟用户较劲
-if (machineIdle()) {
+if (await waitMachineIdle()) {
   const posted = postUserEvent("key 0", null); // 只为刷新"用户刚活动过"的时钟
   if (posted) {
     await steal();
@@ -165,7 +165,7 @@ if (machineIdle()) {
 
 // ─────────────────────────────────── 5. 打不过就停手
 // 同样只在没人碰机器时成立：一次都不还，自然也谈不上"还了三次才停手"。
-if (!machineIdle()) {
+if (!(await waitMachineIdle())) {
   skipHid("停手用例 — 机器上有人在动，此时本来就不该去抢");
 } else {
   await steal("Steal Front Repeatedly");

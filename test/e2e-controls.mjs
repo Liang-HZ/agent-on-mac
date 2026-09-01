@@ -6,7 +6,9 @@
 import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, sleep, check, checkHid, skipHid, failures, skips, ROOT } from "./lib/client.mjs";
+import {
+  startClient, sleep, check, checkHid, skipHid, failures, skips, ROOT, frontmostName,
+} from "./lib/client.mjs";
 
 // Rebuild when the SOURCE is newer, not merely when the binary is missing.
 // Building only when absent leaves a stale fixture running after every edit, and
@@ -37,7 +39,10 @@ if (!health.axTrusted) {
   c.kill();
   process.exit(0);
 }
-const frontBefore = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+// 问 System Events，不问 desktop_app{op:"list"}：后者只列常规应用，而**附属应用持有
+// 前台时 macOS 不会报告任何前台应用**，于是"前台是谁"在那一刻根本没有答案。收工时
+// 拿不到答案，这条断言就只能跳过——它在过去每一轮里就是这么消失的。
+const frontBefore = frontmostName();
 
 // toolErr returns {ok}|{error}; flatten so checkHid sees one shape either way
 const unwrap = (r) => (r.error ? { error: r.error } : r.ok);
@@ -280,18 +285,89 @@ check(
 // apps, so ask it rather than NSWorkspace.
 const topmost =
   execSync(`"${join(ROOT, "bin", "aom-zorder")}"`).toString().split("\n").filter(Boolean)[0] || "";
-const frontAfter = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
-if (/^aom-fixture /.test(topmost)) {
-  check("focus: the driven app was not left in front", false,
-    "aom-fixture is the topmost window at the end — that one IS us");
-} else if (frontAfter === frontBefore) {
-  check("focus: frontmost app untouched", true);
-} else {
-  skipHid(
-    `focus: the frontmost app moved ${frontBefore} -> ${frontAfter ?? "(none reported)"} while ` +
-      "the suite ran, and the driven app is not in front — not attributable to us"
-  );
+const frontAfter = frontmostName();
+// 我们**能**负责的那件事，任何时候都有答案，所以它任何时候都要留下一条断言：
+// 收工时最上面的窗口不能是我们驱动的那个。以前这条只在"违反了"的时候才记一笔，
+// 通过时反而什么都不留——于是整条用例看起来像是跳过了。
+check(
+  "focus: 收工时没有把被驱动的应用留在最前面",
+  !/^aom-fixture /.test(topmost),
+  topmost.slice(0, 60)
+);
+// "用户的前台应用还是开始时那个"这句话**永远无法归责**：人会切应用，这台机器上
+// 还可能有别的 agent 会话在驱动别的应用，而它们都不碰 HID 空闲计数器。把它写成断言，
+// 只会在别人动了的时候红——那是"测试在替别人背锅"，比跳过更糟。
+//
+// 能归责的命题只有一个，而且它任何时候都有答案：**没有把我们自己的应用留在前台**。
+// 上面用窗口服务器问过一次（它看得见附属应用），这里用 NSWorkspace 再问一次——
+// 两个独立的源，都必须说"不是我们"。前台从谁变成谁，只作为上下文打印出来。
+check(
+  "focus: 收工时前台不是我们驱动的应用",
+  !/aom-fixture/i.test(frontAfter || ""),
+  `${frontBefore} -> ${frontAfter}`
+);
+
+// ── cmd+<字母> 其实走的是菜单项：那就必须说清按了哪一项 ──────────────────────
+//
+// helper 碰到 cmd+<单字符>，只要应用有同键位的菜单项，按的就是那个菜单项，而不是把
+// 按键发给应用。多数应用上两者等价，不等价时这个翻译会**静默改变行为**：微信实测
+// （2026-09-01），cmd+a 命中了它的 File > Select All，焦点被从搜索框甩到会话列表，
+// 接着的打字变成列表首字母跳转，方向键把选中项挪走、打开了别的会话。
+//
+// "我发了 cmd+a" 和 "我按了 File > Select All" 是两条不同的信息，返回里只说
+// method:"menu_item" 等于只说了一半。契约两条：说清按的是哪一项；能关掉这个翻译。
+const BLIND = join(ROOT, "bin", "aom-blindwindows");
+const BLIND_SRC = join(ROOT, "test/fixture/blindwindows.swift");
+if (!existsSync(BLIND) || statSync(BLIND).mtimeMs < statSync(BLIND_SRC).mtimeMs) {
+  execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${BLIND}" "${BLIND_SRC}"`, {
+    stdio: "inherit",
+  });
 }
+try {
+  execSync("pkill -f aom-blindwindows");
+} catch {}
+const menuFixture = spawn(BLIND, [], { stdio: "ignore" });
+await sleep(1500);
+const MENUAPP = { app: "aom-blindwindows" };
+const menuState = async (prefix) =>
+  ((await c.tool("desktop_query", { ...MENUAPP, max: 60 })).texts || []).find((t) =>
+    t.startsWith(prefix)
+  ) ?? "";
+
+const viaMenu = await c.tool("desktop_input", { ...MENUAPP, keys: ["cmd+j"] });
+await sleep(400);
+const menuStep = (viaMenu.steps || [])[0] || {};
+check(
+  "cmd+<字母> 走菜单项时，返回里写明按的是哪一项",
+  menuStep.method === "menu_item" && /Blind Menu Action/.test(menuStep.menuItem || ""),
+  JSON.stringify(menuStep).slice(0, 200)
+);
+check(
+  "…而且说清了这是翻译，不是把按键发给了应用",
+  /not as a keystroke|menu:false/.test(menuStep.note || ""),
+  (menuStep.note || "").slice(0, 160)
+);
+check(
+  "…应用那边确实是菜单动作跑了，没有收到按键",
+  (await menuState("menu:")) === "menu: fired" && (await menuState("key:")) === "key: none",
+  `${await menuState("menu:")} / ${await menuState("key:")}`
+);
+
+// menu:false —— 调用方说的就是这个按键本身
+const viaKey = await c.tool("desktop_input", { ...MENUAPP, keys: ["cmd+j"], menu: false });
+await sleep(400);
+const keyStep = (viaKey.steps || [])[0] || {};
+check(
+  "menu:false 时不走菜单翻译",
+  keyStep.method !== "menu_item",
+  JSON.stringify(keyStep).slice(0, 160)
+);
+check(
+  "…应用真的收到了一个按键",
+  /^key: keydown-/.test(await menuState("key:")),
+  await menuState("key:")
+);
+menuFixture.kill();
 
 fixture.kill();
 c.kill();

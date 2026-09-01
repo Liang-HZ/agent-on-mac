@@ -57,6 +57,7 @@ fi
 
 cleanup() {
   pkill -x aom-fixture 2>/dev/null
+  pkill -f aom-blindwindows 2>/dev/null
   osascript -e 'tell application "TextEdit" to close every window saving no' \
             -e 'tell application "TextEdit" to quit' 2>/dev/null
   sleep 1.2
