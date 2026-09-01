@@ -15,7 +15,9 @@
 import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, check, failures, sleep, ROOT } from "./lib/client.mjs";
+import {
+  startClient, check, failures, sleep, ROOT, frontmostName, withForegroundRestored,
+} from "./lib/client.mjs";
 
 let skipped = 0;
 const skip = (why) => {
@@ -123,52 +125,60 @@ check(
   JSON.stringify(blockedAfter).slice(0, 140)
 );
 // The promise is visual too: a pause with no scrim and no button is one the user
-// can neither see nor revoke. The overlay is only drawn once the target's window
-// resolves through AX, which needs the app to be in front — and this suite runs an
-// ACCESSORY fixture precisely so it never takes the machine from the user.
+// can neither see nor revoke. The overlay is only drawn while the target app is in
+// FRONT — behind, there is nothing to cover and nothing to press.
 //
-// So this one assertion is the exception: on a FULL run (scripts/test.sh sets
-// AGENT_ON_MAC_TEST_FOREGROUND) we briefly bring the fixture forward to check it,
-// then hand focus straight back. On a --bg run it skips. That keeps the check from
-// being silently lost — which is what "0 failures" would have quietly meant if it
-// simply always skipped now.
+// 这条断言过去偶发跳过（实测 37 轮 2 次），根因是它的前置条件从来没人建立、也没人
+// 检查：
+//   · fixture 在 regular 模式下启动时调一次 NSApp.activate，不验证不重试。它偶尔
+//     不生效，这个应用就一直不在前台。
+//   · 唯一能补救的那条路——desktop_app activate——在用户接管期间是**必然被拒**的
+//     （activate ∈ MUTATING_COMMANDS，guardNotUserControlled 挡下）。实测 37 轮
+//     每一轮都拒，包括全部通过的那些。所以它从来没建立过任何前置条件。
+//   · 于是断言在 15 秒后悄悄降级成 skip，现场什么都不剩。
+// 现在：前台由应用自己建立（SIGUSR1，模拟"人在用自己的应用"），**等到**它真的到
+// 前台再取样；到不了就红，并说出那一刻在前台的是谁。全量跑里不再有跳过这条路。
 //
-// 这一段会**偶发地**走到下面的 skip（实测 7 次里 1 次）。根因未知，所以这里不猜着
-// 改行为——只把现场记全。一条"只能跳过的检查等于被悄悄删掉的检查"的断言，自己偶发
-// 变成了那样，而事后什么线索都不留，是这套件里最不该有的形状。
-//
-// 记三样，缺一样就定不了案：activate 到底成没成（原来被 toolErr 吞掉了）、那一刻
-// 前台真正是谁、以及 fixture 进程还活着吗（它可能被单实例守卫拒掉、或被人 Cmd+Q）。
-let activateOutcome = "not attempted";
-let frontAtCheck = "unknown";
-if (process.env.AGENT_ON_MAC_TEST_FOREGROUND === "1") {
-  const before = ((await c.tool("desktop_app", { op: "list" })).apps || []).find((a) => a.frontmost)?.name;
-  const act = await c.toolErr("desktop_app", { op: "activate", app: "aom-fixture" });
-  activateOutcome = act.error ? `error: ${String(act.error).slice(0, 120)}` : JSON.stringify(act.ok);
-  await sleep(900);
-  frontAtCheck =
-    ((await c.tool("desktop_app", { op: "list" })).apps || []).find((a) => a.frontmost)?.name ??
-    "(none)";
-  view = await c.tool("desktop_session", { op: "status" });
-  if (before) {
-    await c.toolErr("desktop_app", { op: "activate", app: before });
-    await sleep(600);
-  }
-}
-if (view.locks?.[0]?.frontmost) {
-  check(
-    "the overlay is back on screen, so the user can still see and revoke it",
-    Array.isArray(view.locks[0].chip) && Array.isArray(view.locks[0].scrim),
-    JSON.stringify(view.locks[0])
-  );
+// 复现（这条断言必须红，不能跳过）：
+//   AGENT_ON_MAC_TEST_FOREGROUND=1 AOM_FIXTURE_NO_FRONT=1 node test/continuity.mjs
+const FOREGROUND = process.env.AGENT_ON_MAC_TEST_FOREGROUND === "1";
+const site = () =>
+  `前台=${frontmostName()} · fixture 进程 ${
+    fixture.exitCode === null ? "还活着" : `已退出 exit=${fixture.exitCode}`
+  } · locks=${JSON.stringify(view.locks || [])}`;
+if (!FOREGROUND) {
+  // --bg 跑里 fixture 是 accessory，永远不会到前台，遮挡也就无从画起。这是这条
+  // 断言**唯一**合法的跳过理由，全量跑里不会走到。
+  skip(`overlay-redrawn assertion — --bg 跑，fixture 以 accessory 起，不会到前台  [现场：${site()}]`);
 } else {
-  skip(
-    "overlay-redrawn assertion — the fixture is not in front, so its window does not " +
-      "resolve and the overlay cannot be drawn either way" +
-      `  [现场：activate ${activateOutcome} · 检查那一刻前台是 ${frontAtCheck}` +
-      ` · fixture 进程 ${fixture.exitCode === null ? "还活着" : `已退出 exit=${fixture.exitCode}`}` +
-      ` · locks=${JSON.stringify(view.locks || [])}]`
-  );
+  const fixtureIsFront = async () =>
+    !!(await c.tool("desktop_session", { op: "status" })).locks?.[0]?.frontmost;
+  await withForegroundRestored(frontmostName(), fixtureIsFront, async () => {
+    // agent 想抢前台 —— 接管期间这必须被拒。以前这里调了 activate 却把返回值丢掉：
+    // 既没被当成断言，又让人误以为前置条件是它建立的。
+    const act = await c.toolErr("desktop_app", { op: "activate", app: "aom-fixture" });
+    check(
+      "接管期间 agent 抢不回前台（activate 是写操作，走 guardNotUserControlled）",
+      /takeover_by_user/.test(act.error || ""),
+      act.error ? String(act.error).slice(0, 110) : `没有被拒：${JSON.stringify(act.ok)}`
+    );
+
+    // 前置条件只能由应用自己建立。等它真的到前台，而不是睡一觉赌启动那次 activate
+    // 还在生效 —— 赌输的那 2/37 轮就是这么变成 skip 的。
+    fixture.kill("SIGUSR1");
+    for (let i = 0; i < 24; i++) {
+      await sleep(250);
+      view = await c.tool("desktop_session", { op: "status" });
+      if (view.locks?.[0]?.frontmost) break;
+    }
+    check(
+      "the overlay is back on screen, so the user can still see and revoke it",
+      view.locks?.[0]?.frontmost === true &&
+        Array.isArray(view.locks[0].chip) &&
+        Array.isArray(view.locks[0].scrim),
+      site()
+    );
+  });
 }
 
 await c.toolErr("desktop_session", { op: "release", app: "aom-fixture" });

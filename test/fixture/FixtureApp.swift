@@ -134,6 +134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   NSTableViewDelegate, NSTextViewDelegate
 {
   var window: NSWindow!
+  var frontSignal: DispatchSourceSignal?
   var status = NSTextField(labelWithString: "status: ready")
   var check = NSButton(checkboxWithTitle: "Fixture Checkbox", target: nil, action: nil)
   var radioA = NSButton(radioButtonWithTitle: "Radio Alpha", target: nil, action: nil)
@@ -430,9 +431,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     // accessory fixture could never exercise it. Opt-in only — every other suite
     // keeps the no-focus-steal behavior.
     if regularMode {
-      window.makeKeyAndOrderFront(nil)
-      NSApp.activate(ignoringOtherApps: true)
+      comeToFront()
+      // 让测试可以「像人一样」把这个应用叫到前台。为什么需要这条：
+      // agent 那条路（desktop_app activate）在用户接管期间是**必然被拒**的
+      // ——activate 属于 MUTATING_COMMANDS，guardNotUserControlled 会挡下，这正是
+      // 接管要保证的事。于是"这个应用在前台"这个前置条件，过去只能靠上面那一次
+      // 启动时的 activate 碰巧生效；它偶尔不生效（实测 37 轮里 2 次），断言就在
+      // 15 秒后悄悄降级成 skip，现场什么都不剩。信号是应用自己上前台，绕开
+      // agent 的闸而不是打洞——被托管的是 agent，不是这个应用自己。
+      signal(SIGUSR1, SIG_IGN)
+      let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+      src.setEventHandler { [weak self] in self?.comeToFront() }
+      src.resume()
+      frontSignal = src
     }
+  }
+
+  /// 上前台。AOM_FIXTURE_NO_FRONT=1 时什么都不做——这条缝是用来**确定性地**
+  /// 复现那个偶发跳过的：它把"启动时那次 activate 没生效"变成必然，从而让
+  /// 依赖这个前置条件的断言暴露出它到底会不会说话。
+  func comeToFront() {
+    guard ProcessInfo.processInfo.environment["AOM_FIXTURE_NO_FRONT"] != "1" else { return }
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
   }
 }
 
