@@ -1056,6 +1056,11 @@ func resolveSelector(_ raw: String, roots: [AXUIElement], scanCap: Int = 20000) 
   return current
 }
 
+/// Marks the one failure a wait must not die on: "I could not find a window to
+/// read". cmdQueryUntil catches it by this prefix, because a window that is not
+/// there yet is exactly what `until:{mode:"appear"}` exists to wait for.
+let NO_WINDOWS_PREFIX = "no_windows:"
+
 // MARK: - query (observation primitive)
 //
 // One traversal, three knobs: WHERE to look (scope / container), WHAT counts as a
@@ -1410,9 +1415,26 @@ func cmdQueryUntil(_ params: [String: Any]) throws -> [String: Any] {
   var lastSig: Set<String>? = nil
   var attempts = 0
   var wokeOn = "first-look"
+  // A window that is not there YET is the normal opening state of `appear` — the
+  // app is still launching — so a look that found no window may not kill the wait
+  // on the spot. Remember it instead and keep looking; how the wait ENDS is what
+  // depends on the mode.
+  var noWindow: String? = nil
   while true {
     attempts += 1
-    let r = try cmdQueryOnce(params)
+    var r: [String: Any]
+    do {
+      r = try cmdQueryOnce(params)
+      noWindow = nil
+    } catch let e as HelperError where e.message.hasPrefix(NO_WINDOWS_PREFIX) {
+      noWindow = e.message
+      r = [
+        "nodes": [[String: Any]](),
+        "stats": ["visited": 0, "emitted": 0, "truncated": false, "complete": false]
+          as [String: Any],
+      ]
+      if let target = try? resolveAppUnrecorded(params) { r["app"] = appInfo(target) }
+    }
     last = r
     let nodes = (r["nodes"] as? [[String: Any]]) ?? []
     var texts = (r["texts"] as? [String]) ?? []
@@ -1435,12 +1457,24 @@ func cmdQueryUntil(_ params: [String: Any]) throws -> [String: Any] {
     case "disappear":
       if nodes.isEmpty && texts.isEmpty {
         var out = r
+        // The one mode a missing window legitimately satisfies: waiting for
+        // something to go away, and the whole window went away. Still say WHICH
+        // of the two happened — "the row is gone" and "there is no window left to
+        // look in" lead to very different next steps.
+        if let n = noWindow { out["hint"] = n }
         out["until"] = [
           "mode": mode, "met": true, "attempts": attempts, "looks": attempts, "wokeOn": wokeOn,
         ]
         return out
       }
     case "stable":
+      // Two identical looks at a tree that was never found is not stability, it is
+      // the same nothing twice. Waiting on `stable` is how an agent decides the UI
+      // settled, so this is the exact place a missing window becomes "done".
+      if noWindow != nil {
+        lastSig = nil
+        break
+      }
       let sig = Set(nodes.map { signature($0) }).union(texts)
       if let prev = lastSig, prev == sig {
         var out = r
@@ -1465,6 +1499,13 @@ func cmdQueryUntil(_ params: [String: Any]) throws -> [String: Any] {
     } else {
       wokeOn = watch.wait(min(1.0, remaining)) ? "notification" : "poll"
     }
+  }
+  // The wait is over and the last look still found no window. For `appear` and
+  // `stable` that is not "the condition did not hold" — there was nothing for it
+  // to hold in, and met:false over an empty tree is the same lie one level up.
+  if let n = noWindow {
+    throw HelperError(
+      "\(n) Waited \(Int(timeout * 1000))ms across \(attempts) look(s); no window ever appeared.")
   }
   var out = last
   out["until"] = [
@@ -1505,6 +1546,10 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   var roots: [AXUIElement] = []
   var windowTitle: String? = nil
   var scopedTo: String? = nil
+  /// No window could be resolved and the walk is starting from the application
+  /// element instead. Whatever comes back from there is "nothing I could find",
+  /// which must never be handed over in the same shape as "nothing is there".
+  var noWindowRoot = false
 
   if let containerRef = params["container"] as? String {
     // No silent fall-back to the whole window: a container that cannot be honoured
@@ -1520,7 +1565,20 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     roots = [el]
     scopedTo = containerRef
   } else if scope == "app" {
-    roots = [axApp]
+    // "app" means every window — not the application element. Walking that element
+    // only reaches windows the app also lists in AXChildren, and two measured apps
+    // (WeCom com.tencent.WeWorkMac, WeChat com.tencent.xinWeChat, 2026-09-01) list
+    // them neither there nor in AXWindows while answering AXFocusedWindow with a
+    // live window: the walk emitted nothing and reported complete:true, seconds
+    // before the default scope returned the whole tree for the same app.
+    // allAXWindows already unions focused/main/AXWindows precisely because
+    // AXWindows cannot be trusted on its own — going around it was the bug.
+    let all = allAXWindows(axApp)
+    roots = all.isEmpty ? [axApp] : all
+    noWindowRoot = all.isEmpty
+    // One window: name it, like the window scope does. `window: null` next to an
+    // empty tree was the most misleading cell in that result.
+    if all.count == 1 { windowTitle = axString(all[0], kAXTitleAttribute as String) }
   } else if scope == "menubar" {
     guard let mb = axAttr(axApp, kAXMenuBarAttribute as String) else {
       throw HelperError("application has no menu bar")
@@ -1544,8 +1602,14 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       roots = [first]
     } else {
       roots = [axApp]
+      noWindowRoot = true
     }
-    windowTitle = roots.first.flatMap { axString($0, kAXTitleAttribute as String) }
+    // Only a real window may name the result: the application element answers
+    // AXTitle with the PROCESS name, which reads back as a window that does not
+    // exist ("window": "aom-blindwindows" over an empty tree — measured).
+    if !noWindowRoot {
+      windowTitle = roots.first.flatMap { axString($0, kAXTitleAttribute as String) }
+    }
   }
 
   // Electron/Chromium apps expose their tree only once an assistive client asks,
@@ -1605,6 +1669,34 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   let droppedTexts = max(0, texts.count - opts.maxLooseTexts)
   if texts.count > opts.maxLooseTexts { texts = Array(texts.prefix(opts.maxLooseTexts)) }
 
+  var noWindowHint: String? = nil
+  // Nothing found, and nothing to look inside. Two very different facts arrive
+  // here — "I could not find this app's window" and "this app has no window" —
+  // and the accessibility tree cannot tell them apart, because it is the thing
+  // that might be wrong. The window server is the independent witness.
+  if noWindowRoot && nodes.isEmpty && texts.isEmpty {
+    let visible = appRealWindows(pid)
+    if !visible.isEmpty {
+      // It is on screen and the tree will not admit it. Handing back an empty
+      // success here is what made a live WeChat window read as an app with no UI.
+      throw HelperError(
+        "\(NO_WINDOWS_PREFIX) \(app.localizedName ?? "pid \(pid)") has \(visible.count) window(s) "
+          + "that the window server knows about (on screen, or on another Space), but exposes "
+          + "none of them through AXFocusedWindow, AXMainWindow or "
+          + "AXWindows, and its application element has nothing under it. NOTHING WAS READ — this "
+          + "is not an empty window, it is an app whose accessibility tree hides its own windows. "
+          + "Look at it another way: desktop_screenshot plus desktop_pointer coordinates, "
+          + "scope:\"menubar\", or desktop_ax to read the elements directly.")
+    }
+    // Nothing in the tree and nothing on screen: the app really has nothing open.
+    // That is a legitimate answer — an overlay that was torn down, a document app
+    // with every window closed — so it stays a success, and says which it is.
+    noWindowHint =
+      "this app has no window at all right now — the window server has none for it either, on "
+      + "this Space or any other, so this is an app with nothing open, not a failed read. Open "
+      + "one with desktop_app {op:\"open\"} or wait for one with until:{mode:\"appear\"}."
+  }
+
   var out: [String: Any] = [
     "app": appInfo(app),
     "nodes": nodes,
@@ -1616,6 +1708,7 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       "complete": !state.truncated,
     ],
   ]
+  if let h = noWindowHint { out["hint"] = h }
   if !texts.isEmpty { out["texts"] = texts }
   if let t = windowTitle { out["window"] = t }
   if let s = scopedTo { out["scopedTo"] = s }
@@ -2097,7 +2190,16 @@ func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
 
 func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
-  guard let ref = params["ref"] as? String else { throw HelperError("missing ref") }
+  // A selector addresses the same element a ref does, without a read first — and
+  // it goes through the same funnel cmdDo uses, so the consent gate, the custody
+  // check and the destructive-label check all see exactly what they see for a ref.
+  // Addressing that works on one channel and not the other is a footnote nobody
+  // remembers at the moment they need it.
+  var refOpt = params["ref"] as? String
+  if refOpt == nil, let sel = params["selector"] as? String {
+    refOpt = try refFromSelector(params, sel: sel, requireOne: true)
+  }
+  guard let ref = refOpt else { throw HelperError("missing ref (or selector) — pass one of them") }
   guard let (el, pid) = try refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
@@ -2184,34 +2286,111 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
 // "window under pointer" event fields — with them unset (0), AppKit cannot map
 // the event to a window and drops it. Resolve the target window number from the
 // system window list and stamp it on every mouse/scroll event.
-func windowNumber(pid: pid_t, containing point: CGPoint, element: AXUIElement? = nil) -> Int? {
-  // Exact answer first: the element itself knows which window it is in.
-  if let el = element, let wid = axWindowID(el) { return Int(wid) }
-  guard
-    let infos = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
-      as? [[String: Any]]
-  else { return nil }
-  let candidates = infos.filter {
-    ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
-      && (($0[kCGWindowLayer as String] as? Int) ?? 1) == 0
+/// Which of this app's windows a click at `point` would VISIBLY land on.
+///
+/// The event-record channel addresses a WINDOW — it writes the window id and the
+/// window-relative coordinates into the event itself — so getting that window
+/// right IS the correctness of the coordinate path. The accessibility tree cannot
+/// be the source of it: an app's own popup, panel or dropdown is routinely absent
+/// from that tree while sitting plainly on top on screen. Measured on WeChat
+/// (com.tencent.xinWeChat, 2026-09-01): the search dropdown is a separate window,
+/// invisible to AXWindows and to desktop_app{op:"windows"}; a click aimed at a row
+/// in it was posted into the MAIN window underneath, opened the wrong conversation,
+/// and returned {"ok": true}. The window server sees every window there is, so it
+/// is the only thing that can answer this question.
+///
+/// Front-to-back, and deliberately NOT filtered to layer 0 — floating panels and
+/// popups live above it, and they are the whole point. Nothing on screen covering
+/// the point means the caller keeps its accessibility answer: clicking a window
+/// that is not on screen is something the record channel can legitimately do, and
+/// the window server has nothing to say about it.
+///
+/// The list form answers a second question the accessibility tree also cannot be
+/// trusted with — "does this app have ANY window on screen right now" — which is
+/// what separates "I could not find the window" from "there is no window".
+/// Menu-bar status items, open menus and popup chrome live at this layer and
+/// above (measured: this helper's own status item is layer 25, 33x24, "Item-0";
+/// a freshly started helper carries four such windows and no others). They are
+/// windows to the window server and they are NOT what anyone means by "does this
+/// app have a window open" — an app whose only window is its menu-bar icon has
+/// nothing open.
+let CHROME_WINDOW_LAYER = 25
+
+/// This app's windows as the window server sees them, front-to-back.
+///
+/// `option` picks the source, and the two differ in a way that decides
+/// correctness: **`.optionOnScreenOnly` is filtered by the user's current Space**,
+/// exactly like `kAXWindowsAttribute` (see DESIGN.md §7). An app sitting on
+/// another Space — which is what a full-screen app in front makes of every other
+/// app — reports NOTHING through it. Measured on WeChat with a full-screen window
+/// in front: 0 windows on-screen against 22 through `.optionAll`, one of which was
+/// the very window the click was aimed at.
+func appWindows(_ pid: pid_t, _ option: CGWindowListOption)
+  -> [(id: CGWindowID, frame: CGRect, layer: Int)]
+{
+  guard let infos = CGWindowListCopyWindowInfo(option, kCGNullWindowID) as? [[String: Any]]
+  else { return [] }
+  var out: [(id: CGWindowID, frame: CGRect, layer: Int)] = []
+  for w in infos {
+    guard (w[kCGWindowOwnerPID as String] as? Int) == Int(pid),
+      let num = w[kCGWindowNumber as String] as? Int,
+      let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+    else { continue }
+    // A fully transparent window is not what anyone is pointing at — apps keep
+    // invisible helper windows around, and they can be huge.
+    if let alpha = w[kCGWindowAlpha as String] as? Double, alpha <= 0.01 { continue }
+    let rect = CGRect(
+      x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+    // Pinpoint windows are plumbing, not something a person is looking at.
+    guard rect.width >= 2, rect.height >= 2 else { continue }
+    out.append((CGWindowID(num), rect, (w[kCGWindowLayer as String] as? Int) ?? 0))
   }
-  func contains(_ w: [String: Any]) -> Bool {
-    guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
-    return CGRect(
-      x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0
-    ).contains(point)
+  return out
+}
+
+/// Which of this app's windows a click at `point` would land on: the frontmost one
+/// covering it, at ANY layer — a dropdown or a floating palette is precisely what
+/// the caller is aiming at when they pass its coordinates.
+///
+/// On-screen first, because that list is the trustworthy one: everything in it is
+/// real and displayed. `.optionAll` is consulted only when the on-screen list has
+/// no answer, because it also carries stale windows an app never tore down (22-24
+/// for WeChat against 1 in the accessibility tree). That ordering matters both
+/// ways: trading the Space-filtered accessibility tree for the Space-filtered
+/// on-screen list would have MOVED this bug rather than fixed it, and reaching for
+/// `.optionAll` first would aim clicks at windows nobody can see. Where the second
+/// tier is wrong the click lands on a stale window and does nothing; where the old
+/// accessibility answer was wrong it landed on the window UNDERNEATH the target
+/// and did something to the user's data.
+func topAppWindow(_ pid: pid_t, at point: CGPoint) -> (id: CGWindowID, frame: CGRect)? {
+  for option in [CGWindowListOption.optionOnScreenOnly, .optionAll] {
+    let hits = appWindows(pid, option).enumerated().filter { $0.element.frame.contains(point) }
+    // LAYER first, list order second. "First in the list" is only front-to-back for
+    // windows the window server is currently DISPLAYING; for the ones it is not, the
+    // order means nothing — measured: an app with a layer-0 window and a layer-3
+    // panel over it, both off the on-screen list, lists the layer-0 window FIRST,
+    // and taking that one delivers the click underneath the panel, which is the very
+    // bug this function exists to fix. Layer is the window server's own stacking
+    // key, so it is what decides; within one layer the list order is the answer.
+    if let best = hits.min(by: {
+      $0.element.layer != $1.element.layer
+        ? $0.element.layer > $1.element.layer : $0.offset < $1.offset
+    }) {
+      return (best.element.id, best.element.frame)
+    }
   }
-  func onscreen(_ w: [String: Any]) -> Bool {
-    (w[kCGWindowIsOnscreen as String] as? Bool) == true
+  return nil
+}
+
+/// Does this app have a real window at all? Chrome does not count, and neither
+/// does the current Space: an app parked on another desktop still HAS its windows,
+/// and reporting "nothing open" for it is the same lie this check exists to catch.
+func appRealWindows(_ pid: pid_t) -> [(id: CGWindowID, frame: CGRect, layer: Int)] {
+  for option in [CGWindowListOption.optionOnScreenOnly, .optionAll] {
+    let real = appWindows(pid, option).filter { $0.layer < CHROME_WINDOW_LAYER }
+    if !real.isEmpty { return real }
   }
-  // apps keep phantom offscreen windows (buffers, panels) whose bounds can overlap
-  // the real one — an onscreen window containing the point always wins
-  let pick =
-    candidates.first(where: { onscreen($0) && contains($0) })
-    ?? candidates.first(where: contains)
-    ?? candidates.first(where: onscreen)
-    ?? candidates.first
-  return pick?[kCGWindowNumber as String] as? Int
+  return []
 }
 
 // PLATFORM FACT (measured): CGEventPostToPid delivers mouse events to the app,
@@ -2482,6 +2661,29 @@ func cmdTypeShell(_ params: [String: Any]) throws -> [String: Any] {
   return out
 }
 
+/// "File > Select All" — the path a person reads off the menu bar. A result that
+/// says only `method: "menu_item"` tells the caller a menu item was pressed but
+/// not WHICH: "I sent cmd+a" and "I pressed File > Select All" are different
+/// facts, and on apps where the menu command is not what the keystroke does in the
+/// focused control (measured on WeChat: cmd+a hit File > Select All, which threw
+/// focus out of the search field and into the conversation list) the difference is
+/// the whole story.
+func menuItemPath(_ el: AXUIElement) -> String {
+  var parts: [String] = []
+  var cursor: AXUIElement? = el
+  for _ in 0..<8 {
+    guard let c = cursor else { break }
+    if axString(c, kAXRoleAttribute as String) == (kAXMenuBarRole as String) { break }
+    if let t = axString(c, kAXTitleAttribute as String),
+      !t.trimmingCharacters(in: .whitespaces).isEmpty
+    {
+      parts.append(t)
+    }
+    cursor = axAttr(c, kAXParentAttribute as String).map { $0 as! AXUIElement }
+  }
+  return parts.reversed().joined(separator: " > ")
+}
+
 func findMenuItem(pid: pid_t, char: String, flags: CGEventFlags) -> AXUIElement? {
   let axApp = AXUIElementCreateApplication(pid)
   AXUIElementSetMessagingTimeout(axApp, 2.0)
@@ -2562,12 +2764,24 @@ func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
     }
     return try injectKey(code: code, flags: flags, pid: pid, combo: combo)
   }
-  if flags.contains(.maskCommand), keyName.count == 1,
+  // The menu route is a TRANSLATION, not a delivery detail: pressing the item
+  // dispatches the app's command, while the keystroke would have gone to whatever
+  // the app has focused. Usually the same thing; when it is not, the caller has to
+  // be able to see it — hence the item's own path in the result, and `menu:false`
+  // for callers who mean the keystroke and nothing else.
+  if flags.contains(.maskCommand), keyName.count == 1, (params["menu"] as? Bool) != false,
     let item = findMenuItem(pid: pid, char: keyName, flags: flags)
   {
     // works for app-level commands (New, Quit); document-level ones need activate:true
     if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
-      return ["pressed": combo, "method": "menu_item"]
+      let path = menuItemPath(item)
+      return [
+        "pressed": combo, "method": "menu_item", "menuItem": path,
+        "note": "\(combo) was delivered by pressing the menu item \"\(path)\", not as a "
+          + "keystroke. An app whose menu command differs from what the key does in the focused "
+          + "control will behave differently — pass menu:false to inject the key itself, or "
+          + "activate:true for document-level commands.",
+      ]
     }
   }
   return try injectKey(code: code, flags: flags, pid: pid, combo: combo)
@@ -2713,7 +2927,11 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
   var pid: pid_t
   var point: CGPoint
   var anchor: AXUIElement? = nil
-  if let ref = params["ref"] as? String {
+  var refOpt = params["ref"] as? String
+  if refOpt == nil, let sel = params["selector"] as? String {
+    refOpt = try refFromSelector(params, sel: sel, requireOne: true)
+  }
+  if let ref = refOpt {
     guard let (el, p) = try refs.lookup(ref) else {
       throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
     }
@@ -2777,13 +2995,22 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
 
-  // AX 里没有滚动条 —— 先试事件记录，不行再借焦点
-  if BackgroundPointer.status().available,
-    let el = anchor ?? elementAtScreenPoint(point, pid: pid), let win = ancestorWindow(el),
-    let wf = elementFrame(win), let wid = axWindowID(win), wf.contains(point)
+  // AX 里没有滚动条 —— 先试事件记录，不行再借焦点。
+  // 有 anchor（调用方点名了元素）时，窗口以那个元素为准；只给了坐标时，窗口以屏幕上
+  // 压在最上面的那个为准（见 topAppWindow）——"这个像素上的东西"就是这个意思。
+  var scrollDest: (id: CGWindowID, origin: CGPoint)? = nil
+  if anchor == nil {
+    scrollDest = topAppWindow(pid, at: point).map { (id: $0.id, origin: $0.frame.origin) }
+  }
+  if scrollDest == nil, let el = anchor ?? elementAtScreenPoint(point, pid: pid),
+    let win = ancestorWindow(el), let wf = elementFrame(win), let wid = axWindowID(win),
+    wf.contains(point)
   {
+    scrollDest = (id: wid, origin: wf.origin)
+  }
+  if BackgroundPointer.status().available, let d = scrollDest {
     if backgroundScroll(
-      at: point, window: wid, windowOrigin: wf.origin, dx: Int(dx), dy: Int(dy))
+      at: point, window: d.id, windowOrigin: d.origin, dx: Int(dx), dy: Int(dy))
     {
       return ["method": "event_record", "at": [Int(point.x), Int(point.y)], "activated": false]
     }
@@ -2822,13 +3049,20 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   var pid = app.processIdentifier
   var refPid: pid_t? = nil
   func pointFrom(_ prefix: String) throws -> CGPoint {
-    if let ref = params[prefix + "_ref"] as? String {
+    var refOpt = params[prefix + "_ref"] as? String
+    if refOpt == nil, let sel = params[prefix + "_selector"] as? String {
+      refOpt = try refFromSelector(params, sel: sel, requireOne: true)
+    }
+    if let ref = refOpt {
       guard let (el, p) = try refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
       refPid = p
       return try pointerPoint(el, ref: ref)
     }
     guard let x = params[prefix + "_x"] as? Double, let y = params[prefix + "_y"] as? Double
-    else { throw HelperError("missing \(prefix)_x/\(prefix)_y or \(prefix)_ref") }
+    else {
+      throw HelperError(
+        "missing \(prefix)_x/\(prefix)_y, \(prefix)_ref or \(prefix)_selector")
+    }
     return CGPoint(x: x, y: y)
   }
   let from = try pointFrom("from")
@@ -2838,15 +3072,22 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   // 拖拽和点击是同一件事的两半，没有理由一半后台一半抢焦点。条件是两端落在**同一个
   // 窗口**里：事件记录是按窗口寻址的，跨窗口的拖拽（把东西拖到另一个应用里）没法用
   // 这条路表达，那种情况老老实实回落。
-  if BackgroundPointer.status().available,
-    let el = elementAtScreenPoint(from, pid: pid), let win = ancestorWindow(el),
-    let wf = elementFrame(win), let wid = axWindowID(win),
-    wf.contains(from), wf.contains(to)
+  // Same window question as click_at, same answer: what is on top at the start
+  // point. Both ends still have to land in that one window — the record channel
+  // addresses a window, so a drag that leaves it cannot be expressed here.
+  var dragDest = topAppWindow(pid, at: from).map { (id: $0.id, frame: $0.frame) }
+  if dragDest == nil, let el = elementAtScreenPoint(from, pid: pid), let win = ancestorWindow(el),
+    let wf = elementFrame(win), let wid = axWindowID(win)
   {
-    if backgroundDrag(from: from, to: to, window: wid, windowOrigin: wf.origin) {
+    dragDest = (id: wid, frame: wf)
+  }
+  if BackgroundPointer.status().available, let d = dragDest,
+    d.frame.contains(from), d.frame.contains(to)
+  {
+    if backgroundDrag(from: from, to: to, window: d.id, windowOrigin: d.frame.origin) {
       return [
         "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
-        "method": "event_record", "activated": false, "window": Int(wid),
+        "method": "event_record", "activated": false, "window": Int(d.id),
       ]
     }
   }
@@ -2876,22 +3117,27 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   let point = CGPoint(x: x, y: y)
   let clicks = max(1, min((params["clicks"] as? Int) ?? 1, 3))
 
-  // Same two channels as the ref path. The hit test names the element under this
-  // pixel, and with it the window the click belongs to — which is all the
-  // event-record path needs. No cursor, no activation, and no requirement that
-  // this pixel be the topmost one on screen.
+  // Same two channels as the ref path. A bare coordinate means "whatever is at
+  // this pixel", so the delivery window is the one that is ON TOP there — asked of
+  // the window server, which unlike the accessibility tree can see every window an
+  // app has (see topAppWindow). The hit test stays as the fallback for the case the
+  // window server cannot speak to: a window that is not on screen at all, which
+  // this channel is still allowed to click.
   let hit = elementAtScreenPoint(point, pid: app.processIdentifier)
-  if BackgroundPointer.status().available, let el = hit,
-    let win = ancestorWindow(el), let wf = elementFrame(win), let wid = axWindowID(win),
-    wf.contains(point)
+  var dest = topAppWindow(app.processIdentifier, at: point).map { (id: $0.id, origin: $0.frame.origin) }
+  if dest == nil, let el = hit, let win = ancestorWindow(el), let wf = elementFrame(win),
+    let wid = axWindowID(win), wf.contains(point)
   {
+    dest = (id: wid, origin: wf.origin)
+  }
+  if BackgroundPointer.status().available, let d = dest {
     let ok = backgroundClick(
-      at: point, window: wid, windowOrigin: wf.origin, clicks: clicks,
+      at: point, window: d.id, windowOrigin: d.origin, clicks: clicks,
       right: (params["button"] as? String) == "right")
     if ok {
       return [
         "clicked": [Int(x), Int(y)], "clicks": clicks, "method": "event_record",
-        "activated": false, "window": Int(wid),
+        "activated": false, "window": Int(d.id),
       ]
     }
   }
@@ -2899,9 +3145,10 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   withOverlaySuppressed(app.processIdentifier) {
     hidMouse(
       at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
-      // The hit test already resolved what is at this pixel; its window is the one
-      // the click must reach — not merely "some window of this app".
-      clickCount: clicks, expectedWindow: hit.flatMap(axWindowID))
+      // The window that is on top at this pixel is the one the click must reach —
+      // not merely "some window of this app", and not the one the accessibility
+      // tree happened to name when something it cannot see is covering the point.
+      clickCount: clicks, expectedWindow: dest?.id ?? hit.flatMap(axWindowID))
   }
   try throwIfInterfered()
   return [
@@ -4449,6 +4696,17 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
       return (
         "在 (\(Int(x)),\(Int(y))) 按坐标点击，那个位置读不到任何控件 / "
           + "click at a point where nothing could be identified", "")
+    }
+    // The click goes to whatever window is on TOP at this pixel (see topAppWindow).
+    // When the tree cannot see that window, the element above belongs to something
+    // UNDERNEATH it, and reading ITS label answers confidently about a control the
+    // click will never reach — worse than reading nothing. Same fail-closed rule.
+    // (Compared on the element's OWN window id, so a sheet — which AX does expose,
+    // as its own window — matches and does not trip this.)
+    if let top = topAppWindow(pid, at: point), let elWin = axWindowID(el), elWin != top.id {
+      return (
+        "在 (\(Int(x)),\(Int(y))) 按坐标点击，压在最上面的那个窗口不在无障碍树里，读不到它上面是什么 / "
+          + "click at a point covered by a window this app does not expose", "")
     }
     if let hit = labelledIntent(el) { return hit }
     let title = (axString(el, kAXTitleAttribute as String) ?? "")

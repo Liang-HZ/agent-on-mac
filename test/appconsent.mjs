@@ -20,7 +20,7 @@ import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync, mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startClient, check, failures, sleep, ROOT } from "./lib/client.mjs";
+import { startClient, check, failures, skips, skipHid, humanIdleSeconds, waitMachineIdle, sleep, ROOT } from "./lib/client.mjs";
 
 function ensureBuilt(binName, srcRel) {
   const bin = join(ROOT, "bin", binName);
@@ -209,8 +209,15 @@ const settle = () => sleep(2800);
   const dir = stateDir();
   // Explicitly EMPTY seam: startClient defaults it on for every other suite, and
   // an empty value is how the helper knows no seam is in play.
+  // 这个面板是真的浮在屏幕上、等人回答的。机器前有人的时候，人会在我们读完之前
+  // 就把它答掉——那是正确行为，但断言就测不成了。先等人离开（最多 FG_WAIT_MS），
+  // 等到了就真跑，等不到才跳过：比一见到有人就跳过多测到很多次。
+  const idle = await waitMachineIdle();
   const c = await client({ AGENT_ON_MAC_STATE_DIR: dir, AGENT_ON_MAC_TEST_CONSENT: "" });
   const helperPid = (await c.tool("desktop_app", { op: "status" })).pid;
+  if (!idle) {
+    console.log(`  （机器上有人，空闲 ${humanIdleSeconds()}s —— 面板可能被人抢答）`);
+  }
   const pending = c.toolErr("desktop_query", APP); // blocks on the real panel
   await sleep(1800);
   const listed = execSync(`"${PANELPRESS}" list ${helperPid} || true`).toString().trim();
@@ -230,15 +237,35 @@ const settle = () => sleep(2800);
   await sleep(2100);
   const t2 = execSync(`"${PANELPRESS}" text ${helperPid} || true`).toString().trim();
   const s1 = secsIn(t1), s2 = secsIn(t2);
-  check(
-    "the countdown is live — it decreased between two reads",
-    Number.isFinite(s1) && Number.isFinite(s2) && s2 < s1,
-    `first=${s1} (${t1.slice(0, 90)}) second=${s2}`
-  );
+  // 这个面板是**真的**浮在屏幕上的，机器前有人的时候，人可以在我们按之前就把它答掉。
+  // 那是产品的正确行为，不是失败：面板本来就是给人答的。destructive 套件对同一件事
+  // 早就这么处理了——把它记成红色断言，等于让"有人在用自己的电脑"变成产品的错。
+  // （实测：人机空闲计数器全程 0–1.8s 跳动时，面板在 4.3s 就被答掉了。）
+  const answeredByHuman = /NO_PANEL/.test(t2) || /NO_PANEL/.test(t1);
+  if (answeredByHuman) {
+    skipHid(
+      `倒计时用例 — 面板在我们读第二次之前就被人答掉了（机器上有人，空闲 ` +
+        `${humanIdleSeconds()}s）。面板归人管，这不是产品的错`
+    );
+  } else {
+    check(
+      "the countdown is live — it decreased between two reads",
+      Number.isFinite(s1) && Number.isFinite(s2) && s2 < s1,
+      `first=${s1} (${t1.slice(0, 90)}) second=${s2}`
+    );
+  }
   const pressed = execSync(`"${PANELPRESS}" press ${helperPid} 允许一次 || true`)
     .toString().trim();
-  check("允许一次 is pressable the way a person would press it", /^PRESSED/.test(pressed), pressed);
+  if (/NO_PANEL/.test(pressed)) {
+    skipHid(
+      `允许一次 用例 — 面板已经被人答掉，没有东西可按了（空闲 ${humanIdleSeconds()}s）`
+    );
+  } else {
+    check("允许一次 is pressable the way a person would press it", /^PRESSED/.test(pressed), pressed);
+  }
   const r = await pending;
+  // 无论是我们按的还是人按的，被挡住的那条命令都必须拿到一个**人给的答案**并继续
+  // ——这一条任何情况下都要成立，所以它不跳过。
   check(
     "…and the blocked command completes with that human answer",
     !!r.ok,
@@ -250,5 +277,5 @@ const settle = () => sleep(2800);
 fixture.kill();
 for (const d of stateDirs) { try { execSync(`rm -rf "${d}"`); } catch {} }
 await sleep(300);
-console.log(`\n${failures()} failure(s)`);
+console.log(`\n${failures()} failure(s)${skips() ? `, ${skips()} skipped` : ""}`);
 process.exit(failures() > 0 ? 1 : 0);

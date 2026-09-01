@@ -93,6 +93,24 @@ check(
   JSON.stringify(path.nodes || []).slice(0, 160)
 );
 
+// 物理通道也得认 selector。desktop_do 认、desktop_pointer 不认的话，「够得着」
+// 在两条通道上就是两套规则：碰上只能靠点击驱动、AX 动作不管用的控件时，又得先读
+// 一遍才点得着 —— 而"先读一遍"正是 selector 存在的理由。
+const bySelClick = await c.tool("desktop_pointer", { ...APP, selector: "Button[name=Plain Button]" });
+await sleep(400);
+check(
+  "selector: desktop_pointer 也能直接按表达式点，不必先读",
+  (await status()) === "status: clicked:plain",
+  `${await status()} / ${JSON.stringify(bySelClick).slice(0, 140)}`
+);
+// 走的是同一个漏斗，所以歧义的处理也必须一模一样 —— 两套规则迟早会走形成一套半。
+const ambiguousPointer = await fails(() => c.tool("desktop_pointer", { ...APP, selector: "Row" }));
+check(
+  "selector: 指针通道命中多个时同样拒绝执行",
+  /ambiguous/.test(ambiguousPointer) && /#/.test(ambiguousPointer),
+  ambiguousPointer.slice(0, 160)
+);
+
 // 语法错误在动手之前就报，并且报的是语法
 const bad = await fails(() => c.tool("desktop_query", { ...APP, selector: "Row[text~" }));
 check(

@@ -714,6 +714,61 @@ if (!h.axTrusted) {
     /destructive_declined/.test(nowhere.error || ""),
     JSON.stringify(nowhere).slice(0, 220)
   );
+
+  // FAIL CLOSED, case 3: the pixel is covered by a window the tree cannot see.
+  //
+  // 事件是按窗口寻址投递的，投给的是屏幕上压在最上面的那个窗口。当那个窗口不在无障碍
+  // 树里（微信的搜索下拉正是如此），命中测试读到的是它**下面**那个控件的标签——于是
+  // 闸门对着一个点击永远到不了的控件做判断。那比什么都没读到更糟：它会自信地答错。
+  // 读不到就问，是这条路上早就定好的规矩，这一格只是把它补齐。
+  const blindBin = ensureBuilt("aom-blindwindows", "test/fixture/blindwindows.swift");
+  try {
+    execSync("pkill -f aom-blindwindows");
+  } catch {}
+  const overlay = spawn(blindBin, ["overlay"], { stdio: "ignore" });
+  await sleep(1500);
+  const OV = { app: "aom-blindwindows" };
+  const ovGeom = ((await c.tool("desktop_query", { ...OV, max: 60 })).texts || []).find((t) =>
+    t.startsWith("geom:")
+  );
+  const pr = ((ovGeom || "").match(/panel=(-?\d+),(-?\d+),(-?\d+),(-?\d+)/) || [])
+    .slice(1)
+    .map(Number);
+  if (pr.length !== 4) {
+    skipHid("click_at 被隐藏窗口盖住 — setup failed: fixture 没报出面板几何");
+  } else {
+    const covered = await c.toolErr("desktop_pointer", {
+      ...OV,
+      x: pr[0] + Math.floor(pr[2] / 2),
+      y: pr[1] + Math.floor(pr[3] / 2),
+    });
+    check(
+      "click_at 落点被一个 AX 看不见的窗口盖住时，同样失败偏安全",
+      /destructive_declined/.test(covered.error || ""),
+      JSON.stringify(covered).slice(0, 220)
+    );
+    check(
+      "…理由说的是「最上面那个窗口不在无障碍树里」，不是随便一句读不到",
+      /不在无障碍树里|does not expose/.test(covered.error || ""),
+      (covered.error || "").slice(0, 200)
+    );
+    // 而同一个应用里没有被盖住的点照常放行 —— 这一格必须是 target-specific 的，
+    // 否则"有个藏起来的窗口"就变成了整个应用的坐标点击都要问一遍。
+    const mr = ((ovGeom || "").match(/main=(-?\d+),(-?\d+),(-?\d+),(-?\d+)/) || [])
+      .slice(1)
+      .map(Number);
+    const clear = await c.toolErr("desktop_pointer", {
+      ...OV,
+      x: mr[0] + mr[2] - 40,
+      y: mr[1] + 40,
+    });
+    check(
+      "…同一个应用里没被盖住的点照常放行（闸门只针对那个落点）",
+      !/destructive_declined/.test(clear.error || ""),
+      JSON.stringify(clear).slice(0, 200)
+    );
+  }
+  overlay.kill();
   c.kill();
 }
 
@@ -739,6 +794,47 @@ if (!h.axTrusted) {
       r,
       `${JSON.stringify(r).slice(0, 140)} status=${await statusOf(c)}`
     );
+  }
+  c.kill();
+}
+
+// ======================================================================
+// 9e. …and the covered-point rule stays TARGET-specific: a sheet is a window of
+//     the same app sitting over its parent, and the tree DOES expose it, so the
+//     hit test reads the control that will actually receive the click. Confirming
+//     there would be a false alarm on the most ordinary modal in AppKit — and a
+//     gate that fires on ordinary work is a gate people switch off.
+// ======================================================================
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+  });
+  await c.tool("desktop_do", { ...APP, selector: "Button[name=Open Sheet]" });
+  await sleep(900);
+  const cancel = await centreOf(c, "Cancel Fixture");
+  if (!cancel) {
+    skipHid("click_at 落在 sheet 上 — setup failed: sheet 没打开或读不到按钮");
+  } else {
+    await resetStatus(c);
+    const r = await c.toolErr("desktop_pointer", { ...APP, x: cancel.x, y: cancel.y });
+    await sleep(500);
+    check(
+      "click_at 落在自家 sheet 上不误报（AX 认得这个窗口，读到的就是会被点到的控件）",
+      !/destructive_declined/.test(r.error || ""),
+      JSON.stringify(r).slice(0, 200)
+    );
+    checkHid(
+      "…而且那一下真的落在 sheet 上，把它关掉了",
+      (await statusOf(c)).includes("sheet:cancelled"),
+      r,
+      await statusOf(c)
+    );
+  }
+  // sheet 必须收工关掉：留着它，后面每个块的第一次读都会被一个模态挡住。
+  if ((await statusOf(c)).includes("sheet:") === false) {
+    await c.toolErr("desktop_do", { ...APP, selector: "Button[name=Cancel Fixture]" });
+    await sleep(500);
   }
   c.kill();
 }

@@ -122,6 +122,24 @@ if (USER_APP !== null && !machineIdle()) {
 // policy here is not what is under test.
 const STATE = mkdtempSync(join(tmpdir(), "aom-takeover-state-"));
 writeFileSync(join(STATE, "config.json"), JSON.stringify({ destructive: { mode: "allow" } }));
+/// 这套件必须把 fixture 顶到前台——于是它是一个人看得见、也点得到的真窗口，人随手
+/// 一个 Cmd+Q 就能把它关掉。那之后每一条断言都会以 "no running application" 抛出，
+/// 屏幕上留下的是一段 node 堆栈：它说的是"测试挂了"，而真相是"被测应用被人关了"。
+/// 这两件事必须分开说，否则下一个看日志的人会去查产品，而问题在椅子上。
+process.on("unhandledRejection", (e) => {
+  const msg = String(e?.message || e);
+  if (/no running application matching/.test(msg) && fixture.exitCode !== null) {
+    console.log(
+      `\nFAIL 套件未能跑完：fixture 在中途退出了（exit=${fixture.exitCode}）。` +
+        `\n     这多半不是产品的问题——它必须占前台，人按一次 Cmd+Q 或关掉窗口就会这样。` +
+        `\n     机器空闲下来再跑一遍；剩下的断言这一轮没有验证过。`
+    );
+    process.exit(1);
+  }
+  console.error(e);
+  process.exit(1);
+});
+
 const c = startClient({ AGENT_ON_MAC_STATE_DIR: STATE });
 await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
 HELPER_PID = (await c.tool("desktop_app", { op: "status" })).pid;
@@ -601,7 +619,31 @@ if (startFrame) {
       `scrim=${JSON.stringify(after)} window=${JSON.stringify(moved)}`
     );
   } else {
-    skip(`window-move tracking — window did not move (${JSON.stringify(dragged).slice(0, 90)})`);
+    // 后台通道投进应用事件队列的拖拽**不会**移动窗口：拖标题栏是窗口服务器的活儿，
+    // 不是应用自己处理的事件。但这条断言测的是**遮罩跟不跟随**，和窗口用什么方式
+    // 移动无关——用一次 AX 位置写入把它挪开，断言照样成立，而且每次都跑得到。
+    // （拖拽那一路仍然留着：它顺带测的是 agent 走 HID 时遮罩要让开。）
+    // 按角色取窗口元素：小预算的普通读取会先被按钮吃满，窗口节点排不进去。
+    const winNode = (
+      await c.tool("desktop_query", { ...APP, max: 3, filter: { roles: ["Window"], actionable: false } })
+    ).nodes?.find((n) => n.role === "AXWindow");
+    if (!winNode) {
+      skip(`window-move tracking — 读不到窗口元素 (${JSON.stringify(dragged).slice(0, 60)})`);
+    } else {
+      await c.tool("desktop_do", {
+        ref: winNode.ref,
+        set: { Position: [startFrame[0] + 70, startFrame[1] + 50] },
+      });
+      await sleep(900);
+      const moved2 = (await c.tool("desktop_app", { op: "windows", ...(APP) })).windows?.[0]?.frame;
+      const after2 = (await c.tool("desktop_session", { op: "status" })).locks?.[0]?.scrim;
+      check(
+        "scrim follows the window when it moves（AX 位置写入，确定性路径）",
+        moved2 && moved2.join(",") !== startFrame.join(",") &&
+          after2 && after2.join(",") === moved2.join(","),
+        `scrim=${JSON.stringify(after2)} window=${JSON.stringify(moved2)} start=${JSON.stringify(startFrame)}`
+      );
+    }
   }
 }
 

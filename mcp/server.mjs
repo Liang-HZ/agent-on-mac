@@ -186,8 +186,9 @@ const TOOLS = [
           type: "string",
           enum: ["window", "app", "menubar"],
           description:
-            "window (default, the focused one) / app (every window) / menubar (the menu bar," +
-            " whose items carry Press actions like any other node).",
+            "window (default, the focused one) / app (every window — resolved through" +
+            " focused+main+AXWindows, so an app whose AXWindows is empty still reads) / menubar" +
+            " (the menu bar, whose items carry Press actions like any other node).",
         },
         window: { description: "Window index (from scope:\"app\") or title substring." },
         container: {
@@ -239,7 +240,10 @@ const TOOLS = [
             " are the same X. mode: appear (the filter matches something) | disappear (it matches" +
             " nothing) | stable (two consecutive looks are identical — use after an action, not" +
             " a fixed sleep). timeout_ms default 5000. An unmet wait is NOT an error: you get" +
-            " until.met:false plus the last look, which is what tells you what to do next.",
+            " until.met:false plus the last look, which is what tells you what to do next." +
+            " The one exception is a wait that never found a WINDOW to look in (appear/stable):" +
+            " that is no_windows, an error, because there is no last look to attach and an empty" +
+            " tree would read as \"the UI is gone\".",
           properties: {
             mode: { type: "string", enum: ["appear", "disappear", "stable"] },
             timeout_ms: { type: "number" },
@@ -368,6 +372,15 @@ const TOOLS = [
           description:
             "Key combos, pressed in order: \"return\", \"cmd+a\", \"shift+tab\", \"escape\"…",
         },
+        menu: {
+          type: "boolean",
+          description:
+            "A cmd+<letter> combo is delivered by pressing the app's matching MENU ITEM when it" +
+            " has one (the result then carries method:\"menu_item\" and the item's path, e.g." +
+            " \"File > Select All\"). That dispatches the app's command rather than sending the" +
+            " key to whatever is focused — usually identical, but not on apps where the menu" +
+            " command means something else. Pass false to inject the keystroke itself.",
+        },
       },
     },
   },
@@ -399,14 +412,23 @@ const TOOLS = [
           description: "Default click.",
         },
         ref: { type: "string", description: "click/scroll: the node to act on." },
+        selector: {
+          type: "string",
+          description:
+            "click/scroll: address the node WITHOUT reading first — same grammar as" +
+            " desktop_query's selector, and the same funnel as desktop_do, so it must match" +
+            " exactly one element. Use from_selector/to_selector for drag.",
+        },
         x: { type: "number" },
         y: { type: "number" },
         clicks: { type: "number", description: "click: 2 double-clicks (default 1)." },
         button: { type: "string", enum: ["left", "right"], description: "click: default left." },
         from_ref: { type: "string" },
+        from_selector: { type: "string" },
         from_x: { type: "number" },
         from_y: { type: "number" },
         to_ref: { type: "string" },
+        to_selector: { type: "string" },
         to_x: { type: "number" },
         to_y: { type: "number" },
         dy: { type: "number", description: "scroll: negative scrolls down-page (default -5)." },
@@ -668,7 +690,7 @@ function routeOp(name, args) {
   // A pointer click with a ref goes through the ref-addressed path so the element
   // is hit-tested and the consent/destructive gates see the control's LABEL —
   // click_at would only have coordinates.
-  if (name === "desktop_pointer" && op === "click" && params.ref) {
+  if (name === "desktop_pointer" && op === "click" && (params.ref || params.selector)) {
     return ["click", { ...params, mouse: true }];
   }
   return [cmd, params];
