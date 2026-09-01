@@ -117,7 +117,118 @@ if (frontDoor) {
   );
 }
 
-// ─────────────────────────────── 5. 托管锁沿进程链上溯
+// ─────────────────────────────── 5. 真·跨进程：AX 树跨两个进程连起来
+//
+// 这一节曾被判定为"造不出 fixture"。判错了：NSAccessibilityRemoteUIElement 在
+// 运行时就有（只是没有公开头文件），Chromium 用的就是它，令牌双向交换之后得到的
+// 是和微信一模一样的形状——命中元素属于**另一个 pid**，父链跨进程回到宿主窗口，
+// 而宿主侧接缝在那条链上 CFEqual **认不出来**。产品代码里那条跨进程分支
+// （pid 不同 + governingPids 含宿主）到这里才第一次被真正跑到。
+const REMOTE = ensureBuilt("aom-remoteseam", "test/fixture/remoteseam.swift");
+try {
+  execSync("pkill -f aom-remoteseam");
+} catch {}
+// 渲染进程换个可执行名，否则按名字寻址会解析到它自己（真实微信是 WeChat /
+// WeChatAppEx 两个名字，这里照做）。
+const RENDER = join(ROOT, "bin", "aom-remoterender");
+execSync(`cp -f "${REMOTE}" "${RENDER}"`);
+try {
+  execSync("pkill -f aom-remoterender");
+} catch {}
+const remote = spawn(REMOTE, ["--render-bin", RENDER], { stdio: "ignore" });
+await sleep(2500); // 两个进程 + 令牌交换
+const RAPP = { app: "aom-remoteseam" };
+const rq = await c.tool("desktop_query", RAPP).catch((e) => ({ error: String(e) }));
+// 按 role + 精确名字挑，别用宽松匹配：窗口标题「Remote Seam」也含 Seam，会先被
+// 选中，于是断言去读窗口的 ownerPid（没有）、去按窗口（只是 Raise）——两条红得
+// 像功能没生效，实际是测试指错了对象。
+const rBtn = (rq.nodes || []).find(
+  (n) => n.role === "AXButton" && /^(Behind The Seam|Seam Pressed)$/.test(n.name || "")
+);
+check("跨进程：接缝后面的按钮读得到（自顶向下走不到它）", !!rBtn, textOf(rq).slice(0, 500));
+check(
+  "跨进程：节点标出真实归属 ownerPid，且它不是宿主 pid",
+  !!rBtn?.ownerPid && rBtn.ownerPid !== rq.app?.pid,
+  `ownerPid=${rBtn?.ownerPid} host=${rq.app?.pid}`
+);
+check(
+  "跨进程：容器也标明来路和归属",
+  (rq.containers || []).some((x) => x.seam === "hit_test" && x.ownerPid),
+  JSON.stringify(rq.containers)
+);
+if (rBtn) {
+  await c.tool("desktop_do", { ref: rBtn.ref });
+  await sleep(500);
+  const rAfter = await c.tool("desktop_query", RAPP);
+  check(
+    "跨进程：按下去真的落在另一个进程的按钮上",
+    (rAfter.nodes || []).some((n) => n.name === "Seam Pressed"),
+    JSON.stringify((rAfter.nodes || []).map((n) => n.name))
+  );
+}
+for (const n of ["aom-remoteseam", "aom-remoterender"]) {
+  try {
+    execSync(`pkill -f ${n}`);
+  } catch {}
+}
+remote.kill();
+
+// ─────────────────────────────── 6. 应用根本不发布的窗口
+//
+// 比接缝高一层的同一个病：整扇窗口对 AX 不存在。微信实测（2026-09-01）：首页左上角
+// 搜索框打字后弹出的结果面板（聊天记录/联系人/网页——这个应用最强的搜索入口）是一扇
+// 368x680 的独立窗口，AXWindows / AXFocusedWindow / 应用元素的 AXChildren 全都不列
+// 它，于是读到的是它下面的会话列表，结果一条都看不见。窗口服务器认得它，系统级命中
+// 测试进得去。blindwindows 的 overlay 模式就是这个形状。
+const BLIND = ensureBuilt("aom-blindwindows", "test/fixture/blindwindows.swift");
+try {
+  execSync("pkill -f aom-blindwindows");
+} catch {}
+const blind = spawn(BLIND, ["overlay"], { stdio: "ignore" });
+await sleep(1500);
+// 前提：这个功能只在窗口**真的在当前 Space 上显示**时成立——命中测试问的是屏幕。
+// 前台是全屏应用时，别的应用整个被 Space 过滤掉（在屏列表 0 个），那时读不到浮层
+// 是实话，不是回归。aom-zorder 读的就是在屏列表。
+const ZORDER = ensureBuilt("aom-zorder", "test/fixture/zorder.swift");
+const onScreen = execSync(`"${ZORDER}"`).toString();
+const blindOnScreen = /aom-blindwindows/.test(onScreen);
+const bq = blindOnScreen
+  ? await c.tool("desktop_query", { app: "aom-blindwindows", max: 100 }).catch((e) => ({
+      error: String(e),
+    }))
+  : {};
+if (!blindOnScreen) {
+  skipHid("浮层窗口用例 — fixture 的窗口不在当前 Space 的在屏列表里（前台是全屏应用），命中测试本来就够不着");
+} else {
+check(
+  "应用不发布的浮层窗口被接了回来（窗口服务器认得，AX 不认）",
+  (bq.attachedWindows || []).length > 0,
+  JSON.stringify({ attached: bq.attachedWindows, err: bq.error })
+);
+check(
+  "浮层里的按钮读得到，并且结果标明它是命中测试接来的",
+  (bq.nodes || []).some((n) => n.name === "Panel Target") &&
+    (bq.attachedWindows || []).every((w) => w.via === "hit_test"),
+  JSON.stringify((bq.nodes || []).map((n) => n.name))
+);
+const panelBtn = (bq.nodes || []).find((n) => n.name === "Panel Target");
+if (panelBtn) {
+  await c.tool("desktop_do", { ref: panelBtn.ref });
+  await sleep(400);
+  const bAfter = await c.tool("desktop_query", { app: "aom-blindwindows", max: 100 });
+  check(
+    "按下去落在浮层自己的按钮上，没有穿透到下面的主窗口",
+    textOf(bAfter).includes("btn: panel-button"),
+    (bAfter.texts || []).join(" | ").slice(0, 200)
+  );
+}
+}
+try {
+  execSync("pkill -f aom-blindwindows");
+} catch {}
+blind.kill();
+
+// ─────────────────────────────── 7. 托管锁沿进程链上溯
 // 接缝后面的元素属于渲染进程，ref 登记在宿主 pid 上，所以 ref 一路的闸自动
 // 覆盖。真正的后门是**直接寻址渲染进程**（{app:"WeChatAppEx"}）：用户接管了
 // 宿主，agent 换个 pid 继续开——governingPids 把这扇门关上。子进程副本就是
@@ -168,7 +279,7 @@ if (childFront) {
   check("解除托管后，子进程恢复可操作", okAfter.ok !== false, JSON.stringify(okAfter));
 }
 
-// ─────────────────────────────── 6. 第②档：显式索取、挪完还原、前台不变
+// ─────────────────────────────── 8. 第②档：显式索取、挪完还原、前台不变
 // 真实的第①档失效（应用元素拿命中测试兜底回菜单栏）成因未知、fixture 里造不出
 // ——AXWindows 清空都不行（实测）——所以这里用测试缝强制第①档报堵，只为检验
 // 第②档自己的机制。
@@ -199,9 +310,19 @@ check("对照前提：fixture 报出了自己的窗口位置", !!origPos, textOf
     await c2.tool("desktop_pointer", {
       ...APP, x: win[0] + win[2] - 12, y: win[1] + 8,
     }).catch(() => {});
-    const rightAfter = await c2
-      .tool("desktop_query", { ...APP, reach: "move_window" })
-      .catch((e) => ({ error: String(e) }));
+    // 重试两次：这台机器上可能有别的会话在注入真实事件，那种情况下守卫拒绝是**对**的，
+    // 分辨不出来。所以判据是"连着几次紧跟自己的点击都被拒"才算记账没生效。
+    let rightAfter = null;
+    for (let i = 0; i < 3; i++) {
+      rightAfter = await c2
+        .tool("desktop_query", { ...APP, reach: "move_window" })
+        .catch((e) => ({ error: String(e) }));
+      if (!/interference_aborted/.test(JSON.stringify(rightAfter))) break;
+      await waitMachineIdle();
+      await c2
+        .tool("desktop_pointer", { ...APP, x: win[0] + win[2] - 12, y: win[1] + 8 })
+        .catch(() => {});
+    }
     check(
       "agent 自己刚点过之后，第②档不把自己当成「有人在动」挡在门外",
       !/interference_aborted/.test(JSON.stringify(rightAfter)),

@@ -271,10 +271,35 @@ check(
   blindUntil.error || JSON.stringify(blindUntil.ok?.until)
 );
 
-// 换成"哪个属性都不说"的模式：这时候确实没有窗口可读，那就必须报错
+// 换成"哪个属性都不说"的模式。这里分两种，区别只有一个——**窗口在不在屏幕上**，
+// 而这个区别决定了两种完全不同的正确答案：
+//
+//   none    窗口还显示着 → 命中测试进得去，那就该读，并在 attachedWindows 里
+//           说明这部分不是普通遍历的产物（应用自己不发布这扇窗，我们绕过树进去的）
+//   hidden  窗口不显示   → 命中测试也够不着 → 这才是 no_windows：屏幕上有它、
+//           树里没有、我们也进不去，此时交空树等于把失败说成"这应用没界面"
 blind.kill();
 await sleep(600);
 blind = spawn(BLIND_BIN, ["none"], { stdio: "ignore" });
+await sleep(1500);
+
+const denied = await c.tool("desktop_query", { ...BLIND, scope: "app", max: 40 }).catch((e) => ({
+  error: String(e),
+}));
+check(
+  "应用一个属性都不承认、但窗口还在屏幕上：绕过树读到它，而不是报「没窗口」",
+  (denied.nodes || []).length > 0 && (denied.attachedWindows || []).length > 0,
+  JSON.stringify({ nodes: (denied.nodes || []).length, attached: denied.attachedWindows, err: denied.error })
+);
+check(
+  "…并且说明这部分是命中测试接来的，不伪装成一次普通遍历",
+  (denied.attachedWindows || []).every((w) => w.via === "hit_test"),
+  JSON.stringify(denied.attachedWindows)
+);
+
+blind.kill();
+await sleep(600);
+blind = spawn(BLIND_BIN, ["hidden"], { stdio: "ignore" });
 await sleep(1500);
 
 const nothing = await c.toolErr("desktop_query", { ...BLIND, scope: "app", max: 40 });

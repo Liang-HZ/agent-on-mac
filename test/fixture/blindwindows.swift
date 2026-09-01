@@ -14,7 +14,10 @@
 // 四种模式：
 //
 //   （默认）  AXWindows 空、AXFocusedWindow 是活窗口     —— 微信/企业微信的形状
-//   none     三个属性全空，什么都不承认（窗口还在屏幕上）—— 读失败了，必须报错
+//   none     三个属性全空，什么都不承认，但窗口**还在屏幕上** —— 命中测试进得去，
+//            读得到就该读，并在 attachedWindows 里说明是怎么进去的
+//   hidden   同上，但窗口 orderOut 不显示 —— 这才是 no_windows：屏幕上有、树里没有、
+//            也进不去，此时交空树就是把失败说成"这个应用没界面"
 //   nowindow 干脆一个窗口都不开                         —— 真的没有，空结果才是实话
 //   overlay  主窗口正常暴露，另一个面板浮在它上面、
 //            但对 AX 完全不存在                         —— 搜索下拉的形状
@@ -24,7 +27,12 @@
 import AppKit
 
 let modeArg = CommandLine.arguments.dropFirst().first ?? ""
-let hideEverything = modeArg == "none"
+/// `none` 和 `hidden` 都"什么属性都不承认"，区别只有一个：窗口在不在屏幕上。
+/// 这个区别现在决定了两种完全不同的正确答案——窗口还显示着，命中测试进得去，
+/// 读得到就该读（那是 attachedWindows 干的活）；窗口没在显示，命中测试也够不着，
+/// 那才是 no_windows：屏幕上有它、树里没有、我们也进不去。
+let hideEverything = modeArg == "none" || modeArg == "hidden"
+let hideAndUnmap = modeArg == "hidden"
 let overlayMode = modeArg == "overlay"
 /// 连窗口都不开：用来钉住"真的什么都没有"和"有窗口但 AX 不承认"是两件事。
 let noWindowAtAll = modeArg == "nowindow"
@@ -170,6 +178,8 @@ final class Delegate: NSObject, NSApplicationDelegate {
       window.orderOut(nil)  // 主窗口也离开在屏列表：跨 Space 时整个应用都不在
       o.orderOut(nil)
     }
+
+    if hideAndUnmap { window.orderOut(nil) }  // 真实存在、坐标有效，但不显示
 
     (NSApp as? BlindApp)?.realWindow = window
 

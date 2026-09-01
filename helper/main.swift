@@ -1267,6 +1267,63 @@ func pointIsCovered(_ p: CGPoint, by hostPid: pid_t) -> Bool {
   return false  // nothing there at all: not covered
 }
 
+/// Windows the WINDOW SERVER has for this app that the accessibility tree does
+/// not expose at all — one level up from the seam, same disease.
+///
+/// Measured (WeChat, 2026-09-01): typing in the main window's search box opens
+/// the results panel — 聊天记录 / 联系人 / 网页, the app's most capable search — as
+/// a separate 368x308 window at layer 3. AXWindows, AXFocusedWindow, AXMainWindow
+/// and the application element's AXChildren all omit it, so a read of "the app"
+/// returns the chat list underneath and the results are invisible. The window is
+/// real: the window server lists it, and a system-wide hit test into it lands on
+/// its AXList of matches, whose AXParent chain terminates at an AXWindow the app
+/// never published.
+///
+/// So: for every window-server window no AX root accounts for, hit-test its
+/// centre and take the AXWindow above the hit. Costs one CGWindowList call plus
+/// a hit test per unlisted window; nothing moves and nothing is focused.
+func unlistedWindowRoots(pid: pid_t, covered: [CGRect], limit: Int = 3)
+  -> [(root: AXUIElement, frame: CGRect)]
+{
+  var out: [(AXUIElement, CGRect)] = []
+  let sys = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(sys, 1.0)
+  for w in appRealWindows(pid) {
+    guard out.count < limit else { break }
+    let f = w.frame
+    // Too small to hold anything, or already accounted for by an AX root.
+    // "Accounted for" means an AX root IS this window — not that one geometrically
+    // contains it. A dropdown lives inside its parent window's rectangle, so a
+    // containment test skips exactly the windows this function exists to find.
+    guard f.width >= 60, f.height >= 60 else { continue }
+    if covered.contains(where: {
+      abs($0.minX - f.minX) < 4 && abs($0.minY - f.minY) < 4 && abs($0.width - f.width) < 4
+        && abs($0.height - f.height) < 4
+    }) { continue }
+    var hit: AXUIElement?
+    guard
+      AXUIElementCopyElementAtPosition(sys, Float(f.midX), Float(f.midY), &hit) == .success,
+      let h = hit, elementPid(h) == pid
+    else { continue }
+    // Climb to the window the hit belongs to, and require it to BE this window:
+    // a hit that walked out into some other window of the app would otherwise
+    // graft that window's tree in twice.
+    var cur: AXUIElement? = h
+    for _ in 0..<25 {
+      guard let c = cur else { break }
+      if axString(c, kAXRoleAttribute as String) == "AXWindow" {
+        guard let wf = elementFrame(c), abs(wf.minX - f.minX) < 4, abs(wf.minY - f.minY) < 4,
+          abs(wf.width - f.width) < 4, abs(wf.height - f.height) < 4
+        else { break }
+        if !out.contains(where: { CFEqual($0.0, c) }) { out.append((c, wf)) }
+        break
+      }
+      cur = axAttr(c, kAXParentAttribute as String).map { $0 as! AXUIElement }
+    }
+  }
+  return out
+}
+
 /// The move-window fallback: a read with a SIDE EFFECT, so it never runs from a
 /// plain query — only when the caller asked with reach:"move_window" (§ the
 /// query's one promise is that looking costs nothing).
@@ -2044,6 +2101,28 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
 
+  // A dropdown, popover or results panel the app never published (see
+  // unlistedWindowRoots). Skipped for menubar scope and for a container-scoped
+  // read, where the caller named exactly what to look at.
+  var attachedWindows: [[String: Any]] = []
+  if scope != "menubar", params["container"] == nil {
+    let covered = roots.compactMap { elementFrame($0) }
+    for extra in unlistedWindowRoots(pid: pid, covered: covered) {
+      roots.append(extra.root)
+      attachedWindows.append([
+        "frame": [
+          Int(extra.frame.minX), Int(extra.frame.minY),
+          Int(extra.frame.width), Int(extra.frame.height),
+        ],
+        "via": "hit_test",
+        "title": axString(extra.root, kAXTitleAttribute as String) ?? "",
+      ])
+    }
+    // Attaching a window means the read is no longer window-less, whatever the
+    // AX tree said: reporting no_windows now would be the old lie again.
+    if !attachedWindows.isEmpty { noWindowRoot = false }
+  }
+
   // Electron/Chromium apps expose their tree only once an assistive client asks,
   // and the FIRST enable after app launch takes 10-15s to populate (measured). A
   // later empty read on an app we have already read is a transient render state,
@@ -2194,6 +2273,10 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     }
     .prefix(8)
   if !containers.isEmpty { out["containers"] = Array(containers) }
+  // Say so when part of the answer came from a window the app does not publish:
+  // it is the difference between "this is the app's tree" and "this is the app's
+  // tree plus a panel I had to go around the tree to find".
+  if !attachedWindows.isEmpty { out["attachedWindows"] = attachedWindows }
   if let sheet = findActiveSheet(roots, pid: pid) { out["activeSheet"] = sheet }
   if movedWindow { out["reach"] = "move_window" }
   if !state.elided.isEmpty {
