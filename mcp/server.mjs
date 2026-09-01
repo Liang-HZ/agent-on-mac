@@ -261,6 +261,18 @@ const TOOLS = [
             timeout_ms: { type: "number" },
           },
         },
+        reach: {
+          type: "string",
+          enum: ["move_window"],
+          description:
+            "Fallback for cross-process embeds (web panels inside native apps) whose subtree" +
+            " a plain read cannot enter. The zero-disturbance entry — hit-testing into a sized" +
+            " container that publishes no children — always runs and costs nothing; when even" +
+            " that is blocked the result says so in `seamsBlocked`, and reach:\"move_window\"" +
+            " retries by briefly moving the window aside (restored after; the frontmost app" +
+            " does not change, but the window visibly flashes). That side effect is why it is" +
+            " opt-in and refused while someone is actively using the machine.",
+        },
         max: { type: "number", description: "Node budget (default 200)." },
         max_per_container: {
           type: "number",

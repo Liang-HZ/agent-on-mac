@@ -837,6 +837,10 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
     // owns, and the answer is whether it arrived. See BackgroundPointer.
     "backgroundPointer": bg.available ? "available" : "unavailable",
     "backgroundPointerNote": bg.note,
+    // Env-gated test seams that CHANGE BEHAVIOUR must be visible wherever health
+    // is read: a run with one active must never be mistaken for production
+    // behaviour (each affected result also marks itself, e.g. seamsBlocked.why).
+    "testSeams": TEST_SEAM_NO_TIER1 ? ["seam_no_tier1"] : [],
   ]
 }
 
@@ -1081,6 +1085,386 @@ let TEXT_ROLES: Set<String> = ["AXStaticText", "AXHeading"]
 /// Subroles that only restate the role — pure payload.
 let BORING_SUBROLES: Set<String> = ["AXTableRow", "AXStandardWindow", "AXOutlineRow"]
 
+// MARK: - cross-process seams
+//
+// Apps that embed another process's rendering (Chromium / WKWebView hosts —
+// WeChat's article pages and 搜一搜 panel are the measured case) hang the embedded
+// subtree under a host-side element whose AXParent link WORKS (climbing up from
+// inside the page reaches the host window) but whose AXChildren is always empty.
+// Every top-down traversal walks AXChildren, so the walk sees "nothing" where 801
+// readable, pressable nodes exist (measured, WeChat 4.1.x, 2026-09-01) — the same
+// read-failure-shaped-like-absence this file just finished stamping out elsewhere.
+//
+// The one entrance that does not use AXChildren is hit-testing:
+// AXUIElementCopyElementAtPosition descends into the seam, and once ANY element
+// inside is held, ordinary traversal works in both directions from it.
+//
+// Two hard-won rules govern the code below (both measured, both replacing earlier
+// wrong beliefs):
+//
+//   · Availability of the zero-disturbance probe FLIPS over time on the same app
+//     (usable right after the app was touched, gone after idling, back again) —
+//     and "AXWindows is empty" is NOT the cause (a fixture with empty
+//     accessibilityWindows() hit-tests fine). So: never predict per app, never
+//     cache a verdict in either direction. Try, then validate THIS attempt.
+//   · Validation is the ancestor chain, not the hit element's role: the app
+//     element answers a failed descent with the MENU BAR, and a role prefix would
+//     also misread a probe point that happens to land on the real menu bar.
+let SEAM_PROBE_ROLES: Set<String> =
+  CONTAINER_ROLES.union(["AXUnknown", "AXGroup", "AXLayoutArea", "AXWebArea"])
+
+/// Test seam: force the zero-disturbance probe to report "blocked" so the suite
+/// can exercise the move-window fallback. The genuine tier-1 failure exists (an
+/// app element that answers hit tests with its menu bar — measured on WeChat) but
+/// its trigger is unknown and could not be reproduced in a fixture, so the
+/// fallback's mechanics would otherwise be untestable. Gated on an env var no MCP
+/// command can set, like AGENT_ON_MAC_TEST_CONFIRM.
+let TEST_SEAM_NO_TIER1: Bool = {
+  guard let env = ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_NO_TIER1"],
+    !env.isEmpty
+  else { return false }
+  return true
+}()
+
+func elementPid(_ el: AXUIElement) -> pid_t {
+  var p: pid_t = 0
+  AXUIElementGetPid(el, &p)
+  return p
+}
+
+enum SeamDescent {
+  case attached(root: AXUIElement, owner: pid_t)
+  case blocked(String)
+}
+
+/// Judge one hit-test result: did it actually descend through THIS seam?
+func seamJudge(_ hit: AXUIElement, seam: AXUIElement, seamFrame: CGRect, hostPid: pid_t)
+  -> SeamDescent
+{
+  if CFEqual(hit, seam) {
+    // The container answered for itself: nothing behind it that hit-testing can
+    // reach. Deliberately NOT distinguished from "truly empty" — this code cannot
+    // tell those apart, so the report must not pretend to.
+    return .blocked("the hit test returned the container itself")
+  }
+  let hitPid = elementPid(hit)
+  var chain: [AXUIElement] = []
+  var cur: AXUIElement? = hit
+  for _ in 0..<40 {
+    guard let c = cur else { break }
+    if CFEqual(c, seam) {
+      // The chain passes through the seam: a real descent. The subtree root is
+      // the topmost element BELOW the seam, so one walk covers everything.
+      return .attached(root: chain.last ?? hit, owner: hitPid)
+    }
+    let r = axString(c, kAXRoleAttribute as String) ?? "?"
+    if r == "AXMenuBar" || r == "AXApplication" {
+      // The app element's fallback answer when it cannot descend — not a hit.
+      return .blocked("the hit test fell back to \(r) instead of descending")
+    }
+    if r == "AXWindow" {
+      // Reached the window without passing the seam. Cross-process, CFEqual may
+      // fail to recognise the host-side seam token in a chain fetched through the
+      // renderer — there, a differing pid is evidence of a descent, but only if
+      // that pid actually BELONGS to the host (its renderer child), proven by
+      // the same linkage the boundary gates use. Without that check, another
+      // app's window overlapping the probe point during the move-window pass
+      // would get its subtree attached as this app's content. Same-process, a
+      // chain that skips the seam means the hit landed on a sibling drawn over
+      // it: attaching that would duplicate nodes the walk already found — refuse.
+      if hitPid != hostPid, governingPids(hitPid).contains(hostPid) {
+        var root = hit
+        for e in chain where elementPid(e) == hitPid { root = e }
+        if let rf = elementFrame(root), rf.intersects(seamFrame.insetBy(dx: -8, dy: -8)) {
+          return .attached(root: root, owner: hitPid)
+        }
+      }
+      return .blocked("the hit test landed outside the container")
+    }
+    chain.append(c)
+    cur = axAttr(c, kAXParentAttribute as String).map { $0 as! AXUIElement }
+  }
+  return .blocked("the hit element's ancestor chain never reached a window")
+}
+
+/// Zero-disturbance probe: hit-test the APP element at the seam's centre. Costs
+/// one AX round-trip, moves nothing, needs no z-order.
+func seamProbe(_ seam: AXUIElement, frame f: CGRect, hostPid: pid_t) -> SeamDescent {
+  if TEST_SEAM_NO_TIER1 { return .blocked("tier-1 probe disabled by test seam") }
+  let app = AXUIElementCreateApplication(hostPid)
+  AXUIElementSetMessagingTimeout(app, 2.0)
+  var hit: AXUIElement?
+  let err = AXUIElementCopyElementAtPosition(app, Float(f.midX), Float(f.midY), &hit)
+  guard err == .success, let h = hit else {
+    return .blocked("the hit test failed (AXError \(err.rawValue))")
+  }
+  return seamJudge(h, seam: seam, seamFrame: f, hostPid: hostPid)
+}
+
+/// Screen points currently covered by no window at all (desktop excluded), in
+/// scan order. Used to park a window where a system-wide hit test must reach it.
+/// Several are returned rather than one: whether a parked window really ends up
+/// on top cannot be predicted from this snapshot — a window the scan could not
+/// see (another Space's, or one that appears in between) can still land over it —
+/// so the caller verifies after parking and moves on to the next candidate.
+func seamFreePoints(excluding hostPid: pid_t, limit: Int = 3) -> [CGPoint] {
+  let list =
+    (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
+  var covers: [CGRect] = []
+  for w in list {
+    let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+    let owner = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
+    // layer < 0 is the desktop; our own overlays and the target's windows do not
+    // block the probe (the target is the thing being moved there).
+    guard layer >= 0, owner != Int(hostPid), owner != Int(getpid()) else { continue }
+    if let b = w[kCGWindowBounds as String] as? [String: CGFloat] {
+      covers.append(
+        CGRect(
+          x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0))
+    }
+  }
+  var out: [CGPoint] = []
+  var displays = [CGDirectDisplayID](repeating: 0, count: 8)
+  var n: UInt32 = 0
+  CGGetActiveDisplayList(8, &displays, &n)
+  for i in 0..<Int(n) {
+    let b = CGDisplayBounds(displays[i])
+    var y = b.minY + 60.0  // below the menu bar
+    while y < b.maxY - 40 {
+      var x = b.minX + 40.0
+      while x < b.maxX - 40 {
+        let p = CGPoint(x: x, y: y)
+        if !covers.contains(where: { $0.insetBy(dx: -20, dy: -20).contains(p) }) {
+          out.append(p)
+          if out.count >= limit { return out }
+        }
+        x += 160
+      }
+      y += 120
+    }
+  }
+  return out
+}
+
+/// Is some OTHER app's window sitting over this point right now? The parked
+/// window has to be the topmost thing there, or the system-wide hit test answers
+/// for whoever is above it — the same confusion the pointer path's interference
+/// check exists to prevent, arriving through a read instead of a click.
+func pointIsCovered(_ p: CGPoint, by hostPid: pid_t) -> Bool {
+  let list =
+    (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
+  // Front-to-back, so the FIRST window containing the point is the one a hit test
+  // would answer for. Whose it is settles the question — checking only "does any
+  // other window overlap" would count windows sitting BEHIND ours as covering it.
+  for w in list {
+    let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+    let owner = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
+    guard layer >= 0, owner != Int(getpid()) else { continue }  // our own overlays don't count
+    guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+    let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+    if r.contains(p) { return owner != Int(hostPid) }
+  }
+  return false  // nothing there at all: not covered
+}
+
+/// The move-window fallback: a read with a SIDE EFFECT, so it never runs from a
+/// plain query — only when the caller asked with reach:"move_window" (§ the
+/// query's one promise is that looking costs nothing).
+///
+/// Escalation inside it is ordered by disturbance: first AXRaise (z-order only,
+/// nothing moves), then park the window at an uncovered point and probe there,
+/// restoring the position after. Writing AXPosition does not change the frontmost
+/// app (measured), but the window visibly flashes — that is the cost the caller
+/// opted into.
+/// Set a window's top-left and confirm it landed, retrying once. Moving a window
+/// is a request to the window server, not a guarantee: the first
+/// AXSetAttributeValue can be swallowed while the server is still settling a
+/// prior move (measured — a parked window that never came back). Restoring the
+/// user's window is not optional, so verify and repeat.
+///
+/// `exact` is the difference between the two callers. Restoring must land on the
+/// pixel. Parking must not demand it: the server legitimately ADJUSTS a request
+/// (measured — asking for y=123 on the second display returns 136, because that
+/// display's menu bar is 38pt and a title bar may not go under it). Treating that
+/// correction as a failed move is how a working park got reported as "the window
+/// server did not move the window".
+@discardableResult
+func setWindowOrigin(_ win: AXUIElement, to origin: CGPoint, exact: Bool = true) -> Bool {
+  let before = elementFrame(win)?.origin
+  for attempt in 0..<2 {
+    var p = origin
+    if let v = AXValueCreate(.cgPoint, &p) {
+      AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, v)
+    }
+    usleep(attempt == 0 ? 250_000 : 500_000)
+    guard let now = elementFrame(win)?.origin else { continue }
+    if abs(now.x - origin.x) <= 2, abs(now.y - origin.y) <= 2 { return true }
+    // Not where we asked. For a park, "somewhere else than it was" is enough —
+    // the probe point is re-derived from where the window actually IS.
+    if !exact, let b = before, abs(now.x - b.x) > 2 || abs(now.y - b.y) > 2 { return true }
+  }
+  return false
+}
+
+/// The top of a display's usable area, in CG (top-left origin) coordinates —
+/// i.e. below its menu bar, which is NOT a fixed height across displays.
+func displayUsableTop(_ bounds: CGRect) -> CGFloat {
+  let primaryHeight = NSScreen.screens.first?.frame.height ?? bounds.maxY
+  for s in NSScreen.screens {
+    // NSScreen is Cocoa (bottom-left origin, y up); CGDisplayBounds is top-left.
+    let cgY = primaryHeight - s.frame.maxY
+    guard abs(cgY - bounds.minY) < 2, abs(s.frame.minX - bounds.minX) < 2 else { continue }
+    return bounds.minY + (s.frame.maxY - s.visibleFrame.maxY)
+  }
+  return bounds.minY + 25
+}
+
+extension CGEvent {
+  /// The ONE way this helper puts an event on the shared HID stream. Going
+  /// through a single method is what keeps the ledger below honest: a raw
+  /// `post(tap: .cghidEventTap)` added later would inject without recording it,
+  /// and the guard that reads the ledger would then mistake us for a person.
+  func postAsAgent(tap: CGEventTapLocation = .cghidEventTap) {
+    noteOwnInjection()
+    post(tap: tap)
+  }
+}
+
+/// When this helper last posted a synthetic event to the shared HID stream.
+/// Every `.cghidEventTap` post updates it — see noteOwnInjection.
+var lastOwnInjection = Date.distantPast
+
+/// Call immediately before any post to `.cghidEventTap`. Posts to a specific pid
+/// do not need it: they never reach the HID stream and so cannot be mistaken for
+/// a person.
+func noteOwnInjection() { lastOwnInjection = Date() }
+
+/// Was a PERSON at the keyboard within the last `window` seconds?
+///
+/// Not the same question as secondsSinceUserInput, and deliberately a separate
+/// function rather than a change to it: that one answers "is anything moving",
+/// counts our own events on purpose, and is used to decide what NOT to do (never
+/// fight the user for focus) — being fooled by our own event costs one unreturned
+/// focus, the safe side of its trade-off. This one gates an action we take *on*
+/// the user's window, so being fooled by our own event costs the feature.
+///
+/// It cannot be answered by picking a different event store, either. Our clicks
+/// go out through `.cghidEventTap`, which feeds hidSystemState with exactly the
+/// event types a real hand produces — indistinguishable by source or type. The
+/// only thing that CAN tell them apart is our own record of what we sent, so the
+/// test is: real input newer than our last injection.
+func humanActiveRecently(window: Double = 1.2) -> Bool {
+  let types: [CGEventType] = [
+    .keyDown, .keyUp, .flagsChanged,
+    .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+    .otherMouseDown, .otherMouseUp,
+    .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+    .scrollWheel,
+  ]
+  let since =
+    types
+    .compactMap { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
+    .min() ?? Double.greatestFiniteMagnitude
+  guard since < window else { return false }
+  // Something happened recently. Ours, or theirs? Ours only if we injected at or
+  // after that moment; the 0.25s cushion covers the lag between posting and the
+  // counter reflecting it. When in doubt this errs toward "a person is here",
+  // which costs a refused read rather than a moved window under someone's hand.
+  let inputAt = Date().addingTimeInterval(-since)
+  return inputAt > lastOwnInjection.addingTimeInterval(0.25)
+}
+
+func seamReachByMoving(_ seam: AXUIElement, hostPid: pid_t) throws -> SeamDescent {
+  // The user's pointer might be ON this window. Moving it out from under them is
+  // the same class of harm the HID interference guard exists for.
+  guard !humanActiveRecently() else {
+    throw HelperError(
+      "interference_aborted: reach:\"move_window\" briefly moves the app's window, and "
+        + "someone is using the machine right now. Retry when it is idle, or read without "
+        + "reach.")
+  }
+  guard let winRef = axAttr(seam, kAXWindowAttribute as String) else {
+    return .blocked("the container reports no window to move")
+  }
+  let win = winRef as! AXUIElement
+  guard let wf = elementFrame(win), let sf = elementFrame(seam) else {
+    return .blocked("the container or its window has no readable frame")
+  }
+  let sys = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(sys, 2.0)
+  func probeAtCurrent() -> SeamDescent? {
+    guard let f = elementFrame(seam) else { return nil }
+    var hit: AXUIElement?
+    guard
+      AXUIElementCopyElementAtPosition(sys, Float(f.midX), Float(f.midY), &hit) == .success,
+      let h = hit
+    else { return nil }
+    if case let .attached(root, owner) = seamJudge(h, seam: seam, seamFrame: f, hostPid: hostPid) {
+      return .attached(root: root, owner: owner)
+    }
+    return nil
+  }
+  // 1. Raise only. If the window is already reachable at its own position, no
+  //    movement is needed at all.
+  AXUIElementPerformAction(win, "AXRaise" as CFString)
+  usleep(350_000)
+  if let got = probeAtCurrent() { return got }
+  // 2. Park at an uncovered point, probe, restore. Try a few points: whether the
+  //    parked window really ends up on top is not predictable from a snapshot,
+  //    so each attempt is CHECKED against the window server rather than assumed.
+  let candidates = seamFreePoints(excluding: hostPid)
+  guard !candidates.isEmpty else {
+    return .blocked(
+      "every screen point is covered by other windows, so there is nowhere to park the "
+        + "window for a system-wide hit test")
+  }
+  let seamOffset = CGPoint(x: sf.midX - wf.minX, y: sf.midY - wf.minY)
+  let orig = wf.origin
+  // Registered BEFORE the first move: if anything below throws or returns early,
+  // the user's window still goes back. Verified and retried — see setWindowOrigin.
+  defer { setWindowOrigin(win, to: orig) }
+  var lastWhy = "the hit test could not get in with the window parked clear"
+  for free in candidates {
+    var park = CGPoint(x: free.x - seamOffset.x, y: free.y - seamOffset.y)
+    // Clamp so the whole window still fits on the display holding the probe
+    // point. Ask for an origin that would hang off the edge and the window server
+    // puts it somewhere else entirely — the verified write then fails and this
+    // reports "could not move" when the real fault was our arithmetic. (Measured:
+    // a seam near the window's bottom pushes the origin above the menu bar.)
+    var displays = [CGDirectDisplayID](repeating: 0, count: 8)
+    var dcount: UInt32 = 0
+    CGGetActiveDisplayList(8, &displays, &dcount)
+    for i in 0..<Int(dcount) {
+      let b = CGDisplayBounds(displays[i])
+      guard b.contains(free) else { continue }
+      let top = displayUsableTop(b)
+      park.x = min(max(park.x, b.minX), max(b.minX, b.maxX - wf.width))
+      park.y = min(max(park.y, top), max(top, b.maxY - wf.height))
+      break
+    }
+    guard setWindowOrigin(win, to: park, exact: false) else {
+      lastWhy = "the window server did not move the window to the probe position"
+      continue
+    }
+    usleep(650_000)  // let the move settle before hit tests are taken at the new spot
+    // A system-wide hit test answers for whatever is TOPMOST at the point, so a
+    // window that landed under something else would silently hand back another
+    // app's element. Ask the window server who is actually on top there first.
+    guard let seamNow = elementFrame(seam) else {
+      lastWhy = "the container stopped reporting a frame while the window was parked"
+      continue
+    }
+    let mid = CGPoint(x: seamNow.midX, y: seamNow.midY)
+    guard topAppWindow(hostPid, at: mid) != nil, !pointIsCovered(mid, by: hostPid) else {
+      lastWhy = "another window covered the container at the probe position"
+      continue
+    }
+    if let got = probeAtCurrent() { return got }
+    lastWhy = "the hit test could not get in with the window parked clear"
+  }
+  return .blocked("the container has a size but publishes no children, and " + lastWhy)
+}
+
 struct QueryOpts {
   var maxNodes = 200
   /// No single container may eat the whole budget. Without this, one 99-row list
@@ -1099,6 +1483,11 @@ struct QueryOpts {
   var visibleOnly = false
   var skipWebAreas = false
   var includeMenubar = false
+  /// Hit-test probes into seams per query. Each costs one AX round-trip on a
+  /// container that already answered "no children", so the cap is small — it
+  /// bounds waste on ordinary empty furniture, not on real seams (a window
+  /// rarely has more than one embedded panel).
+  var maxSeamProbes = 4
 }
 
 struct QueryState {
@@ -1115,6 +1504,11 @@ struct QueryState {
   var containers: [String: [String: Any]] = [:]  // ref -> {role, name, count}
   var perContainer: [String: Int] = [:]
   var elided: [String: Int] = [:]
+  /// Seam bookkeeping. Attempts are counted so the per-query cap holds; blocked
+  /// seams keep their element so the move-window pass can come back for them.
+  var seamProbes = 0
+  var seamsAttached = 0
+  var seamsBlocked: [(ref: String, el: AXUIElement, frame: CGRect, role: String, why: String)] = []
 }
 
 func nodeName(_ el: AXUIElement) -> String? {
@@ -1129,6 +1523,13 @@ func describeNode(
   opts: QueryOpts
 ) -> [String: Any] {
   var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role]
+  // Registration is under the pid the user ASKED about (the host app), because
+  // that is the pid every boundary gate — consent, takeover lock, destructive
+  // confirm — is keyed on; a seam-attached node registered under its renderer
+  // pid would slip past a lock the user put on the host. The fact of the other
+  // process stays visible: ownership and identity are separately queryable.
+  let realPid = elementPid(el)
+  if realPid != 0, realPid != pid { d["ownerPid"] = Int(realPid) }
   if let sub = axString(el, kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
     d["subrole"] = sub
   }
@@ -1222,6 +1623,37 @@ func queryWalk(
     }
   }
 
+  var children = axChildren(el)
+  // A sizeable container that answers "no children" is the cross-process seam
+  // shape (see MARK: cross-process seams). Probe it — every time, uncached: the
+  // probe's availability flips on the same app within minutes, so a remembered
+  // verdict is wrong in both directions (a cached "no" pays the fallback for
+  // nothing; a cached "yes" silently hands back the menu bar as a result).
+  if children.isEmpty, state.seamProbes < opts.maxSeamProbes,
+    SEAM_PROBE_ROLES.contains(role), !(role == "AXWebArea" && opts.skipWebAreas),
+    let sf = elementFrame(el), sf.width >= 80, sf.height >= 80
+  {
+    state.seamProbes += 1
+    let ref = refs.register(el, pid: pid)
+    switch seamProbe(el, frame: sf, hostPid: pid) {
+    case .attached(let root, let owner):
+      children = [root]
+      childContainer = ref
+      var entry =
+        state.containers[ref]
+        ?? ["ref": ref, "role": role, "name": nodeName(el) ?? "", "nodes": 0]
+      // Attached subtrees must say so — a result that pretends the walk found
+      // this on its own would hide both the mechanism and its cost from whoever
+      // debugs it next.
+      entry["seam"] = "hit_test"
+      if owner != pid { entry["ownerPid"] = Int(owner) }
+      state.containers[ref] = entry
+      state.seamsAttached += 1
+    case .blocked(let why):
+      state.seamsBlocked.append((ref: ref, el: el, frame: sf, role: role, why: why))
+    }
+  }
+
   let cap = capability(el, role: role)
   let isNode = cap.isActionable || !opts.actionableOnly
   // A window, a scroll area or a table is structure: it is addressable (a window
@@ -1237,7 +1669,7 @@ func queryWalk(
   }
   let firstDescendantSlot = state.nodes.count
   var childText: [String] = []
-  for child in axChildren(el) {
+  for child in children {
     childText += queryWalk(
       child, pid: pid, depth: depth + 1, container: childContainer, opts: opts, state: &state)
   }
@@ -1664,6 +2096,40 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     if state.emitted > 0 || loose.count > 2 { break }
   }
   if state.emitted > 0 { warmApps.insert(pid) }
+
+  // The move-window fallback for seams the zero-disturbance probe could not
+  // enter. Opt-in only: a plain query promises to move nothing, and this moves
+  // the app's window (briefly, restored after — the frontmost app is unchanged,
+  // measured, but the flash is real). Capped at two seams; each costs ~1s.
+  var movedWindow = false
+  if (params["reach"] as? String) == "move_window", !state.seamsBlocked.isEmpty {
+    var still: [(ref: String, el: AXUIElement, frame: CGRect, role: String, why: String)] = []
+    for (i, blocked) in state.seamsBlocked.enumerated() {
+      if i >= 2 || state.truncated {
+        still.append(blocked)
+        continue
+      }
+      switch try seamReachByMoving(blocked.el, hostPid: pid) {
+      case .attached(let root, let owner):
+        movedWindow = true
+        var entry =
+          state.containers[blocked.ref]
+          ?? [
+            "ref": blocked.ref, "role": blocked.role,
+            "name": nodeName(blocked.el) ?? "", "nodes": 0,
+          ]
+        entry["seam"] = "move_window"
+        if owner != pid { entry["ownerPid"] = Int(owner) }
+        state.containers[blocked.ref] = entry
+        state.seamsAttached += 1
+        _ = queryWalk(
+          root, pid: pid, depth: 1, container: blocked.ref, opts: opts, state: &state)
+      case .blocked(let why):
+        still.append((blocked.ref, blocked.el, blocked.frame, blocked.role, why))
+      }
+    }
+    state.seamsBlocked = still
+  }
   let nodes = state.nodes.compactMap { $0 }.filter { !$0.isEmpty }
   var texts = Array(loose.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty })
   let droppedTexts = max(0, texts.count - opts.maxLooseTexts)
@@ -1718,7 +2184,9 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       if let ref = e["ref"] as? String, let n = state.elided[ref], n > 0 { e["elided"] = n }
       return e
     }
-    .filter { (($0["nodes"] as? Int) ?? 0) >= 3 || ($0["elided"] as? Int) != nil }
+    .filter {
+      (($0["nodes"] as? Int) ?? 0) >= 3 || ($0["elided"] as? Int) != nil || $0["seam"] != nil
+    }
     .sorted {
       let a = (($0["nodes"] as? Int) ?? 0) + (($0["elided"] as? Int) ?? 0)
       let b = (($1["nodes"] as? Int) ?? 0) + (($1["elided"] as? Int) ?? 0)
@@ -1727,6 +2195,7 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     .prefix(8)
   if !containers.isEmpty { out["containers"] = Array(containers) }
   if let sheet = findActiveSheet(roots, pid: pid) { out["activeSheet"] = sheet }
+  if movedWindow { out["reach"] = "move_window" }
   if !state.elided.isEmpty {
     let total = state.elided.values.reduce(0, +)
     out["elided"] = total
@@ -1740,6 +2209,44 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       "budget reached — the nodes left out have NO ref and cannot be acted on (they are not "
       + "absent). Narrow the scope instead of guessing: pass `container` with a ref from "
       + "`containers`, or filter by roles/text."
+  }
+  // Blocked seams: a container with a real size that publishes no children AND
+  // resisted the hit test. Reported only when it plausibly matters — the caller
+  // asked to reach, or the container covers a fair share of its window — so
+  // ordinary empty furniture does not dress every result in warnings. The report
+  // deliberately does not claim the container is empty: this code cannot tell
+  // "empty" from "unreadable", and claiming to know which is the exact lie this
+  // whole shape exists to avoid. (After the elided/truncated hints, on purpose:
+  // this one carries them along instead of being overwritten.)
+  if !state.seamsBlocked.isEmpty {
+    let winArea = roots.first.flatMap { elementFrame($0) }.map { $0.width * $0.height } ?? 0
+    let reachAsked = (params["reach"] as? String) == "move_window"
+    let worth = state.seamsBlocked.filter {
+      reachAsked || (winArea > 0 && $0.frame.width * $0.frame.height >= winArea * 0.25)
+    }
+    if !worth.isEmpty {
+      out["seamsBlocked"] = worth.map { b -> [String: Any] in
+        [
+          "ref": b.ref, "role": b.role, "why": b.why,
+          "frame": [Int(b.frame.minX), Int(b.frame.minY), Int(b.frame.width), Int(b.frame.height)],
+        ]
+      }
+      let prior = (out["hint"] as? String).map { $0 + " ALSO: " } ?? ""
+      out["hint"] =
+        prior
+        + (reachAsked
+          ? "a container with a size publishes no children, and the hit test could not get in "
+            + "even after moving the window. "
+          : "a container with a size publishes no children, and the zero-disturbance hit test "
+            + "could not get in — this is the cross-process embed shape (web panels in native "
+            + "apps), where the subtree exists but is only reachable by hit-testing. Retry with "
+            + "reach:\"move_window\" (briefly moves the window, restored after; the frontmost "
+            + "app does not change). ")
+        + "NOTHING behind it was read — an empty look inside it means \"could not read\", "
+        + "not \"nothing there\". A background desktop_pointer click on the app's window "
+        + "sometimes wakes its accessibility exposure; that costs a real click, so it is "
+        + "your call, not this tool's."
+    }
   }
   if state.webAreasSkipped > 0 {
     out["handoff"] = [
@@ -2573,7 +3080,7 @@ func hidMouse(
       if lastInterference != nil { return }
       CGEvent(
         mouseEventSource: src, mouseType: downType, mouseCursorPosition: point,
-        mouseButton: button)?.post(tap: .cghidEventTap)
+        mouseButton: button)?.postAsAgent()
       usleep(80_000)
       let steps = 12
       for i in 1...steps {
@@ -2582,13 +3089,13 @@ func hidMouse(
           x: point.x + (to.x - point.x) * t, y: point.y + (to.y - point.y) * t)
         CGEvent(
           mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p,
-          mouseButton: button)?.post(tap: .cghidEventTap)
+          mouseButton: button)?.postAsAgent()
         usleep(15_000)
       }
       pointerStillAt(to, "at the end of the drag")
       CGEvent(
         mouseEventSource: src, mouseType: upType, mouseCursorPosition: to,
-        mouseButton: button)?.post(tap: .cghidEventTap)
+        mouseButton: button)?.postAsAgent()
     } else {
       // Warp first, then click. A click event carries a position, but the window
       // it lands on is resolved from where the pointer actually IS — relying on the
@@ -2608,9 +3115,9 @@ func hidMouse(
           mouseEventSource: src, mouseType: upType, mouseCursorPosition: point,
           mouseButton: button)
         for ev in [down, up] { ev?.setIntegerValueField(.mouseEventClickState, value: Int64(n)) }
-        down?.post(tap: .cghidEventTap)
+        down?.postAsAgent()
         usleep(40_000)
-        up?.post(tap: .cghidEventTap)
+        up?.postAsAgent()
         pointerStillAt(point, "while the click was being delivered")
         pointerStillAt(point, "just after the click")
         if n < clickCount { usleep(90_000) }
@@ -3025,7 +3532,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
       let ev = CGEvent(
         scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(dy),
         wheel2: Int32(dx), wheel3: 0)
-      ev?.post(tap: .cghidEventTap)
+      ev?.postAsAgent()
       usleep(80_000)
       if let s = savedCursor { CGWarpMouseCursorPosition(s) }
     }
@@ -4304,8 +4811,87 @@ func guardNotOtherAgentsApp(_ pid: pid_t) throws {
       + "from the menu bar panel.")
 }
 
+/// The parent process, or nil at the top (launchd and its children stop the walk
+/// — "everything descends from launchd" must not mean "every lock covers every
+/// process").
+func parentPid(_ pid: pid_t) -> pid_t? {
+  var info = kinfo_proc()
+  var size = MemoryLayout<kinfo_proc>.stride
+  var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+  guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+  let pp = info.kp_eproc.e_ppid
+  return (pp > 1 && pp != pid) ? pp : nil
+}
+
+/// The pid plus its process ancestors (capped). The boundary gates key on pid,
+/// and a cross-process embed hands out elements owned by a RENDERER child of the
+/// app the user thinks of (WeChat's panels live in WeChatAppEx). A takeover lock
+/// on the host that did not bind its children would leave the agent free to keep
+/// driving the panel through the renderer's pid — a back door through the one
+/// promise 接管 makes.
+func processSelfAndAncestors(_ pid: pid_t, cap: Int = 8) -> [pid_t] {
+  var out = [pid]
+  var cur = pid
+  for _ in 0..<cap {
+    guard let pp = parentPid(cur) else { break }
+    out.append(pp)
+    cur = pp
+  }
+  return out
+}
+
+/// The TCC attribution parent — the app a helper process "belongs to" in the
+/// system's own permission model (screen-recording prompts for WeChatAppEx name
+/// WeChat because of this record). Private symbol, resolved at runtime and
+/// optional: it is one of three clues, never the only one.
+private typealias ResponsiblePidFn = @convention(c) (pid_t) -> pid_t
+private let responsiblePidFn: ResponsiblePidFn? = {
+  guard let sym = dlsym(dlopen(nil, RTLD_NOW), "responsibility_get_pid_responsible_for_pid")
+  else { return nil }
+  return unsafeBitCast(sym, to: ResponsiblePidFn.self)
+}()
+
+func responsiblePid(_ pid: pid_t) -> pid_t? {
+  guard let f = responsiblePidFn else { return nil }
+  let r = f(pid)
+  return (r > 1 && r != pid) ? r : nil
+}
+
+func processPath(_ pid: pid_t) -> String? {
+  var buf = [CChar](repeating: 0, count: 4096)
+  let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+  return n > 0 ? String(cString: buf) : nil
+}
+
+/// Every pid a boundary decision about `pid` must also consult. One clue is not
+/// enough (measured and reasoned, per review):
+///   · the ppid chain BREAKS on orphaning — a helper re-parented to launchd
+///     would silently leave its host's jurisdiction, in the unsafe direction
+///   · the responsibility record survives orphaning but is a private API that
+///     may be absent
+///   · the executable path survives both (WeChatAppEx lives inside WeChat.app)
+///     but only links processes that ship inside the host's bundle
+/// Union of all three, so a linkage has to fail on every road before a gate
+/// misses it.
+func governingPids(_ pid: pid_t) -> [pid_t] {
+  var out = processSelfAndAncestors(pid)
+  if let resp = responsiblePid(pid), !out.contains(resp) { out.append(resp) }
+  if let path = processPath(pid), let range = path.range(of: ".app/") {
+    let bundle = String(path[..<range.lowerBound]) + ".app"
+    let owner = NSWorkspace.shared.runningApplications.first {
+      $0.bundleURL?.path == bundle || $0.bundleURL.map { u in bundle.hasPrefix(u.path) } == true
+    }
+    if let opid = owner?.processIdentifier, !out.contains(opid) { out.append(opid) }
+  }
+  return out
+}
+
 func guardNotUserControlled(_ pid: pid_t) throws {
-  if onMain({ overlays.isUserControlled(pid) }) {
+  // The whole governing set, not just the pid — see governingPids.
+  let held = onMain {
+    governingPids(pid).first(where: { overlays.isUserControlled($0) })
+  }
+  if let pid = held {
     throw HelperError(
       "takeover_by_user: the user pressed 接管/Take over on this app (pid \(pid)); agent "
         + "actions are paused. This is a person deciding to drive, not an obstacle to route "
@@ -5175,6 +5761,22 @@ func consentGrantForever(bid: String, nm: String) {
 func guardAppConsent(_ pid: pid_t) throws {
   let policy = configAppConsent()
   if policy.mode == "off" { return }
+  // A renderer child (WeChatAppEx and kin) has no app identity of its own. In
+  // the user's head it IS the host app, so the question — and any standing
+  // allow/deny — belongs to the host: asking again about a process name the user
+  // has never heard of would be noise, and honouring a consent the host never
+  // got would be a hole.
+  var pid = pid
+  if NSRunningApplication(processIdentifier: pid) == nil {
+    for cand in governingPids(pid).dropFirst()
+    where NSRunningApplication(processIdentifier: cand) != nil {
+      pid = cand
+      break
+    }
+    // All three linkages failing leaves the original pid, and the gate still
+    // runs against it: asking the user about an unfamiliar process name is the
+    // safe failure; waving it through would not be.
+  }
   let app = NSRunningApplication(processIdentifier: pid)
   let bid = (app?.bundleIdentifier ?? "").lowercased()
   let nm = (app?.localizedName ?? "").lowercased()
