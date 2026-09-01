@@ -129,4 +129,9 @@ if mode == "click", args.count >= 4, let x = Double(args[2]), let y = Double(arg
     ev.post(tap: .cghidEventTap)
     usleep(20_000)
   }
+  // 发完再停一下才退出。post 是异步的：进程一退，事件有时就没了 —— 实测 30 次快速
+  // 注入（间隔 30ms）里有 10 次既没进 session tap 也没进应用，间隔 200ms 时 20/20
+  // 全到。这个丢失让 test/tapstall.mjs 里"发一个键看它有没有落地"的断言变成抽奖，
+  // 长期约三分之一的跑红在"键丢了"上，而不是红在被测的性质上。
+  usleep(60_000)
 }

@@ -5108,6 +5108,17 @@ final class OverlayManager: NSObject {
   private var snapshot = BlockSnapshot()
   private let snapshotLock = NSLock()
 
+  // tap 侧的计数，只有测试钩子读得到。tapstall 用它把"阻断有没有生效"从"一个合成
+  // 按键有没有落地"换成直接观测——否则一次没送达的注入会让"阻断保持住了"假绿通过。
+  private let diagLock = NSLock()
+  private var diag: [String: Int] = [:]
+  func diagBump(_ k: String) {
+    diagLock.lock(); diag[k, default: 0] += 1; diagLock.unlock()
+  }
+  func diagSnapshot() -> [String: Int] {
+    diagLock.lock(); defer { diagLock.unlock() }; return diag
+  }
+
   /// Recomputed on main whenever anything that feeds the decision changes.
   func publishBlockSnapshot() {
     var snap = BlockSnapshot(blockedPid: -1, at: Date())
@@ -5177,11 +5188,17 @@ func keyTapCallback(
   // by user input is the system's own release valve; fighting it is how a stuck
   // tap turns into a stuck keyboard.
   if type == .tapDisabledByTimeout {
+    overlays.diagBump("disabledByTimeout")
     overlays.reenableTap()
     return Unmanaged.passUnretained(event)
   }
-  if type == .tapDisabledByUserInput { return Unmanaged.passUnretained(event) }
+  if type == .tapDisabledByUserInput {
+    overlays.diagBump("disabledByUserInput")
+    return Unmanaged.passUnretained(event)
+  }
+  if type == .keyDown { overlays.diagBump("sawKeyDown") }
   if (type == .keyDown || type == .keyUp) && overlays.shouldSuppressKey(event) {
+    if type == .keyDown { overlays.diagBump("swallowedKeyDown") }
     // 吞掉之后也要报账 —— 键盘和鼠标是同一件事的两半，只提示鼠标那半，
     // 用户敲了半天没反应照样莫名其妙。异步跳回主线程：tap 回调里不做任何重活。
     if type == .keyDown {
@@ -8560,6 +8577,16 @@ func cmdReadWindow(_ params: [String: Any]) throws -> [String: Any] {
 ///
 /// Gated behind an environment variable, and absent from the MCP tool surface: an
 /// agent must never be able to wedge the helper's main thread.
+/// tap 看见/吞掉了多少按键。**故意不经过 main** —— 这个命令存在的全部意义就是在
+/// main 卡死时也能问出"那个键到底有没有进到 tap、是不是我们吞的"。经过 main 的话
+/// 它在唯一需要它的时刻恰好答不上来。
+func cmdTestTapDiag(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  return overlays.diagSnapshot().mapValues { $0 as Any }
+}
+
 func cmdTestStallMain(_ params: [String: Any]) throws -> [String: Any] {
   guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
     throw HelperError("test hooks are not enabled")
@@ -8582,6 +8609,7 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "identify": return cmdIdentify(params)
   case "set_label": return try cmdSetLabel(params)
   case "test_stall_main": return try cmdTestStallMain(params)
+  case "test_tap_diag": return try cmdTestTapDiag(params)
   case "apps": return cmdApps(params)
   case "query": return try cmdQueryUntil(params)
   case "do": return try cmdDo(params)

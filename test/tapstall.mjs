@@ -117,9 +117,22 @@ async function fieldState() {
   }
   return null;
 }
+/// tap 自己看见/吞掉了多少 keyDown。stall 前后各读一次取差值——命令循环在 main 上，
+/// 卡死期间答不上来，但差值说的正是那个窗口里的事。
+async function tapDiag() {
+  const d = (await call("test_tap_diag", {})).data || {};
+  return { saw: d.sawKeyDown || 0, swallowed: d.swallowedKeyDown || 0 };
+}
+
+/// 和 fieldState() 同一个标准：main 可能还在从上一次 stall 里追上来，一次查不到不
+/// 等于没有。原来只查一次，一次读失败就静默删掉一条断言。
 async function focusField() {
-  const r = await call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
-  const ref = (r.data?.nodes || []).find((e) => e.name === "Fixture Field")?.ref;
+  let ref = null;
+  for (let i = 0; i < 12 && !ref; i++) {
+    const r = await call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
+    ref = (r.data?.nodes || []).find((e) => e.name === "Fixture Field")?.ref ?? null;
+    if (!ref) await sleep(400);
+  }
   if (!ref) return false;
   await call("do", { ref, value: "" });
   await call("click", { ref });
@@ -151,32 +164,36 @@ if (idleGate) {
     if (/fixture/i.test(front?.name || "")) break;
   }
 }
+// 锁建不起来是产品失败，不是环境条件；它以前和「拿不到前台」挤在同一条 skip 里，
+// 一个真红就这么变成了跳过。
+check("precondition: 键盘阻断锁建立成功", locked.ok === true, locked.error || "");
 const ready = idleGate && locked.ok && /fixture/i.test(front?.name || "");
 
 if (!ready) {
-  skip(
-    `stall assertions — lock ok=${locked.ok}${locked.error ? " (" + locked.error + ")" : ""}, ` +
-      `frontmost=${front?.name || "none"}`
-  );
+  skip(`stall assertions — 有人在用机器=${!idleGate} · frontmost=${front?.name || "none"}`);
 } else {
   // 1) INVARIANT: a short stall must not let the user's keystroke through.
   if (await focusField()) {
+    const d0 = await tapDiag();
     await call("test_stall_main", { ms: 1200 });
     await sleep(150); // let the stall actually begin
     const wPosted = postUserEvent("key W", "aom-fixture");
     await sleep(1700); // outlast the stall before reading back
+    const d1 = await tapDiag();
     const after = await fieldState();
     check("the field is readable after the stall (precondition)", after !== null);
     if (!wPosted) {
       skip("the block holds while the main thread is stalled - guard refused (front changed)");
     } else
+    // 「输入框里没有 W」本身证明不了阻断有效——键根本没送到也是这个结果。所以要
+    // 求 tap 确实看见并吞掉了它。
     check(
       "the block holds while the main thread is stalled",
-      after !== null && !after.value.includes("W"),
-      JSON.stringify(after)
+      d1.swallowed > d0.swallowed && after !== null && !after.value.includes("W"),
+      `tap 看见 +${d1.saw - d0.saw} 吞掉 +${d1.swallowed - d0.swallowed} · ${JSON.stringify(after)}`
     );
   } else {
-    skip("short-stall assertion - could not focus the fixture's text field");
+    skip("short-stall assertion — 读不到 fixture 的输入框（重试 12 次）");
   }
 
   // 1b) INVARIANT, under the load shape the incident actually had: a stream of
@@ -184,6 +201,7 @@ if (!ready) {
   // (This was written expecting it to reproduce a key leak on the old design. It
   // does not — see the header. It stays as an invariant, not as evidence.)
   if (await focusField()) {
+    const dc0 = await tapDiag();
     const churn = (async () => {
       for (let i = 0; i < 14; i++) {
         await call("test_stall_main", { ms: 180 });
@@ -198,6 +216,7 @@ if (!ready) {
     }
     await churn;
     await sleep(900);
+    const dc1 = await tapDiag();
     const churned = await fieldState();
     check("the field is readable after sustained churn (precondition)", churned !== null);
     if (churnPosts === 0) {
@@ -205,11 +224,11 @@ if (!ready) {
     } else
     check(
       "the block survives sustained main-thread churn",
-      churned !== null && !churned.value.includes("R"),
-      JSON.stringify(churned)
+      dc1.swallowed > dc0.swallowed && churned !== null && !churned.value.includes("R"),
+      `tap 看见 +${dc1.saw - dc0.saw} 吞掉 +${dc1.swallowed - dc0.swallowed} · ${JSON.stringify(churned)}`
     );
   } else {
-    skip("churn assertion — could not focus the fixture's text field");
+    skip("churn assertion — 读不到 fixture 的输入框（重试 12 次）");
   }
 
   // 2) REGRESSION: past the staleness deadline the block must release itself.
@@ -223,6 +242,7 @@ if (!ready) {
         "in whatever the person switched to, not in the app under test"
     );
   } else if (await focusField()) {
+    const dl0 = await tapDiag();
     await call("test_stall_main", { ms: 4500 });
     await sleep(2800); // past the 2s freshness window, still inside the stall
     // Check at the moment of posting, not before the stall: 4.5 seconds is plenty
@@ -233,6 +253,7 @@ if (!ready) {
     // guard refuses rather than post into whatever the person switched to.
     const ePosted = postUserEvent("key E", "aom-fixture");
     await sleep(2500);
+    const dl1 = await tapDiag();
     const after2 = await fieldState();
     if (!aimed) {
       skip(
@@ -243,14 +264,15 @@ if (!ready) {
       skip("long-stall assertion - guard refused (front changed at the moment of posting)");
     } else {
       check("the field is readable after the long stall (precondition)", after2 !== null);
+      // 被断言的性质是「我们没有吞」，直接来自 tap 的计数；键落进输入框是端到端佐证。
       check(
         "a wedged helper releases the keyboard instead of holding it",
-        after2 !== null && after2.value.includes("E"),
-        JSON.stringify(after2)
+        dl1.swallowed === dl0.swallowed && after2 !== null && after2.value.includes("E"),
+        `tap 看见 +${dl1.saw - dl0.saw} 吞掉 +${dl1.swallowed - dl0.swallowed} · ${JSON.stringify(after2)}`
       );
     }
   } else {
-    skip("long-stall assertion — could not focus the fixture's text field");
+    skip("long-stall assertion — 读不到 fixture 的输入框（重试 12 次）");
   }
 }
 
