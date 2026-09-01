@@ -1390,3 +1390,25 @@ rl.on("close", () => {
 });
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
+// DEFENSIVE, not a fix for anything observed here — say so plainly, because a
+// comment that claims more than was measured is how the next investigation gets
+// misled.
+//
+// On 2026-09-01 seven orphaned `axd` processes were found alive on this machine
+// (started 11:39–12:06, reparented to launchd, idle, each still holding an
+// accessibility client connection). They are real. The path that produced them
+// was NOT reproduced: killing this server with TERM, INT, HUP or KILL was
+// measured, and in every case the helper exited on its own — its stdin reaches
+// EOF when the server dies and its reader thread calls exit(0). So the helper's
+// own self-termination is what actually keeps it from leaking, and it works.
+//
+// These two lines only close the gaps that self-termination would not cover if
+// something ever held that stdin open (a third process inheriting the descriptor
+// is the leading hypothesis for the seven, and is not something this file can
+// rule out): SIGHUP now shuts down deliberately rather than by default, and the
+// exit hook covers an uncaught throw or an explicit exit elsewhere. Neither
+// changes any measured behaviour today; both are free.
+process.on("SIGHUP", shutdown);
+process.on("exit", () => {
+  if (child && child.exitCode === null) child.kill();
+});

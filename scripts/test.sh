@@ -29,15 +29,164 @@
 # `npm test`, which is exactly how a keyboard block ships broken.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+REPO="$PWD"
 
 [ -x bin/axd ] || ./scripts/build.sh
+
+# ---------------------------------------------------------------------------
+# PREFLIGHT
+#
+# Everything below runs before the first suite, and exists because of one day:
+# 2026-09-01, when thirteen suites went red at once with `no_windows: aom-fixture
+# … exposes none of them`, stayed red for minutes, and went green again with the
+# code untouched. Hours went into the code. The code was fine.
+#
+# The rule these three checks share: a run that cannot produce a trustworthy
+# result must say so and stop, not produce an untrustworthy one. A red suite is a
+# claim about the product, and a claim the environment forced is a false one.
+#
+# What each check rests on differs, and the difference is worth keeping straight:
+#   lock (1)     MEASURED that day, and reproduced: a second run in a sibling
+#                worktree, and a direct demonstration that one run's cleanup kills
+#                the other's fixtures. See test/axflake.mjs and the commit message.
+#   session (2)  the lock-screen failure was observed on 2026-08-31, but was NOT
+#                reproduced here — reproducing it honestly means taking the
+#                machine away from whoever is using it. The system log for
+#                2026-09-01 11:30–12:20 shows no lock, screensaver or display
+#                sleep at all, so it was NOT that day's cause. This check is
+#                defensive; only its handling is covered by tests, via a seam.
+#   stale (3)    reproduced directly: a leftover fixture is found and killed, and
+#                a running axd is correctly left alone.
+# ---------------------------------------------------------------------------
+
+# --- 1. one run per machine -------------------------------------------------
+# Two runs in parallel do not merely go slower. `cleanup` below, and several
+# suites directly, pkill the fixtures BY NAME — so the run that starts second
+# kills the first run's fixtures out from under its assertions, and both runs
+# report failures that belong to neither.
+#
+# Measured that day, from the system log: a run in this checkout overlapped a run
+# in a sibling worktree (aom-query-seam-hittest) for several minutes; both were
+# launching aom-fixture / aom-blindwindows / aom-seamfixture against the same
+# WindowServer and the same process names.
+#
+# The lock is a directory because mkdir is atomic everywhere this runs, and it
+# lives at a FIXED path rather than under $TMPDIR so that two checkouts of this
+# repo — which is exactly the case that bit — cannot each get their own. A lock
+# whose owner is gone is taken over: a stale lock that blocks every future run
+# would be worse than no lock.
+#
+# (A concurrency lock was independently in progress in the main checkout when
+# this was written; the idea that a lock is needed at all is theirs. This is a
+# separate implementation, and adds the wait rather than failing outright.)
+LOCK="/tmp/agent-on-mac-test.lock"
+LOCK_WAIT_S="${AOM_TEST_LOCK_WAIT_S:-180}"
+lock_held=0
+waited=0
+while [ "$lock_held" = "0" ]; do
+  if mkdir "$LOCK" 2>/dev/null; then
+    lock_held=1
+    break
+  fi
+  OWNER=$(cat "$LOCK/pid" 2>/dev/null || echo "")
+  OWNER_WHERE=$(cat "$LOCK/where" 2>/dev/null || echo "unknown checkout")
+  if [ -z "$OWNER" ] || ! kill -0 "$OWNER" 2>/dev/null; then
+    echo "preflight: taking over a stale lock (pid ${OWNER:-unknown} from $OWNER_WHERE is gone)"
+    rm -rf "$LOCK"
+    continue
+  fi
+  if [ "$waited" = "0" ]; then
+    echo "preflight: another test run holds the machine — pid $OWNER, in $OWNER_WHERE."
+    echo "  Running two at once makes them kill each other's fixtures; the failures that"
+    echo "  come out of that are about the collision, not about the product."
+    echo "  Waiting up to ${LOCK_WAIT_S}s for it to finish. (Ctrl-C to give up;"
+    echo "  if you are certain that run is gone: rm -rf $LOCK)"
+  fi
+  if [ "$waited" -ge "$LOCK_WAIT_S" ]; then
+    echo "preflight: gave up after ${LOCK_WAIT_S}s — the other run (pid $OWNER) is still going."
+    echo "  Nothing was run. This is not a test failure."
+    exit 2
+  fi
+  sleep 5
+  waited=$((waited + 5))
+done
+echo $$ > "$LOCK/pid"
+echo "$REPO" > "$LOCK/where"
+trap 'rm -rf "$LOCK"' EXIT INT TERM
+[ "$waited" -gt 0 ] && echo "preflight: lock acquired after ${waited}s."
+
+# --- 2. the screen must be unlocked -----------------------------------------
+# With the screen locked (or this login session off the console), WindowServer
+# stops serving the accessibility tree: EVERY app reads as empty and region
+# screenshots fail. A run started into that state does not test anything — it
+# produces a wall of red that describes the lock screen.
+#
+# axd answers this in one round trip; `axUsable` is false exactly when the tree
+# cannot be trusted, and `axUnusableReason` says which of the two it is.
+AX_HEALTH=$(echo '{"id":1,"cmd":"health"}' | ./bin/axd 2>/dev/null)
+case "$AX_HEALTH" in
+  *'"axUsable":false'*|*'"axUsable": false'*)
+    echo "preflight: ENVIRONMENT UNAVAILABLE — the accessibility tree is not being served."
+    echo "$AX_HEALTH" | tr ',' '\n' | grep -i 'axUnusableReason\|screenLocked\|sessionOnConsole'
+    echo "  Unlock the screen (and make sure this session holds the console), then run again."
+    echo "  Nothing was run. This is not a test failure."
+    exit 3
+    ;;
+  "")
+    echo "preflight: bin/axd did not answer a health check — build is broken or accessibility"
+    echo "  is not granted. Nothing was run."
+    exit 3
+    ;;
+esac
+
+# --- 3. no leftover fixtures ------------------------------------------------
+# A fixture that survived an aborted run keeps its window on screen and its name
+# in the process table. The next run's `desktop_query {app:"aom-fixture"}` then
+# resolves the name to whichever process the list yields first, while the window
+# the assertions are about belongs to the other one — a red in a place unrelated
+# to what is being tested. One of these was carrying "Steal Front Repeatedly",
+# which also eats the foreground the FG suites need.
+#
+# The kill is deliberately timid. Two conditions must BOTH hold, because a false
+# positive here kills something of the user's:
+#   * the executable's basename starts with `aom-`, and
+#   * its full path ends in `/bin/<that name>` — every fixture is built by a suite
+#     into its own checkout's bin/.
+# axd is excluded by name even though it lives there too: a running helper may
+# belong to the user's live agent session, and killing it is not ours to do.
+STALE=$(ps -Ao pid=,comm= | awk '
+  {
+    pid = $1
+    # The path is everything after the pid, spaces and all — $2 alone would
+    # truncate a checkout living under a directory with a space in its name and
+    # then fail the /bin/ test, which fails SAFE (nothing killed) but silently.
+    path = $0
+    sub(/^[ \t]*[0-9]+[ \t]+/, "", path)
+    n = split(path, parts, "/")
+    name = parts[n]
+    if (name !~ /^aom-/) next
+    if (name == "axd") next
+    if (path != "" && index(path, "/bin/" name) != length(path) - length("/bin/" name) + 1) next
+    print pid "\t" path
+  }')
+if [ -n "$STALE" ]; then
+  echo "preflight: leftover fixture process(es) from an earlier run — killing:"
+  echo "$STALE" | sed 's/^/  /'
+  STALE_PIDS=$(echo "$STALE" | cut -f1 | tr '\n' ' ')
+  kill $STALE_PIDS 2>/dev/null
+  sleep 1
+  # SIGTERM is enough for an AppKit app that is not wedged; a wedged one is
+  # exactly the kind that eats the next run, so it does not get to stay.
+  kill -9 $STALE_PIDS 2>/dev/null
+  sleep 1
+fi
 
 BG_ONLY=0
 [ "${1:-}" = "--bg" ] && BG_ONLY=1
 
 # Suites that never take the foreground. Keep this list honest: if a suite starts
 # activating something, move it out rather than quietly degrading --bg.
-BG_SUITES="smoke installer primitives overview reach seam script bgpointer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent"
+BG_SUITES="smoke installer primitives overview reach seam script bgpointer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent axflake"
 FG_SUITES="e2e takeover tapstall multidisplay focus intercept"
 
 if [ "$BG_ONLY" = "1" ]; then
@@ -58,6 +207,10 @@ fi
 cleanup() {
   pkill -x aom-fixture 2>/dev/null
   pkill -f aom-blindwindows 2>/dev/null
+  # axflake's wedged fixture blocks its own main thread for tens of seconds by
+  # design; one that outlived its suite would make the NEXT suite's reads time out
+  # and look exactly like the bug this whole branch is about.
+  pkill -f aom-wedged 2>/dev/null
   osascript -e 'tell application "TextEdit" to close every window saving no' \
             -e 'tell application "TextEdit" to quit' 2>/dev/null
   sleep 1.2
@@ -92,6 +245,28 @@ for suite in $SUITES; do
         ;;
     esac
   fi
+  # A suite just went red. Before that red is allowed to stand as a statement
+  # about the product, ask the machine whether it was even in a state to answer.
+  # The check is only run on failure, so a green run pays nothing for it — and a
+  # run that goes red because someone locked the screen halfway through now says
+  # so on the spot instead of leaving thirteen suites' worth of red for a person
+  # to re-derive from a system log the next day.
+  case " $failed_names " in
+    *" $suite "*)
+      H=$(echo '{"id":1,"cmd":"health"}' | ./bin/axd 2>/dev/null)
+      case "$H" in
+        *'"axUsable":false'*|*'"axUsable": false'*)
+          echo ""
+          echo "!!! ENVIRONMENT WENT UNAVAILABLE DURING '$suite' — the accessibility tree is"
+          echo "    not being served, so every remaining suite would read every app as empty."
+          echo "$H" | tr ',' '\n' | grep -i 'axUnusableReason\|screenLocked\|sessionOnConsole' | sed 's/^/    /'
+          echo "    ABORTING. The failures above describe the environment, NOT the product."
+          echo "    Unlock the screen and run again."
+          exit 3
+          ;;
+      esac
+      ;;
+  esac
 done
 cleanup
 
