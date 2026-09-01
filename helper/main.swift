@@ -60,9 +60,53 @@ let CONTAINER_SKIP_ROLES: Set<String> = ["AXMenuBar"]  // skipped unless include
 // MARK: - AX helpers
 
 func axAttr(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+  axAttrChecked(el, name).value
+}
+
+/// The same read, with the reason it failed still attached.
+///
+/// `axAttr` collapses every AXError into `nil`, which reads as "this element does
+/// not have that attribute". For most callers that is the right simplification.
+/// For the three WINDOW attributes it is a lie with consequences: when the target
+/// app's accessibility server does not answer inside the messaging timeout, the
+/// API returns `.cannotComplete`, `nil` comes back, `allAXWindows` returns an
+/// empty array, and the window-server cross-check then reports
+/// `no_windows: … exposes none of them through AXFocusedWindow, AXMainWindow or
+/// AXWindows` — a claim about how the app is BUILT, made on evidence that only
+/// says the app did not answer in two seconds.
+///
+/// That is what turned a busy machine into thirteen red suites on 2026-09-01 and
+/// sent the investigation at the code, which was innocent and identical before
+/// and after. So: the errors that mean "ask again later" are kept, and the caller
+/// that can tell the difference is given the chance to.
+func axAttrChecked(_ el: AXUIElement, _ name: String) -> (value: CFTypeRef?, err: AXError) {
   var value: CFTypeRef?
   let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
-  return err == .success ? value : nil
+  return (err == .success ? value : nil, err)
+}
+
+/// AXErrors that describe the CHANNEL, not the element: the app did not answer in
+/// time, is mid-launch or mid-teardown, or accessibility is off for this process.
+/// None of them is evidence about what the app publishes. `.noValue` and
+/// `.attributeUnsupported` are deliberately absent — those are real answers.
+func axErrIsTransport(_ e: AXError) -> Bool {
+  switch e {
+  case .cannotComplete, .apiDisabled, .notImplemented, .invalidUIElement, .failure:
+    return true
+  default:
+    return false
+  }
+}
+
+func axErrName(_ e: AXError) -> String {
+  switch e {
+  case .cannotComplete: return "kAXErrorCannotComplete (the app did not answer in time)"
+  case .apiDisabled: return "kAXErrorAPIDisabled (accessibility is off for this process)"
+  case .notImplemented: return "kAXErrorNotImplemented (the app has no accessibility server)"
+  case .invalidUIElement: return "kAXErrorInvalidUIElement (the element died mid-read)"
+  case .failure: return "kAXErrorFailure"
+  default: return "AXError \(e.rawValue)"
+  }
 }
 
 func axString(_ el: AXUIElement, _ name: String) -> String? {
@@ -801,7 +845,19 @@ struct HelperError: Error {
 // the focused/main window attributes are not. Union all three so window
 // enumeration doesn't depend on which Space the USER happens to be looking at.
 func allAXWindows(_ axApp: AXUIElement) -> [AXUIElement] {
+  allAXWindowsChecked(axApp).windows
+}
+
+/// `allAXWindows` plus the reason the list may be short.
+///
+/// An empty list has two causes that look identical from here — the app publishes
+/// no window, or the app did not answer — and only the second one is a lie when
+/// reported as the first. Callers that are about to make a CLAIM about the app
+/// (the `no_windows` throw) use this; callers that just want whatever windows
+/// exist keep using the plain form.
+func allAXWindowsChecked(_ axApp: AXUIElement) -> (windows: [AXUIElement], transportErr: AXError?) {
   var out: [AXUIElement] = []
+  var transportErr: AXError? = nil
   // Take only things that are actually windows. AXFocusedWindow and AXMainWindow
   // are NOT guaranteed to hold one: an app with no key window can answer both with
   // an element whose role is AXApplication, and walking that yields the menu bar
@@ -820,10 +876,136 @@ func allAXWindows(_ axApp: AXUIElement) -> [AXUIElement] {
     if !out.contains(where: { CFEqual($0, w) }) { out.append(w) }
   }
   for name in [kAXFocusedWindowAttribute as String, kAXMainWindowAttribute as String] {
-    if let w = axAttr(axApp, name) { add((w as! AXUIElement)) }
+    let r = axAttrChecked(axApp, name)
+    if axErrIsTransport(r.err) { transportErr = transportErr ?? r.err }
+    if let w = r.value { add((w as! AXUIElement)) }
   }
-  for w in (axAttr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? [] { add(w) }
+  let ws = axAttrChecked(axApp, kAXWindowsAttribute as String)
+  if axErrIsTransport(ws.err) { transportErr = transportErr ?? ws.err }
+  for w in (ws.value as? [AXUIElement]) ?? [] { add(w) }
+  // A transport error that still produced windows is not worth reporting: we got
+  // what we came for down another attribute.
+  return (out, out.isEmpty ? transportErr : nil)
+}
+
+// MARK: - session state (the ground the AX tree stands on)
+//
+// The accessibility tree is not a property of an app alone; it is a property of
+// an app inside a graphics session. When the screen is locked, or this login
+// session is not the one attached to the console (fast user switching, a screen
+// sharing session that took the console), WindowServer stops serving the tree and
+// every app on the machine reads as empty — measured 2026-08-31: whole tree gone,
+// region screenshots failed, everything back on unlock.
+//
+// Nothing in this helper used to be able to SEE that state, so it got reported as
+// per-app facts ("this app hides its own windows"). CGSessionCopyCurrentDictionary
+// is the cheap, synchronous, permission-free witness.
+
+struct SessionState {
+  let onConsole: Bool
+  let screenLocked: Bool
+  /// nil when the session dictionary itself could not be read — which is not the
+  /// same as "everything is fine", and must not be reported as if it were.
+  let known: Bool
+
+  /// True when the AX tree cannot be trusted to describe anything, because the
+  /// window server is not serving this session's UI right now.
+  var axUnusable: Bool { known && (screenLocked || !onConsole) }
+
+  var reason: String? {
+    guard axUnusable else { return nil }
+    if screenLocked && !onConsole {
+      return "the screen is locked AND this login session does not hold the console"
+    }
+    if screenLocked { return "the screen is locked" }
+    return "this login session does not hold the console (fast user switching, or a "
+      + "screen sharing session has it)"
+  }
+}
+
+/// Test seam: report the session as locked / off-console without locking anything.
+///
+/// The condition being guarded against — a locked screen emptying the whole
+/// accessibility tree — is real and was observed on 2026-08-31, but reproducing it
+/// honestly means taking the machine away from whoever is using it, and a test
+/// suite may not do that. So the TRIGGER is not reproduced and the HANDLING is:
+/// this seam makes sessionState() answer the way a locked screen makes it answer,
+/// which is the only part of the chain that lives in this code.
+///
+/// Values: "locked", "offconsole", "both". Gated on an env var no MCP command can
+/// set, like AGENT_ON_MAC_TEST_SEAM_NO_TIER1, and reported in health's testSeams
+/// so a run with it active can never be mistaken for a real one.
+let TEST_SEAM_SESSION: String? = {
+  let v = ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_SESSION"] ?? ""
+  return v.isEmpty ? nil : v
+}()
+
+func sessionState() -> SessionState {
+  if let seam = TEST_SEAM_SESSION {
+    return SessionState(
+      onConsole: !(seam == "offconsole" || seam == "both"),
+      screenLocked: seam == "locked" || seam == "both",
+      known: true)
+  }
+  guard let d = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+    return SessionState(onConsole: true, screenLocked: false, known: false)
+  }
+  // Both keys are addressed by their literal names: neither is exported to Swift
+  // (kCGSSessionOnConsoleKey is a C string constant CoreGraphics does not surface,
+  // and the lock key has never had a public constant at all). Both spellings have
+  // been stable since 10.6. Absent means "not locked" / "on console" — the two
+  // keys are only published when they have something to say, so a missing key must
+  // read as the benign value or every unlocked machine reports itself broken.
+  let onConsole = (d["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue ?? true
+  let locked = (d["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+  return SessionState(onConsole: onConsole, screenLocked: locked, known: true)
+}
+
+/// What the machine looked like at the moment a read came back empty.
+///
+/// A `no_windows` with no context is a dead end for whoever reads it an hour
+/// later: it names the app and nothing about the world the app was in. Every one
+/// of the three things here has been the actual cause of a red run at least once,
+/// and all three are free to collect.
+func envSnapshot(pid: pid_t? = nil, name: String? = nil) -> [String: Any] {
+  let s = sessionState()
+  var out: [String: Any] = [
+    "screenLocked": s.known ? (s.screenLocked ? "yes" : "no") : "unknown",
+    "sessionOnConsole": s.known ? (s.onConsole ? "yes" : "no") : "unknown",
+  ]
+  out["frontmost"] = frontmostApp()?.localizedName ?? "(none)"
+  if let n = name {
+    // Two live processes with the same name is the shape that makes GUI tests
+    // fail in a place unrelated to what they are testing: the name resolves to
+    // one of them and the window on screen belongs to the other.
+    let same = runningApps().filter { $0.localizedName == n }
+    if same.count > 1 {
+      out["sameNameProcesses"] = same.map { p -> [String: Any] in
+        var e: [String: Any] = ["pid": p.processIdentifier]
+        if let u = p.executableURL?.path { e["path"] = u }
+        if let me = pid, p.processIdentifier == me { e["thisOne"] = true }
+        return e
+      }
+    }
+  }
   return out
+}
+
+/// The snapshot as one trailing sentence, for error strings.
+func envSnapshotText(pid: pid_t? = nil, name: String? = nil) -> String {
+  let e = envSnapshot(pid: pid, name: name)
+  var bits = [
+    "screen locked: \(e["screenLocked"] as? String ?? "?")",
+    "session on console: \(e["sessionOnConsole"] as? String ?? "?")",
+    "frontmost: \(e["frontmost"] as? String ?? "?")",
+  ]
+  if let same = e["sameNameProcesses"] as? [[String: Any]] {
+    bits.append(
+      "\(same.count) LIVE PROCESSES SHARE THIS NAME (pids "
+        + same.map { "\($0["pid"] ?? "?")" }.joined(separator: ", ")
+        + ") — the name may not have resolved to the one on screen")
+  }
+  return " [environment at the time — " + bits.joined(separator: "; ") + "]"
 }
 
 // MARK: - commands
@@ -844,8 +1026,21 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
     // Env-gated test seams that CHANGE BEHAVIOUR must be visible wherever health
     // is read: a run with one active must never be mistaken for production
     // behaviour (each affected result also marks itself, e.g. seamsBlocked.why).
-    "testSeams": TEST_SEAM_NO_TIER1 ? ["seam_no_tier1"] : [],
+    "testSeams": (TEST_SEAM_NO_TIER1 ? ["seam_no_tier1"] : [])
+      + (TEST_SEAM_SESSION.map { ["seam_session=\($0)"] } ?? []),
   ]
+  // The session the AX tree lives in. Reported ALWAYS, not only when it is bad:
+  // this is the field a caller polls to decide whether an empty read means
+  // anything, and a field that only appears sometimes cannot be polled.
+  let s = sessionState()
+  out["screenLocked"] = s.known ? s.screenLocked : NSNull()
+  out["sessionOnConsole"] = s.known ? s.onConsole : NSNull()
+  out["axUsable"] = !s.axUnusable
+  if let why = s.reason {
+    out["axUnusableReason"] =
+      why + " — while this is true the accessibility tree is empty for EVERY app on "
+      + "the machine and screenshots of it fail. That is the environment, not the apps."
+  }
   // Only present when it has actually happened — health is read constantly, and a
   // permanent "no problems here" line is noise that trains people to skim past it.
   if let note = onMain({ shared.unpersistableGrantNote }) {
@@ -1074,6 +1269,27 @@ func resolveSelector(_ raw: String, roots: [AXUIElement], scanCap: Int = 20000) 
 /// read". cmdQueryUntil catches it by this prefix, because a window that is not
 /// there yet is exactly what `until:{mode:"appear"}` exists to wait for.
 let NO_WINDOWS_PREFIX = "no_windows:"
+
+/// The same shape, different cause: there was no window to read because the app's
+/// accessibility server did not ANSWER. Kept apart from `no_windows` because the
+/// two send a reader to opposite places — one to the app's accessibility support,
+/// one to the machine's load — and because `no_windows` states as fact something
+/// this code did not observe.
+let AX_UNRESPONSIVE_PREFIX = "ax_unresponsive:"
+
+/// The environment is not serving anyone's tree right now (locked screen, console
+/// held by another session). Separate again: no amount of retrying inside a
+/// 5-second wait fixes it, and it is not the app's fault either.
+let AX_SESSION_PREFIX = "ax_session_unavailable:"
+
+/// All three mean "no window to read at this instant", which is the state
+/// `until:{mode:"appear"}` exists to sit through — a launching app answers
+/// `.cannotComplete` for its first second or two, so treating that as fatal would
+/// break every wait-for-launch.
+func isNoWindowFailure(_ m: String) -> Bool {
+  m.hasPrefix(NO_WINDOWS_PREFIX) || m.hasPrefix(AX_UNRESPONSIVE_PREFIX)
+    || m.hasPrefix(AX_SESSION_PREFIX)
+}
 
 // MARK: - query (observation primitive)
 //
@@ -1925,7 +2141,7 @@ func cmdQueryUntil(_ params: [String: Any]) throws -> [String: Any] {
     do {
       r = try cmdQueryOnce(params)
       noWindow = nil
-    } catch let e as HelperError where e.message.hasPrefix(NO_WINDOWS_PREFIX) {
+    } catch let e as HelperError where isNoWindowFailure(e.message) {
       noWindow = e.message
       r = [
         "nodes": [[String: Any]](),
@@ -2049,6 +2265,9 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   /// element instead. Whatever comes back from there is "nothing I could find",
   /// which must never be handed over in the same shape as "nothing is there".
   var noWindowRoot = false
+  /// Why the window list came back empty, when the reason was the CHANNEL rather
+  /// than the app. Decides which of two very different errors is thrown below.
+  var windowLookupErr: AXError? = nil
 
   if let containerRef = params["container"] as? String {
     // No silent fall-back to the whole window: a container that cannot be honoured
@@ -2072,7 +2291,9 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     // before the default scope returned the whole tree for the same app.
     // allAXWindows already unions focused/main/AXWindows precisely because
     // AXWindows cannot be trusted on its own — going around it was the bug.
-    let all = allAXWindows(axApp)
+    let checked = allAXWindowsChecked(axApp)
+    let all = checked.windows
+    windowLookupErr = checked.transportErr
     roots = all.isEmpty ? [axApp] : all
     noWindowRoot = all.isEmpty
     // One window: name it, like the window scope does. `window: null` next to an
@@ -2084,7 +2305,9 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     }
     roots = [(mb as! AXUIElement)]
   } else {
-    let all = allAXWindows(axApp)
+    let checked = allAXWindowsChecked(axApp)
+    let all = checked.windows
+    windowLookupErr = checked.transportErr
     if let idx = params["window"] as? Int {
       guard idx >= 0 && idx < all.count else {
         throw HelperError("window index \(idx) out of range (\(all.count) windows)")
@@ -2246,17 +2469,53 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       + "desktop_screenshot plus desktop_pointer coordinates, or desktop_ax on that frame."
   } else if noWindowRoot && nodes.isEmpty && texts.isEmpty {
     let visible = appRealWindows(pid)
+    let name = app.localizedName ?? "pid \(pid)"
+    let env = envSnapshotText(pid: pid, name: app.localizedName)
+
+    // BEFORE blaming the app, rule out the two things that make EVERY app on the
+    // machine read as empty. Both were diagnosed the hard way: the session check
+    // after a locked screen emptied the whole tree mid-run (2026-08-31), and the
+    // transport check after thirteen suites went red at once on a machine running
+    // two test runs against the same fixtures (2026-09-01) and went green again,
+    // unchanged, minutes later. In both cases the message said the app hides its
+    // own windows — a structural claim, on evidence that supported nothing of the
+    // kind, and it sent the investigation into the code for hours.
+    let s = sessionState()
+    if s.axUnusable {
+      throw HelperError(
+        "\(AX_SESSION_PREFIX) nothing can be read from the accessibility tree right now: "
+          + "\(s.reason ?? "this session is not serving UI"). This is NOT about \(name) — while "
+          + "this holds, every app on the machine reads as empty and screenshots of its windows "
+          + "fail. Wait for the session to come back (desktop_health reports `axUsable`), then "
+          + "retry.\(env)")
+    }
+    if let e = windowLookupErr {
+      throw HelperError(
+        "\(AX_UNRESPONSIVE_PREFIX) \(name) did not answer the window attributes: "
+          + "\(axErrName(e)). The window server \(visible.isEmpty ? "has no window for it either" : "still lists \(visible.count) window(s) for it"), so this is a "
+          + "FAILED READ, not a description of the app — an app mid-launch, an app whose main "
+          + "thread is blocked, or a machine under enough load to blow the 2s accessibility "
+          + "messaging timeout all land here, and all of them clear on their own. Retry, or wait "
+          + "with until:{mode:\"appear\"}. If it never clears, the app's accessibility server is "
+          + "genuinely wedged and only relaunching it helps.\(env)")
+    }
+
     if !visible.isEmpty {
       // It is on screen and the tree will not admit it. Handing back an empty
       // success here is what made a live WeChat window read as an app with no UI.
+      // Reaching this line now means something it did not used to mean: the app
+      // ANSWERED, and answered that it has no windows. That is what makes the
+      // structural claim below fair to state.
       throw HelperError(
-        "\(NO_WINDOWS_PREFIX) \(app.localizedName ?? "pid \(pid)") has \(visible.count) window(s) "
+        "\(NO_WINDOWS_PREFIX) \(name) has \(visible.count) window(s) "
           + "that the window server knows about (on screen, or on another Space), but exposes "
           + "none of them through AXFocusedWindow, AXMainWindow or "
           + "AXWindows, and its application element has nothing under it. NOTHING WAS READ — this "
           + "is not an empty window, it is an app whose accessibility tree hides its own windows. "
+          + "(The app answered those attributes; it did not time out, and the screen is not "
+          + "locked — both were checked first.) "
           + "Look at it another way: desktop_screenshot plus desktop_pointer coordinates, "
-          + "scope:\"menubar\", or desktop_ax to read the elements directly.")
+          + "scope:\"menubar\", or desktop_ax to read the elements directly.\(env)")
     }
     // Nothing in the tree and nothing on screen: the app really has nothing open.
     // That is a legitimate answer — an overlay that was torn down, a document app
@@ -8092,7 +8351,8 @@ func cmdReadWindow(_ params: [String: Any]) throws -> [String: Any] {
       == .success
   }
 
-  let all = allAXWindows(axApp)
+  let allChecked = allAXWindowsChecked(axApp)
+  let all = allChecked.windows
   var window: AXUIElement
   if let idx = params["window"] as? Int {
     guard idx >= 0 && idx < all.count else {
@@ -8128,12 +8388,28 @@ func cmdReadWindow(_ params: [String: Any]) throws -> [String: Any] {
     window = first
   } else {
     let visible = appRealWindows(pid)
+    let name = app.localizedName ?? "pid \(pid)"
+    let env = envSnapshotText(pid: pid, name: app.localizedName)
+    // Same ordering as cmdQueryOnce, for the same reason: rule out the whole
+    // machine, then the channel, before saying anything about the app.
+    let s = sessionState()
+    if s.axUnusable {
+      throw HelperError(
+        "\(AX_SESSION_PREFIX) nothing can be read from the accessibility tree right now: "
+          + "\(s.reason ?? "this session is not serving UI"). This is NOT about \(name).\(env)")
+    }
+    if let e = allChecked.transportErr {
+      throw HelperError(
+        "\(AX_UNRESPONSIVE_PREFIX) \(name) did not answer the window attributes: "
+          + "\(axErrName(e)). A failed read, not a description of the app — retry.\(env)")
+    }
     throw HelperError(
-      "\(NO_WINDOWS_PREFIX) \(app.localizedName ?? "pid \(pid)") exposes no window through "
+      "\(NO_WINDOWS_PREFIX) \(name) exposes no window through "
         + "AXFocusedWindow, AXMainWindow or AXWindows"
         + (visible.isEmpty
           ? " and the window server has none for it either — this app really has nothing open."
-          : ", while the window server counts \(visible.count). NOTHING WAS READ."))
+          : ", while the window server counts \(visible.count). NOTHING WAS READ.")
+        + env)
   }
 
   var state = ReadWindowState()
