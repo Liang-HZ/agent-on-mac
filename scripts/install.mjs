@@ -34,8 +34,12 @@ const SERVER_PATH = path.join(RUNTIME_DIR, "mcp", "server.mjs");
 const HELPER_PATH = path.join(RUNTIME_DIR, "bin", "axd");
 
 // 同步到运行时的东西。helper 源码也带上——用户能在运行时目录里核对编译产物的来源。
+// mcp/ 整目录同步而不是列文件清单：server.mjs import 了同目录的 agent-identity /
+// session-id / trace（trace 又 import secret-shape），清单漏一个，注册出去的每个
+// 客户端拉起的就是一个起不来的 server（症状只有一句 Connection closed）。整目录
+// 跟着仓库走，将来往 mcp/ 加模块不用记得改这里。
 const RUNTIME_FILES = [
-  "mcp/server.mjs",
+  "mcp",
   "helper/main.swift",
   "scripts/build.sh",
   "README.md",
@@ -125,8 +129,15 @@ function syncRuntime() {
     const from = path.join(ROOT, rel);
     if (!fs.existsSync(from)) continue;
     const to = path.join(RUNTIME_DIR, rel);
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    fs.copyFileSync(from, to);
+    // 镜像语义：先删后拷。仓库里删掉的文件不许在运行时里残留——否则 server 可能
+    // import 到一个只存在于旧版本的模块，装了「更新」跑的还是拼不齐的旧目录。
+    fs.rmSync(to, { recursive: true, force: true });
+    if (fs.statSync(from).isDirectory()) {
+      fs.cpSync(from, to, { recursive: true });
+    } else {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.copyFileSync(from, to);
+    }
   }
   fs.mkdirSync(path.dirname(HELPER_PATH), { recursive: true });
   fs.copyFileSync(path.join(ROOT, "bin", "axd"), HELPER_PATH);
@@ -170,7 +181,10 @@ function smokeTest() {
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "desktop_health", arguments: {} },
+        // 工具名必须是 server 真有的：`desktop_health` 这个名字不存在，等于自检
+        // 永远红。健康检查就是 desktop_app 的 status 档（Accessibility / Screen
+        // Recording / helper 版本），返回字段和下面解析的正好对上。
+        params: { name: "desktop_app", arguments: { op: "status" } },
       }) +
       "\n",
     encoding: "utf8",
@@ -194,13 +208,13 @@ function smokeTest() {
     return null;
   }
   ok(`MCP server 握手正常（${init.result.serverInfo.name} v${init.result.serverInfo.version}）`);
-  let data = null;
-  try {
-    data = JSON.parse(health.result.content.find((c) => c.type === "text").text);
-  } catch {
-    bad("desktop_health 没有返回可解析的结果");
-    return null;
-  }
+    let data = null;
+    try {
+      data = JSON.parse(health.result.content.find((c) => c.type === "text").text);
+    } catch {
+      bad("desktop_app {op:\"status\"} 没有返回可解析的结果");
+      return null;
+    }
   ok(`helper 可用（axd v${data.version}）`);
   return data;
 }
@@ -318,8 +332,17 @@ export async function run(mode, flags = {}) {
 
     // 运行时里的代码比仓库旧 = 改了源码没重装，客户端跑的是旧版本。
     // 只有从仓库跑 check 时才比得了（npm 安装场景 ROOT 就是包本身，天然一致）。
+    // mcp/ 是整目录同步的，比对也逐文件——只比 server.mjs 会漏掉「改了别的模块」
+    // 的旧运行时，那种一样是客户端跑旧代码。
+    const mcpSrcDir = path.join(ROOT, "mcp");
+    const mcpFiles = fs.existsSync(mcpSrcDir)
+      ? fs
+          .readdirSync(mcpSrcDir)
+          .filter((f) => f.endsWith(".mjs"))
+          .map((f) => [`mcp/${f}`, `mcp/${f}`, f])
+      : [];
     for (const [rel, runtimeRel, what] of [
-      ["mcp/server.mjs", "mcp/server.mjs", "server.mjs"],
+      ...mcpFiles,
       ["helper/main.swift", "helper/main.swift", "helper 源码"],
     ]) {
       const src = path.join(ROOT, rel);

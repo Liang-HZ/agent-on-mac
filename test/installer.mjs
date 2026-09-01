@@ -68,6 +68,26 @@ write(
 
 const detected = buildAgents(opts).filter((a) => a.detected).map((a) => a.id);
 check("detects the seeded clients", detected.includes("codex") && detected.includes("claude-code"), detected.join(","));
+
+// ---- runtime sync promise: mcp/ is synced as a DIRECTORY, so it only holds if
+// no module in mcp/ imports relatively OUT of that directory. The first version
+// of the installer synced a file list instead and shipped a runtime missing
+// agent-identity/session-id/trace/secret-shape — every registered client then
+// launched a server that died on ERR_MODULE_NOT_FOUND. A `../` import would
+// reintroduce the same failure mode invisibly, so it is barred here.
+const importEscapes = fs
+  .readdirSync(path.join(ROOT, "mcp"))
+  .filter((f) => f.endsWith(".mjs"))
+  .flatMap((f) => {
+    const src = fs.readFileSync(path.join(ROOT, "mcp", f), "utf8");
+    const hits = [...src.matchAll(/from\s+["'](\.\.?\/[^"']+)["']/g)].map((m) => m[1]);
+    return hits.filter((spec) => spec.startsWith("../")).map((spec) => `${f}: ${spec}`);
+  });
+check(
+  "mcp/ modules import nothing outside mcp/ (runtime dir-sync stays complete)",
+  importEscapes.length === 0,
+  importEscapes.join(", ") || "self-contained"
+);
 // Detection is "config dir exists OR binary on PATH" — a client really installed
 // on this machine is legitimately detected even under a sandbox HOME. What must
 // never happen is detecting one with no evidence at all, which would mean the
