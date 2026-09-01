@@ -18,6 +18,8 @@
 //            读得到就该读，并在 attachedWindows 里说明是怎么进去的
 //   hidden   同上，但窗口 orderOut 不显示 —— 这才是 no_windows：屏幕上有、树里没有、
 //            也进不去，此时交空树就是把失败说成"这个应用没界面"
+//   blank    同 none，但窗口里一个子视图都没有 —— 绕进去了却什么都没拿出来
+//            （Electron 冷启动的形状），空结果必须带着它为什么空
 //   nowindow 干脆一个窗口都不开                         —— 真的没有，空结果才是实话
 //   overlay  主窗口正常暴露，另一个面板浮在它上面、
 //            但对 AX 完全不存在                         —— 搜索下拉的形状
@@ -31,8 +33,13 @@ let modeArg = CommandLine.arguments.dropFirst().first ?? ""
 /// 这个区别现在决定了两种完全不同的正确答案——窗口还显示着，命中测试进得去，
 /// 读得到就该读（那是 attachedWindows 干的活）；窗口没在显示，命中测试也够不着，
 /// 那才是 no_windows：屏幕上有它、树里没有、我们也进不去。
-let hideEverything = modeArg == "none" || modeArg == "hidden"
+let hideEverything = modeArg == "none" || modeArg == "hidden" || modeArg == "blank"
 let hideAndUnmap = modeArg == "hidden"
+/// 三个属性全空、窗口在屏幕上、但**内容也是空的**。Electron/Chromium 冷启动的头
+/// 10–15 秒就是这个样子：命中测试进得去（窗口真在屏幕上、坐标有效），子树却还没
+/// 填充。绕过树成功、却什么都没拿出来——这是最危险的一格，因为它最像"读完了，
+/// 就这些"。
+let blankContent = modeArg == "blank"
 let overlayMode = modeArg == "overlay"
 /// 连窗口都不开：用来钉住"真的什么都没有"和"有窗口但 AX 不承认"是两件事。
 let noWindowAtAll = modeArg == "nowindow"
@@ -98,10 +105,17 @@ final class Delegate: NSObject, NSApplicationDelegate {
     if noWindowAtAll { return }
     window = NSWindow(
       contentRect: NSRect(x: 200, y: 200, width: 480, height: 320),
-      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+      // blank 模式无边框：带标题栏的窗口自带关闭/最小化/缩放三个 AXButton，
+      // 那就不是"什么都没读出来"了——要复现的是**真的空**。
+      styleMask: blankContent ? [] : [.titled, .closable], backing: .buffered, defer: false)
     window.title = "Blind Windows"
 
     // 上半部分：AX 读得到的东西 —— 状态、几何、以及一个普通按钮。
+    if blankContent {
+      window.orderFrontRegardless()
+      (NSApp as? BlindApp)?.realWindow = window
+      return  // 一个子视图都不加：窗口是真的，里面什么都没有
+    }
     let button = NSButton(title: "Blind Button", target: nil, action: nil)
     button.frame = NSRect(x: 30, y: 250, width: 160, height: 32)
     status.frame = NSRect(x: 30, y: 215, width: 420, height: 20)

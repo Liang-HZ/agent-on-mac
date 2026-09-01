@@ -2118,9 +2118,6 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
         "title": axString(extra.root, kAXTitleAttribute as String) ?? "",
       ])
     }
-    // Attaching a window means the read is no longer window-less, whatever the
-    // AX tree said: reporting no_windows now would be the old lie again.
-    if !attachedWindows.isEmpty { noWindowRoot = false }
   }
 
   // Electron/Chromium apps expose their tree only once an assistive client asks,
@@ -2219,7 +2216,25 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   // here — "I could not find this app's window" and "this app has no window" —
   // and the accessibility tree cannot tell them apart, because it is the thing
   // that might be wrong. The window server is the independent witness.
-  if noWindowRoot && nodes.isEmpty && texts.isEmpty {
+  if noWindowRoot && nodes.isEmpty && texts.isEmpty, !attachedWindows.isEmpty {
+    // Going around the tree WORKED — we are holding a window — and still nothing
+    // came out of it. That is neither "no windows" (we have one) nor "this app
+    // has no UI". Clearing noWindowRoot here instead would swallow the report in
+    // exactly the case that needs it most: an Electron/Chromium app in its first
+    // 10-15s answers all three window attributes with nothing, hit-tests fine
+    // (the window is on screen), and has an empty subtree — the shape that
+    // started this whole investigation. A hint rather than a throw, because a
+    // `filter` that matched nothing is an honest empty and this code cannot tell
+    // the two apart. The invariant is not "must error"; it is that an empty
+    // result never travels without the reason it is empty.
+    noWindowHint =
+      "this app publishes no window through AXFocusedWindow, AXMainWindow or AXWindows; "
+      + "\(attachedWindows.count) was reached by hit test anyway (see `attachedWindows`) and "
+      + "NOTHING CAME BACK OUT OF IT. That is a failed read, not an empty window: either the "
+      + "tree has not populated yet (Electron/Chromium apps take 10-15s on the first read), or "
+      + "`filter` matched nothing. Retry without the filter, then look another way — "
+      + "desktop_screenshot plus desktop_pointer coordinates, or desktop_ax on that frame."
+  } else if noWindowRoot && nodes.isEmpty && texts.isEmpty {
     let visible = appRealWindows(pid)
     if !visible.isEmpty {
       // It is on screen and the tree will not admit it. Handing back an empty

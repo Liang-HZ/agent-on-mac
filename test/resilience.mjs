@@ -296,6 +296,28 @@ check(
   (denied.attachedWindows || []).every((w) => w.via === "hit_test"),
   JSON.stringify(denied.attachedWindows)
 );
+// 绕进去了、却什么都没读出来，是这里最危险的一格：手里攥着一扇窗，交回一棵空树
+// 加 complete:true，等于主张"走完了、就这些"——正是这整条线要消灭的形状。用 filter
+// 制造这一格（匹配不到任何东西），断言空结果一定带着它为什么空。
+blind.kill();
+await sleep(600);
+blind = spawn(BLIND_BIN, ["blank"], { stdio: "ignore" });
+await sleep(1500);
+// filter 把窗口本身也滤掉，剩下真正的零节点零文本——这一格在真机上就是 Electron
+// 冷启动的头十几秒：绕过树成功了，子树却还没填充。
+const emptyPick = await c.tool("desktop_query", {
+  ...BLIND,
+  scope: "app",
+  filter: { roles: ["Button"] },
+  max: 40,
+}).catch((e) => ({ error: String(e) }));
+check(
+  "绕进去了但什么都没读出来时：空结果必须带着原因，不能是裸的 complete:true",
+  (emptyPick.nodes || []).length === 0 &&
+    (emptyPick.attachedWindows || []).length > 0 &&
+    /NOTHING CAME BACK OUT OF IT/.test(emptyPick.hint || ""),
+  JSON.stringify({ nodes: emptyPick.nodes, hint: emptyPick.hint, err: emptyPick.error }).slice(0, 400)
+);
 
 blind.kill();
 await sleep(600);
