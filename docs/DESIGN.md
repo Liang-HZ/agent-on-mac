@@ -111,6 +111,10 @@ macOS 上的任意原生应用
 9. **AXWebArea 只对浏览器跳过**。Electron 应用的整个 UI 就是 WebArea，
    它们没有 agent-in-chrome 可移交，必须走进去读。一刀切跳过等于放弃半壁
    现代桌面应用（最初版本就是这么错的）。
+   **但跨进程嵌入的 webview 目前走不进去**：接缝那个元素的 `AXChildren` 恒为 0，
+   而 `AXParent` 是通的——自顶向下的遍历方向本来就是断的，于是看起来像"这个应用
+   什么都不发布"。命中测试能绕过去（实测整棵树都在，801 个节点）。这条**尚未实现**，
+   方案、代价和六处实现陷阱见 [CROSS-PROCESS-SEAM.md](CROSS-PROCESS-SEAM.md)。
 10. **`CGEventPostToPid` 的鼠标事件是死路**（键盘没事）。事件能到达应用
     （NSEvent 监视器可见），但 windowNumber 恒为 0，AppKit 无法路由到窗口，
     前台后台都一样；私有字段 51 能填上窗口号但坐标通道随之错乱。所以坐标类
