@@ -1,6 +1,7 @@
 // Resilience & edge-case suite: crash recovery, concurrent sessions, error
 // semantics, truncation, timeouts. Uses the fixture app and Calculator.
 import { spawn, execSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, sleep, check, failures, ROOT } from "./lib/client.mjs";
@@ -227,6 +228,26 @@ let blind = spawn(BLIND_BIN, [], { stdio: "ignore" });
 await sleep(1500);
 const BLIND = { app: "aom-blindwindows" };
 
+/// 换模式：等旧进程**真的退出**再起新的，不靠 sleep 猜。
+///
+/// 猜错的代价不是慢一点，是一条查不出来的红。两个同名实例的窗口坐标完全一样，
+/// 系统级命中测试只会答最上面那个；那扇窗属于**先到的那个 pid**，于是
+/// unlistedWindowRoots 认出 pid 不对、拒绝把别人的窗口接进来（这是对的），
+/// 接不到东西，断言红在一个和本次改动毫无关系的地方。同名 fixture 加相同坐标是
+/// 这套测试的系统性混淆源，不是谁手滑——seamchild / remoterender 用"换可执行名"
+/// 绕开了，这里换成等退出，同样是确定的。
+async function restartBlind(...args) {
+  // 已经退了就别等了：exit 只发一次，对一个死掉的进程挂监听会等到天荒地老，
+  // 而套件里的挂起比偶发的红更难查。检查和挂监听之间没有 await，中间插不进事件。
+  if (blind.exitCode === null && blind.signalCode === null) {
+    const exited = once(blind, "exit");
+    blind.kill();
+    await exited;
+  }
+  blind = spawn(BLIND_BIN, args, { stdio: "ignore" });
+  await sleep(1500);
+}
+
 // 前提：fixture 真的复现了那个形状。复现不了的话，下面几条断言测的是别的东西。
 const blindAx = await c.tool("desktop_ax", {
   ...BLIND,
@@ -278,10 +299,7 @@ check(
 //           说明这部分不是普通遍历的产物（应用自己不发布这扇窗，我们绕过树进去的）
 //   hidden  窗口不显示   → 命中测试也够不着 → 这才是 no_windows：屏幕上有它、
 //           树里没有、我们也进不去，此时交空树等于把失败说成"这应用没界面"
-blind.kill();
-await sleep(600);
-blind = spawn(BLIND_BIN, ["none"], { stdio: "ignore" });
-await sleep(1500);
+await restartBlind("none");
 
 const denied = await c.tool("desktop_query", { ...BLIND, scope: "app", max: 40 }).catch((e) => ({
   error: String(e),
@@ -299,10 +317,7 @@ check(
 // 绕进去了、却什么都没读出来，是这里最危险的一格：手里攥着一扇窗，交回一棵空树
 // 加 complete:true，等于主张"走完了、就这些"——正是这整条线要消灭的形状。用 filter
 // 制造这一格（匹配不到任何东西），断言空结果一定带着它为什么空。
-blind.kill();
-await sleep(600);
-blind = spawn(BLIND_BIN, ["blank"], { stdio: "ignore" });
-await sleep(1500);
+await restartBlind("blank");
 // filter 把窗口本身也滤掉，剩下真正的零节点零文本——这一格在真机上就是 Electron
 // 冷启动的头十几秒：绕过树成功了，子树却还没填充。
 const emptyPick = await c.tool("desktop_query", {
@@ -318,11 +333,26 @@ check(
     /NOTHING CAME BACK OUT OF IT/.test(emptyPick.hint || ""),
   JSON.stringify({ nodes: emptyPick.nodes, hint: emptyPick.hint, err: emptyPick.error }).slice(0, 400)
 );
+// 同一格的**默认**形态，比上面那条更危险。不加 filter 时接回来的那扇窗自己就占一个
+// 节点（AXWindow 有 AXRaise，算可操作），于是 nodes 不空、上面那条提示不触发，交出去
+// 的是"一个孤零零的窗口节点 + complete:true"——读起来就是"这个应用的界面就这些"。
+// 探针其实已经判过 blocked 了，丢掉它的是「够不够格报」那个分母：它取自 roots.first，
+// 而应用不发布窗口时 roots.first 就是应用元素，那个元素的 AXSize 是 kAXErrorNoValue。
+const lonely = await c
+  .tool("desktop_query", { ...BLIND, scope: "app", max: 40 })
+  .catch((e) => ({ error: String(e) }));
+check(
+  "只读到那扇窗自己时：要说明进不去，不能交一个孤零零的窗口节点了事",
+  (lonely.seamsBlocked || []).length > 0 && /NOTHING behind it was read/.test(lonely.hint || ""),
+  JSON.stringify({
+    nodes: lonely.nodes,
+    seamsBlocked: lonely.seamsBlocked,
+    hint: (lonely.hint || "").slice(0, 160),
+    err: lonely.error,
+  }).slice(0, 400)
+);
 
-blind.kill();
-await sleep(600);
-blind = spawn(BLIND_BIN, ["hidden"], { stdio: "ignore" });
-await sleep(1500);
+await restartBlind("hidden");
 
 const nothing = await c.toolErr("desktop_query", { ...BLIND, scope: "app", max: 40 });
 check(
@@ -377,10 +407,7 @@ check(
 // 分辨这两件事不能只问无障碍树 —— 树本身就是可能在撒谎的那一方；窗口服务器是
 // 独立证人。（这条不是设计出来的，是 intercept 套件撞出来的：托管解除之后 helper
 // 自己的提示窗口没了，"读它还剩什么"是个正当的问题，答案就是"什么都没有"。）
-blind.kill();
-await sleep(600);
-blind = spawn(BLIND_BIN, ["nowindow"], { stdio: "ignore" });
-await sleep(1500);
+await restartBlind("nowindow");
 const reallyNothing = await c.toolErr("desktop_query", { ...BLIND, scope: "app", max: 40 });
 check(
   "应用真的一个窗口都没开时：空结果是诚实的答案，不该报错",

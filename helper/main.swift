@@ -1413,6 +1413,34 @@ func seamJudge(_ hit: AXUIElement, seam: AXUIElement, seamFrame: CGRect, hostPid
   return .blocked("the hit element's ancestor chain never reached a window")
 }
 
+/// The area of the window a blocked seam sits in — the denominator for "does this
+/// seam cover a fair share of its window", which decides whether the seam is worth
+/// reporting unasked.
+///
+/// It has to be measured from the seam's OWN window. Taking it from the walk's
+/// first root looks equivalent and is not: when the app publishes no window, the
+/// first root is the APPLICATION element, and that element answers AXPosition and
+/// AXSize with kAXErrorNoValue while still listing both in its attribute names
+/// (measured 2026-09-01 on WeCom, flomo, Clash Verge, Free Download Manager and
+/// Activity Monitor; Finder is the one that answers). A denominator of 0 fails the
+/// share test for every seam, which silently discarded the report in the one shape
+/// that most needs it: an app whose window we could reach only by hit test, and
+/// then could not read. What came back was a lone AXWindow node and no hint —
+/// "here is the app's UI", when the truth was "I could not get into it".
+func seamWindowArea(_ el: AXUIElement) -> CGFloat? {
+  var cur: AXUIElement? = el
+  for _ in 0..<25 {
+    guard let c = cur else { break }
+    // The seam may BE the window (a window we attached by hit test and could not
+    // descend into): then it covers all of itself, and is always worth reporting.
+    if axString(c, kAXRoleAttribute as String) == "AXWindow" {
+      return elementFrame(c).map { $0.width * $0.height }
+    }
+    cur = axAttr(c, kAXParentAttribute as String).map { $0 as! AXUIElement }
+  }
+  return nil
+}
+
 /// Zero-disturbance probe: hit-test the APP element at the seam's centre. Costs
 /// one AX round-trip, moves nothing, needs no z-order.
 func seamProbe(_ seam: AXUIElement, frame f: CGRect, hostPid: pid_t) -> SeamDescent {
@@ -2586,10 +2614,13 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   // whole shape exists to avoid. (After the elided/truncated hints, on purpose:
   // this one carries them along instead of being overwritten.)
   if !state.seamsBlocked.isEmpty {
-    let winArea = roots.first.flatMap { elementFrame($0) }.map { $0.width * $0.height } ?? 0
     let reachAsked = (params["reach"] as? String) == "move_window"
     let worth = state.seamsBlocked.filter {
-      reachAsked || (winArea > 0 && $0.frame.width * $0.frame.height >= winArea * 0.25)
+      if reachAsked { return true }
+      // Cannot work out what "a fair share" would even be: say it rather than
+      // sit on it. Being unable to place the seam in a window is itself odd.
+      guard let winArea = seamWindowArea($0.el), winArea > 0 else { return true }
+      return $0.frame.width * $0.frame.height >= winArea * 0.25
     }
     if !worth.isEmpty {
       out["seamsBlocked"] = worth.map { b -> [String: Any] in
