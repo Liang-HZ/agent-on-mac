@@ -101,7 +101,7 @@ import path from "node:path";
 import zlibMod from "node:zlib";
 import { execFileSync } from "node:child_process";
 
-import { isLauncherFor } from "./session-id.mjs";
+import { isLauncherFor, winProcInfo } from "./session-id.mjs";
 
 /** 字段一律截断后再往外发：这些值都来自别人（客户端字符串、目录名、会话标题） */
 export function clip(v, max) {
@@ -112,11 +112,30 @@ export function clip(v, max) {
 }
 
 /**
+ * Windows 上「用户数据目录」的根：`%APPDATA%`（也就是 Roaming）。
+ *
+ * mac 的对应物是 `~/Library/Application Support`，那是一条**推得出来的**路径；
+ * Windows 上它可以被重定向（域账号的漫游配置文件就是这么干的），所以先信环境变量
+ * ——那是系统自己说的，比按家目录拼硬。环境变量缺了（服务/计划任务起的进程里可能
+ * 没有）才退回 `<家>\AppData\Roaming` 这条默认布局。
+ */
+function appDataDir(env, home) {
+  const a = typeof env?.APPDATA === "string" ? env.APPDATA.trim() : "";
+  if (a && path.isAbsolute(a)) return a;
+  return home ? path.join(home, "AppData", "Roaming") : "";
+}
+
+/**
  * 逐个进程查，查过的记下来。
  *
  * 一次 `ps -Ao` 拿全表也行，但实测这台机器上（约 700 个进程）要 **60ms**，而按 pid
  * 单查是 **1.6ms**——一条链最多走十来跳，逐级查反而快一个量级。这段代码在握手路径上，
  * 差的这几十毫秒是所有客户端每次拉起 server 都要付的。
+ *
+ * **Windows 上这个结论正好反过来**：那边没有 ps，只能起 wmic / PowerShell，一次
+ * spawn 的固定开销就是 150ms 起（mac 上 ps 是 1.6ms），于是「一次全表」反而便宜
+ * 一个量级。所以 win32 走 session-id.mjs 里那份带 TTL 的全表快照——数字和取舍
+ * 记在那边的注释里，两个文件问的是同一张表，同一次 spawn 摊给所有调用方。
  *
  * 返回的对象只需要 `.get(pid)`，所以测试里直接塞一个普通 Map 就能替换掉整个进程层。
  */
@@ -128,14 +147,22 @@ export function procSource(exec = execFileSync) {
       if (memo.has(pid)) return memo.get(pid);
       let v = null;
       try {
-        const out = exec("/bin/ps", ["-o", "ppid=,tty=,command=", "-p", String(pid)], {
-          encoding: "utf8",
-          timeout: 2000,
-        });
-        const m = /^\s*(\d+)\s+(\S+)\s+([\s\S]*)$/.exec(String(out || "").trim());
-        if (m) v = { ppid: Number(m[1]), tty: m[2], command: m[3].trim() };
+        if (process.platform === "win32") {
+          // Windows 没有「控制终端」这个概念，进程表里也没有这一列——一律报 `??`，
+          // 让 hasTty() 老老实实判否。形态改由 walkSurface 里那条「链上有没有
+          // 控制台宿主」回答，不是把 tty 那条判据硬凑一个值出来糊弄过去
+          const p = winProcInfo(pid, exec);
+          if (p) v = { ppid: p.ppid, tty: "??", command: p.command };
+        } else {
+          const out = exec("/bin/ps", ["-o", "ppid=,tty=,command=", "-p", String(pid)], {
+            encoding: "utf8",
+            timeout: 2000,
+          });
+          const m = /^\s*(\d+)\s+(\S+)\s+([\s\S]*)$/.exec(String(out || "").trim());
+          if (m) v = { ppid: Number(m[1]), tty: m[2], command: m[3].trim() };
+        }
       } catch {
-        // ps 不可用（容器、权限）：所有靠进程链的判断都退回 null，不猜
+        // ps / wmic 不可用（容器、权限）：所有靠进程链的判断都退回 null，不猜
       }
       memo.set(pid, v);
       return v;
@@ -172,7 +199,9 @@ export function bundleMatch(command) {
   const s = String(command || "");
   const marker = ".app/Contents/MacOS/";
   const i = s.indexOf(marker);
-  if (i < 0) return null;
+  // Windows 的路径里不会出现这一段，所以先把 mac 那条走完再分流：darwin 上一个
+  // 字节都没变，而在 Windows 上跑 mac 的样本（单测夹具）也照旧认得出来
+  if (i < 0) return process.platform === "win32" ? winBundleMatch(s) : null;
   const head = s.slice(0, i);
   if (!head.startsWith("/") || / -/.test(head)) return null;
   const outerHead = s.slice(0, s.indexOf(".app/")); // 首个 .app，⊆ head，校验被上面盖住
@@ -197,12 +226,35 @@ export function readBundleVersion(appDir, { exec = execFileSync } = {}) {
   if (bundleVersionMemo.has(appDir)) return bundleVersionMemo.get(appDir);
   let v = null;
   try {
-    const out = exec(
-      "/usr/bin/plutil",
-      ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", path.join(appDir, "Contents", "Info.plist")],
-      { encoding: "utf8", timeout: 2000 }
-    );
-    v = clip(String(out || "").trim(), 20);
+    if (process.platform === "win32") {
+      // Windows 没有 Info.plist，版本在 exe 的 VersionInfo 资源里，Node 读不了这个
+      // 结构，只能借 PowerShell（实测约 0.4 秒）。**能这么干全靠上面那行记忆化**：
+      // 同一个 exe 一个进程里只付一次，而且这条路在 composeAgent 上——不在握手
+      // 路径上（见 probeLocal 里那句注释）。取不到就是 null，不拿别层的版本顶上。
+      // 路径是从别人的命令行里解出来的，所以按 PowerShell 的单引号字面量转义
+      // （内部的 ' 翻倍），不许拼裸串。
+      if (!/\.exe$/i.test(appDir)) throw new Error("not an exe"); // 只认 winBundleMatch 给的那种
+      const lit = `'${appDir.replace(/'/g, "''")}'`;
+      const out = exec(
+        "powershell.exe",
+        [
+          "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+          `[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;$i=(Get-Item -LiteralPath ${lit}).VersionInfo;[Console]::Out.Write([string]$i.ProductVersion)`,
+        ],
+        // stderr 丢掉：exe 不在了的时候 PowerShell 会往我们的 stderr 里刷一整块红字，
+        // 而这里「读不到版本」的正确表现是安静地返回 null（同 mac 上 plutil 那条）。
+        // windowsHide 是为了别在用户屏幕上闪一个控制台黑框（理由同 session-id.mjs）
+        { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true }
+      );
+      v = clip(String(out || "").trim(), 20);
+    } else {
+      const out = exec(
+        "/usr/bin/plutil",
+        ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", path.join(appDir, "Contents", "Info.plist")],
+        { encoding: "utf8", timeout: 2000 }
+      );
+      v = clip(String(out || "").trim(), 20);
+    }
   } catch {
     // 读不到（包被删了、plutil 不在）就不显示版本，不许拿别层的版本顶上
   }
@@ -249,6 +301,122 @@ export function plainName(command) {
   return clip(base, 40);
 }
 
+// ---------------------------------------------------------------------------
+// Windows 上的三张小表。**它们一个客户端品牌都不含**——这一点和文件头那条
+// 「一条映射表都不写」不冲突：这里认的全是**系统自己的东西**（终端宿主、进程树的
+// 收口、通用目录名），作用是「把不含身份信息的东西排除掉」，与 NOT_A_BRAND 同类。
+// 认错的代价是少显示一段，不是显示成另一家。
+
+/**
+ * 控制台宿主：链上撞见它，等于 mac 上撞见了 tty。
+ *
+ * Windows 没有控制终端，`ps` 那条「有 tty = 从命令行起来的」在这儿是空的，但事实
+ * 还在——**从命令行起来的进程，祖先里一定有一个终端**。所以认的仍然是一个确定的
+ * 事实，不是「进程名像不像 CLI」那种猜。表里是系统自带的几个宿主，加上装机量大的
+ * 第三方终端；漏了哪个终端的代价只是形态回落成 app，不会冒名顶替。
+ */
+const WIN_CONSOLE_HOSTS = new Set([
+  "cmd.exe", "powershell.exe", "pwsh.exe", "wt.exe", "windowsterminal.exe",
+  "conhost.exe", "openconsole.exe", "bash.exe", "sh.exe", "zsh.exe", "fish.exe",
+  "mintty.exe", "git-bash.exe", "conemu.exe", "conemu64.exe", "alacritty.exe",
+  "wezterm-gui.exe", "hyper.exe", "tabby.exe", "putty.exe", "wsl.exe",
+]);
+
+/**
+ * 链的尽头——**Windows 的 launchd**。
+ *
+ * mac 上「ppid <= 1」一句话就收口了；Windows 的进程树没有这个收口：GUI 程序的父
+ * 进程是 explorer.exe，服务的是 services.exe，它们的 ppid 都是正常数字，链会一路
+ * 爬到系统进程上去。爬过去的后果不是慢，是**认出一个错的品牌**——`explorer`、
+ * `svchost` 会被当成客户端的名字显示出来。
+ */
+const WIN_SHELL_ROOTS = new Set([
+  "explorer.exe", "services.exe", "svchost.exe", "wininit.exe", "winlogon.exe",
+  "csrss.exe", "smss.exe", "lsass.exe", "userinit.exe", "taskeng.exe",
+  "taskhostw.exe", "runtimebroker.exe", "sihost.exe", "dllhost.exe",
+]);
+
+/** 这些目录名答不出品牌：安装根、通用子目录（纯版本号目录另有正则挡） */
+const WIN_GENERIC_DIR = new Set([
+  "program files", "program files (x86)", "programs", "windows", "system32",
+  "syswow64", "bin", "bin64", "nodejs", "node_modules", ".bin", "scripts",
+  "appdata", "local", "locallow", "roaming", "temp", "tmp", "users", "current",
+  "dist", "build", "release", "debug", "resources", "app", "app-64", "win-unpacked",
+]);
+
+/**
+ * Windows 命令行的 argv0（可执行文件路径），认不出返回 null。
+ *
+ * 不能按空格切：`C:\Program Files\…` 一切就断（mac 那边为同一个原因绕开了空格切分）。
+ * 两种形状都认——带引号的按引号切，不带引号的只认到第一个 `.exe` 为止
+ * （Windows 上 argv0 一定带扩展名）。`\??\C:\…` 是 NT 内部路径前缀，系统进程的
+ * 命令行里常见，先剥掉。只认绝对路径（盘符或 UNC）：参数里出现的路径不会被
+ * 当成本进程自己的，同 mac 上那条 `head.startsWith("/")` 的用意。
+ */
+export function winExePath(command) {
+  const s = String(command || "").trim().replace(/^\\\?\?\\/, "");
+  if (!s) return null;
+  let exe = null;
+  if (s[0] === '"') {
+    const e = s.indexOf('"', 1);
+    if (e > 1) exe = s.slice(1, e);
+  } else {
+    const m = /^(.*?\.exe)(?=\s|$)/i.exec(s);
+    if (m) exe = m[1];
+  }
+  if (!exe) return null;
+  exe = exe.replace(/\//g, "\\");
+  if (!/^([A-Za-z]:\\|\\\\)/.test(exe)) return null;
+  return exe;
+}
+
+/** argv0 的小写文件名。系统进程常常只报一个裸名字（`winlogon.exe`），那也要认得出 */
+function winExeBase(command) {
+  const s = String(command || "").trim().replace(/^\\\?\?\\/, "");
+  let first = winExePath(s);
+  if (!first) {
+    const q = s[0] === '"' ? s.indexOf('"', 1) : -1;
+    first = q > 1 ? s.slice(1, q) : s.split(/\s/)[0] || "";
+  }
+  const norm = String(first).replace(/\//g, "\\");
+  return norm.slice(norm.lastIndexOf("\\") + 1).toLowerCase();
+}
+
+/**
+ * Windows 上的同一件事：从命令行里认出**产品名**，认不出就 null。
+ *
+ * mac 认的是 `.app` 包名，因为包里的可执行文件常常叫 `Electron` / `claude`，答不出
+ * 品牌。Windows 反过来：装出来的可执行文件名通常**就是**产品名
+ * （`…\Programs\Trae CN\Trae CN.exe`、`…\AnthropicClaude\app-0.14.5\claude.exe`），
+ * 而上一级目录反倒常是 `app-0.14.5` / `bin` 这种版本号和通用名。所以顺序是「先认
+ * exe 名；认出来的是运行时/壳（NOT_A_BRAND，Electron 系就落这儿）才退到安装目录
+ * 名」——和 mac 同一条原则（只取**安装物自己声明的名字**，不查映射表），只是两边
+ * 哪一层带着名字正好相反。
+ *
+ * 三道刹车都是为了「宁可不显示，不许显示错」：`C:\Windows\` 底下的一律不认（系统
+ * 自带的壳不是谁家的产品）；退到目录名时挡掉通用名和纯版本号目录；两级候选都要
+ * 过一遍 NOT_A_BRAND。
+ *
+ * `appDir` 这儿给的是**可执行文件路径**（mac 给的是 .app 目录）。这个字段的唯一
+ * 用处是回头读版本号，而 Windows 的版本号就在 exe 自己的 VersionInfo 资源里。
+ */
+export function winBundleMatch(command) {
+  const exe = winExePath(command);
+  if (!exe) return null;
+  if (/^[A-Za-z]:\\Windows\\/i.test(exe)) return null;
+  const cut = exe.lastIndexOf("\\");
+  let name = exe.slice(cut + 1).replace(/\.exe$/i, "");
+  if (!name || NOT_A_BRAND.has(name.toLowerCase())) {
+    const dir = exe.slice(0, cut);
+    name = dir.slice(dir.lastIndexOf("\\") + 1);
+    if (!name || WIN_GENERIC_DIR.has(name.toLowerCase()) || /^[A-Za-z]*[-_. ]?\d[\d.]*$/.test(name)) return null;
+  }
+  if (NOT_A_BRAND.has(name.toLowerCase())) return null;
+  // 名字可以带空格（`Trae CN`），但不许带分隔符、引号这类杂物
+  if (!/^[\w.+-][\w.+ ()-]{0,39}$/.test(name)) return null;
+  return { name: clip(name, 40), appDir: exe };
+}
+
 /**
  * 沿父进程链找形态与品牌的证据，先撞见哪个算哪个：
  *
@@ -257,23 +425,46 @@ export function plainName(command) {
  *   一路走到 launchd 都没终端 → 桌面端（GUI 进程的典型形状，如 ZCode）
  *
  * 走不到任何一条（ps 不可用、链断了）就返回 null——不显示形态，也不猜。
+ *
+ * Windows 上两处不同，都是因为那边没有 tty 这个东西：
+ *   · 「有终端」换成「撞见控制台宿主」（见 WIN_CONSOLE_HOSTS）；
+ *   · **链走完了还没撞见宿主就是 app**。mac 上「一路到 launchd 都没终端」是 GUI
+ *     进程的典型形状，Windows 上同一个事实的形状是「链上没有终端」——桌面客户端
+ *     挂在 explorer.exe 底下，或者中间那层启动器已经退出（父进程查不到，链就断在
+ *     那儿）。这两种在 mac 上都会落到「无证据」，在这儿要落到 app，否则 Windows
+ *     的桌面客户端一律显示不出形态。
+ *   · **但至少要看见过一个进程**。一个都没看见（wmic 和 PowerShell 都不可用）是
+ *     「没有证据」，不是「没有终端」——那种情况照旧返回 null。把查不到进程表也说成
+ *     app，就成了这个文件从头到尾在防的那件事：拿一个猜出来的值冒充取证结果。
+ *   · 品牌不跟着这条兜底走：走到这儿说明 winBundleMatch 一路都没认出名字，那就是
+ *     真没有证据，brand 保持 null——绝不拿 explorer / svchost 顶上。
  */
 export function walkSurface(startPid, snap, { maxHops = 6 } = {}) {
+  const win = process.platform === "win32";
   let pid = Number(startPid);
+  let seen = 0;
   for (let hop = 0; hop < maxHops; hop++) {
     if (!Number.isInteger(pid) || pid <= 1) break;
     const p = snap.get(pid);
     if (!p) break;
+    seen++;
     // 撞见终端时顺带认一下 bin shim：`node …/.bin/dsh web` 这种 CLI，argv0（node）
     // 答不出品牌，但 shim 名答得出——没有 shim 时照旧 brand: null，不猜
+    if (win) {
+      const host = winExeBase(p.command);
+      if (WIN_CONSOLE_HOSTS.has(host)) return { surface: "cli", brand: binShimName(p.command), appDir: null, why: `${host}@${pid}` };
+    }
     if (hasTty(p.tty)) return { surface: "cli", brand: binShimName(p.command), appDir: null, why: `${p.tty}@${pid}` };
     const b = bundleMatch(p.command);
-    if (b) return { surface: "app", brand: b.name, appDir: b.appDir, why: `${b.name}.app@${pid}` };
+    if (b) return { surface: "app", brand: b.name, appDir: b.appDir, why: win ? `${b.name}@${pid}` : `${b.name}.app@${pid}` };
+    if (win && WIN_SHELL_ROOTS.has(winExeBase(p.command))) break; // 进程树的收口，等价于 mac 的 launchd
     if (!Number.isInteger(p.ppid) || p.ppid <= 1) {
+      if (win) break; // Windows 上 ppid 0 是系统进程，plainName 会认出 `wininit` 这种假品牌
       return { surface: "app", brand: plainName(p.command) || binShimName(p.command), appDir: null, why: `launchd 直属、无终端@${pid}` };
     }
     pid = p.ppid;
   }
+  if (win && seen) return { surface: "app", brand: null, appDir: null, why: "链上没有控制台宿主" };
   return { surface: null, brand: null, appDir: null, why: "无证据" };
 }
 
@@ -412,10 +603,13 @@ export function readClientSessionFile(pid, { fs = fsMod, home = osMod.homedir() 
  * 标题是对话开始后才生成的，而 server 往往在那之前就起来了，所以这个函数要能被反复调用
  * （调用方带 TTL 缓存），不能只在启动时读一次。
  */
-export function readHostSessionTitle(hostSessionId, { fs = fsMod, home = osMod.homedir() } = {}) {
+export function readHostSessionTitle(hostSessionId, { fs = fsMod, home = osMod.homedir(), env = process.env } = {}) {
   const id = clip(hostSessionId, 100);
   if (!id || !/^[\w.-]+$/.test(id) || !home) return null;
-  const root = path.join(home, "Library", "Application Support", "Claude", "claude-code-sessions");
+  const root =
+    process.platform === "win32"
+      ? path.join(appDataDir(env, home), "Claude", "claude-code-sessions")
+      : path.join(home, "Library", "Application Support", "Claude", "claude-code-sessions");
   const dirs = (p) => {
     try {
       return fs.readdirSync(p, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
@@ -652,7 +846,9 @@ export function readZcodeSessionTitle(meta, { env = process.env, home = osMod.ho
   if (!fs.existsSync(db)) return null;
   return memoTitle(`zcode:${db}:${id}`, () => {
     const out = exec(
-      "/usr/bin/sqlite3",
+      // 同 readWorkbuddySessionTitle：Windows 没有 /usr/bin，退而求 PATH 上的
+      // sqlite3；没装就抛进 memoTitle 的 catch，标题不显示（不猜、不编）
+      process.platform === "win32" ? "sqlite3" : "/usr/bin/sqlite3",
       ["-readonly", db, `select title from session where id='${id}' and title_source in ('generated','custom')`],
       { encoding: "utf8", timeout: 2000 }
     );
@@ -747,24 +943,42 @@ export function traeDataDir({ userDataDir = null, appDir = null, env = process.e
   if (typeof userDataDir === "string" && path.isAbsolute(userDataDir) && fs.existsSync(path.join(userDataDir, "logs"))) {
     return userDataDir;
   }
+  const win = process.platform === "win32";
   // 退而求其次：从包里的 product.json 推。两条包证据**依次试**，不是二选一——进程链
   // 认到的 .app 未必是 Trae 的（中间可能隔着别家的启动器/宿主进程），那时不该就此放弃。
   // 绝对路径两种形状都认（POSIX 的 /… 和 Windows 的 C:\…），分隔符也两种都认
-  const rg = /^((?:\/|[A-Za-z]:[\\/]).+?\.app)[\\/]/.exec(String(env.RG_PATH || ""));
-  const bundles = [typeof appDir === "string" && appDir.endsWith(".app") ? appDir : null, rg ? rg[1] : null];
+  //
+  // Windows 上「包」不是 `.app` 目录而是**安装目录**，VS Code 系的布局也少一层
+  // `Contents/`：`<安装目录>\resources\app\product.json`。两条证据跟着换形状——
+  // 进程链给的 appDir 在那边是 exe 路径（见 winBundleMatch），取它所在的目录；
+  // RG_PATH 指向包内的 ripgrep，从 `\resources\app\` 那一段切回安装目录。
+  const rg = (win ? /^([A-Za-z]:[\\/].+?)[\\/]resources[\\/]app[\\/]/i : /^((?:\/|[A-Za-z]:[\\/]).+?\.app)[\\/]/).exec(
+    String(env.RG_PATH || "")
+  );
+  let fromChain = null;
+  if (typeof appDir === "string") {
+    if (win) fromChain = /\.exe$/i.test(appDir) ? path.dirname(appDir) : null;
+    else fromChain = appDir.endsWith(".app") ? appDir : null;
+  }
+  const bundles = [fromChain, rg ? rg[1] : null];
   for (const bundle of bundles) {
     if (!bundle) continue;
     let product;
     try {
-      product = JSON.parse(fs.readFileSync(path.join(bundle, "Contents", "Resources", "app", "product.json"), "utf8"));
+      const rel = win ? ["resources", "app", "product.json"] : ["Contents", "Resources", "app", "product.json"];
+      product = JSON.parse(fs.readFileSync(path.join(bundle, ...rel), "utf8"));
     } catch {
       continue; // 不是 VS Code 系的包，或者读不动
     }
     // 别家的分支也有 product.json（实测 Qoder CN 就有），认死是不是 Trae 家的
     if (!/^trae(-|$)/.test(String(product?.applicationName || ""))) continue;
     const name = clip(product?.nameLong, 40);
-    if (!name || name.includes("/")) continue;
-    const dir = path.join(home, "Library", "Application Support", name);
+    // 反斜杠只在 Windows 上是分隔符，所以那道额外的刹车也只在那边加：mac 上的
+    // 判据一个字节都不动
+    if (!name || name.includes("/") || (win && name.includes("\\"))) continue;
+    // VS Code 系在 Windows 上的 user data 就在 `%APPDATA%\<nameLong>`，和 mac 的
+    // `~/Library/Application Support/<nameLong>` 一一对应（logs 也在里面）
+    const dir = win ? path.join(appDataDir(env, home), name) : path.join(home, "Library", "Application Support", name);
     if (fs.existsSync(path.join(dir, "logs"))) return dir;
   }
   return null;

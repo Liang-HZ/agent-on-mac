@@ -320,14 +320,22 @@ export function defaultTraceDir() {
  * 但只留它会挡掉「用户直接传文件名 xxx.jsonl」这个正常用法。所以保留三条候选，
  * 最后统一 resolve + 目录前缀校验：末尾补分隔符，免得 `/x/traces-evil` 被
  * `/x/traces` 前缀蒙混过去（同 server.mjs 的 isOurCookieFile 思路）。
+ *
+ * Windows 上前缀比对要**两边一起折成小写**：那边路径不分大小写，`C:\Users\…` 和
+ * `c:\users\…` 是同一个地方，而这两种写法都真的会出现（环境变量、用户手打的
+ * session 参数、盘符大小写不一致的 cwd）。按字面比的后果不是放行了不该放行的，
+ * 是**把合法的读请求判成穿越**——用户看到的是「trace 明明在那儿却读不出来」。
+ * 折的只是大小写，穿越判据本身没松：`..` 已经被上面的 path.resolve 归一化掉了，
+ * 折过大小写的前缀比对照样把目录外的候选挡在外面。
  */
 export function resolveTraceFile(dir, want) {
   const base = path.resolve(dir);
   const prefix = base.endsWith(path.sep) ? base : base + path.sep;
+  const fold = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
   const candidates = [path.join(base, fileNameFor(want)), path.join(base, want), path.join(base, want + ".jsonl")];
   for (const p of candidates) {
     const abs = path.resolve(p);
-    if (!abs.startsWith(prefix)) continue; // 归一化后落到目录外的候选，直接弃掉
+    if (!fold(abs).startsWith(fold(prefix))) continue; // 归一化后落到目录外的候选，直接弃掉
     try {
       if (fs.statSync(abs).isFile()) return abs;
     } catch {}

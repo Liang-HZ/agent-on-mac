@@ -14,8 +14,22 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
 const cmd = argv[0];
+const IS_WIN = process.platform === "win32";
 
-const USAGE = `agent-on-mac — 让 AI agent 操作你桌面上的任意 macOS 应用
+// 帮助里的「装完还差什么」必须按平台说实话：
+//   macOS 走 Accessibility，那是一个用户必须亲手去系统设置里勾的开关，不说就等于没装完；
+//   Windows 走 UI Automation，它**不需要任何授权**——照抄那段辅助功能指引会让人
+//   去隐私设置里找一个不存在的开关，找不到就以为自己装错了。
+const AFTER_INSTALL = IS_WIN
+  ? `装完不需要再给任何系统授权：Windows 的 UI Automation 不像 macOS 的辅助功能那样要人工开关。
+两处天然够不着的地方（不是权限问题）：以管理员身份运行的窗口要宿主同样提权才驱动得了；
+UAC 提权框和登录屏属于安全桌面，任何用户态自动化都碰不到。
+重启 agent 客户端后，desktop_* 工具就会出现在它的工具列表里。`
+  : `装完还差一步手动的：到「系统设置 → 隐私与安全性 → 辅助功能」给宿主 App 打开开关
+（终端里用 Claude Code 就给终端，用桌面版就给那个 App），然后重启该 App。
+辅助功能是唯一必需的权限；屏幕录制只影响 desktop_screenshot，可以不给。`;
+
+const USAGE = `agent-on-mac — 让 AI agent 操作你桌面上的任意${IS_WIN ? " Windows " : " macOS "}应用
 
 用法：npx agent-on-mac <子命令>
 
@@ -33,9 +47,7 @@ const USAGE = `agent-on-mac — 让 AI agent 操作你桌面上的任意 macOS �
   help        显示本帮助
   --version   显示版本
 
-装完还差一步手动的：到「系统设置 → 隐私与安全性 → 辅助功能」给宿主 App 打开开关
-（终端里用 Claude Code 就给终端，用桌面版就给那个 App），然后重启该 App。
-辅助功能是唯一必需的权限；屏幕录制只影响 desktop_screenshot，可以不给。
+${AFTER_INSTALL}
 `;
 
 if (cmd === "--version" || cmd === "-v" || cmd === "version") {

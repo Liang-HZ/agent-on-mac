@@ -144,10 +144,22 @@ check(
   afterClaude.mcpServers["some-other-tool"]?.args?.[0] === "/x/y.mjs" &&
     afterClaude.numStartups === 42
 );
+/// 这条目指没指到我们装的东西——**按路径比，不按 JSON 文本里的子串比**。
+///
+/// 原来是 `JSON.stringify(entry).includes(HOME)`：路径一进 JSON，Windows 的反斜杠
+/// 就被转义成 `\\`，跟 HOME 里的单反斜杠永远对不上，于是这条断言在 Windows 上恒假
+/// ——而注册项其实完全正确。路径要当路径比：先归一化，按**分隔符**切边界
+/// （免得 `aom-home-x` 把 `aom-home-xy` 也算进来），win32 上再折一次大小写。
+const underHome = (s) => {
+  if (typeof s !== "string" || !s) return false;
+  const fold = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  return fold(path.resolve(s)).startsWith(fold(path.resolve(HOME)) + path.sep);
+};
+const claudeEntry = afterClaude.mcpServers["agent-on-mac"];
 check(
   "claude.json: entry points at our launcher/server",
-  JSON.stringify(afterClaude.mcpServers["agent-on-mac"]).includes(HOME),
-  JSON.stringify(afterClaude.mcpServers["agent-on-mac"])
+  [claudeEntry.command, ...(claudeEntry.args || [])].some(underHome),
+  JSON.stringify(claudeEntry)
 );
 
 const toml = fs.readFileSync(codexToml, "utf8");

@@ -124,19 +124,215 @@ export const pidAlive = (pid) => {
   }
 };
 
+// ---------------------------------------------------------------------------
+// Windows 上的进程表：没有 /bin/ps，只能问 WMI
+//
+// mac 那边是**按 pid 单查**（见 agent-identity.mjs 的 procSource：单查 1.6ms、
+// 全表 60ms，逐级查快一个量级）。**Windows 上这个结论正好反过来**——本机实测
+// （Win10 19045，约 300 个进程，2026-09-02）：
+//
+//   wmic 单个 pid          150 ms   ← 起一次 wmic 的固定开销就是这么大
+//   wmic 全表              173 ms   ← 多问 300 个进程只多花 20ms
+//   PowerShell CIM 单个    414 ms
+//   PowerShell CIM 全表    424 ms
+//
+// spawn 的固定开销压倒一切，所以这里是**一次全表 + 进程内快照**：一条链走六跳
+// 也只付一次 173ms，按 mac 那样逐级查要付六次（约 0.9 秒，全在握手路径上）。
+// 快照给 5 秒 TTL——握手期间的所有查询共用同一次，之后再问会重新取，长期跑着的
+// 进程不会读到一张化石表。
+//
+// wmic 是**已弃用组件**（Windows 11 较新版本已不预装），所以撞不到它就退到
+// `Get-CimInstance Win32_Process`：慢一倍多，但只要有 PowerShell 就一定在。
+// 两条都不通返回 null——和 mac 上「ps 不可用」同一个出口：不猜，不显示。
+//
+// 编码是这里唯一的坑：**wmic 按本机 ANSI 代码页输出**（本机 936，中文安装目录
+// 按 UTF-8 解就是乱码），而这几个值恰恰要拿来认品牌、还要跟我们**自己的路径**
+// 比对以判定启动器——路径一乱码，身份和会话归属一起错。加 `chcp 65001` 没用
+// （实测 wmic 不认），`/output:` 写出来的文件倒是 UTF-16（实测），但路径里的
+// 盘符冒号会被 wmic 当成非法全局开关。所以：全表先按 UTF-8 解，**只给真正要用的
+// 那几个 pid** 补一次 CIM 单查（PowerShell 那头能强制 UTF-8 输出）。一条链最多
+// 八跳，非 ASCII 又是少数，代价可控。
+const WIN_SNAP_TTL_MS = 5000;
+// U+FFFD。按码点写而不是写字面量：这个字符本身就是「编码坏掉」的产物，
+// 源文件再被哪个工具转一次码它就悄悄变了，那样这条修复分支会永远不触发
+const REPLACEMENT_CHAR = String.fromCharCode(0xfffd);
+let winSnap = null; // { at, table: Map<pid,{ppid,command,start}>, ansi }
+let wmicGone = false; // wmic 不在这台机器上：别每次都去撞一次 ENOENT
+
+/** 只给测试用：把进程表快照清掉，让同一进程里能连着验多种情形 */
+export function resetWinProcCache() {
+  winSnap = null;
+  wmicGone = false;
+}
+
+const PS_ARGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"];
+// 起子进程的两条共同规矩：
+//   · **stderr 丢掉**。execFileSync 默认把子进程的 stderr 直接倒进**我们的** stderr，
+//     而这两条命令失败时话很多（wmic 的「没有实例」、PowerShell 一整块红字堆栈）。
+//     MCP 的 stdout 是协议通道（没碰，execFileSync 自己收着），stderr 是客户端会
+//     显示的日志——一次识别失败刷十行报错不是「说清楚」，是噪音。
+//   · **不弹控制台窗口**。桌面客户端拉起的 server 自己没有控制台，起 wmic /
+//     PowerShell 这种控制台程序会在用户屏幕上闪一个黑框。Node 从 v12 起
+//     windowsHide 默认就是 true，这里显式写出来：一是当文档，二是不赌默认值不变。
+const QUIET = { stdio: ["ignore", "pipe", "ignore"], windowsHide: true };
+// 输出一律先钉死 UTF-8，否则 PowerShell 也跟着 ANSI 走，白换一条路
+const PS_PRELUDE = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;";
+// 一行一个进程，制表符分隔：pid \t ppid \t 启动时刻 \t 命令行。
+// 命令行里的换行先压成空格——多行会把「一行一条」这个前提毁掉
+const PS_ROW = "([string]$X.ProcessId+[char]9+[string]$X.ParentProcessId+[char]9+[string]$X.CreationDate.Ticks+[char]9+([string]$X.CommandLine -replace '[\\r\\n]',' ')+[char]10)";
+
+/**
+ * wmic 还会把值里的 `&` `<` `>` 转成 XML 实体（`/format:list` 用的就是一张 XSL）。
+ * 实测（本机 2026-09-02）：`a&b<c>d"e'f` 出来是 `a&amp;b&lt;c&gt;d"e'f`——引号和
+ * 撇号**不转**，所以只还原它确实转的这三个。**一遍扫过去**而不是逐个 replace：
+ * 命令行里原本就有 `&amp;` 时 wmic 给的是 `&amp;amp;`，一遍扫正好还原成 `&amp;`，
+ * 分两遍会把它继续吃成 `&`。
+ *
+ * 不还原会怎样：shell 拉起的客户端命令行里 `&&`、`2>` 满地都是（本机实测的
+ * bash 父进程就是），带 `&` 的安装目录也存在——路径一变，认品牌和比对启动器
+ * 两件事一起错。
+ */
+const unxml = (s) => s.replace(/&(amp|lt|gt);/g, (_, e) => (e === "amp" ? "&" : e === "lt" ? "<" : ">"));
+
+/** wmic 的 `/format:list` 输出：空行分隔的记录，每行一个 `Key=value` */
+function parseWmicList(text) {
+  const out = new Map();
+  let rec = {};
+  let lastKey = null;
+  const flush = () => {
+    const pid = Number(rec.ProcessId);
+    if (Number.isInteger(pid) && pid > 0) {
+      out.set(pid, {
+        ppid: Number(rec.ParentProcessId),
+        command: unxml(String(rec.CommandLine || "").trim()),
+        start: String(rec.CreationDate || "").trim(),
+      });
+    }
+    rec = {};
+    lastKey = null;
+  };
+  for (const raw of String(text).split("\n")) {
+    const line = raw.replace(/\r/g, "");
+    if (!line) {
+      if (lastKey) flush();
+      continue;
+    }
+    const m = /^([A-Za-z]+)=([\s\S]*)$/.exec(line);
+    if (m) {
+      rec[m[1]] = m[2];
+      lastKey = m[1];
+    } else if (lastKey) {
+      rec[lastKey] += "\n" + line; // 值里带换行（命令行理论上可以）：接回上一个键
+    }
+  }
+  if (lastKey) flush();
+  return out;
+}
+
+/** 制表符四段一行的输出（CIM 那条路自己排的版） */
+function parseTsvTable(text) {
+  const out = new Map();
+  for (const line of String(text).split("\n")) {
+    const m = /^(\d+)\t(\d*)\t(\S*)\t([\s\S]*)$/.exec(line.replace(/\r$/, ""));
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    out.set(pid, { ppid: Number(m[2]), command: m[4].trim(), start: m[3] });
+  }
+  return out;
+}
+
+/** 全表，一次取回。返回 { table, ansi }；两条路都不通返回 null */
+function winProcTableOnce(exec) {
+  if (!wmicGone) {
+    try {
+      const out = exec("wmic", ["process", "get", "processid,parentprocessid,creationdate,commandline", "/format:list"], {
+        encoding: "utf8",
+        timeout: 8000,
+        ...QUIET,
+        maxBuffer: 16 << 20, // 本机 300 个进程约 130KB；留足余量，超了宁可走 CIM
+      });
+      const table = parseWmicList(out);
+      if (table.size) return { table, ansi: true };
+    } catch (e) {
+      // 命令根本不在（Win11 已弃用）才记住；超时/权限之类的偶发失败不该永久改路
+      if (e?.code === "ENOENT") wmicGone = true;
+    }
+  }
+  try {
+    const out = exec(
+      "powershell.exe",
+      [...PS_ARGS, `${PS_PRELUDE}Get-CimInstance Win32_Process|ForEach-Object{$X=$_;[Console]::Out.Write(${PS_ROW})}`],
+      { encoding: "utf8", timeout: 20000, ...QUIET, maxBuffer: 16 << 20 }
+    );
+    const table = parseTsvTable(out);
+    if (table.size) return { table, ansi: false };
+  } catch {}
+  return null;
+}
+
+/** 单查一个 pid，走 CIM（UTF-8 正确）。只用来修 wmic 那份乱码了的命令行 */
+function winCimOne(pid, exec) {
+  try {
+    const out = exec(
+      "powershell.exe",
+      [...PS_ARGS, `${PS_PRELUDE}$X=Get-CimInstance Win32_Process -Filter ('ProcessId=' + ${Number(pid)});if($X){[Console]::Out.Write(${PS_ROW})}`],
+      { encoding: "utf8", timeout: 10000, ...QUIET }
+    );
+    return parseTsvTable(out).get(Number(pid)) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * win32 上某个进程的 `{ ppid, command, start }`；查不到返回 null。
+ *
+ * `start` 是 WMI 的 CreationDate（wmic 给 CIM_DATETIME 串 `20260902003114.276259+480`，
+ * CIM 那条给 .NET Ticks）——两种都只当**不透明常量**用，见 parentStartToken。
+ * agent-identity 那边整条父进程链也走这个函数，两处共用同一份快照。
+ */
+export function winProcInfo(pid, exec = execFileSync) {
+  if (!Number.isInteger(pid) || pid <= 1) return null;
+  const now = Date.now();
+  if (!winSnap || now - winSnap.at >= WIN_SNAP_TTL_MS) {
+    const got = winProcTableOnce(exec);
+    winSnap = { at: now, table: got?.table || new Map(), ansi: !!got?.ansi };
+  }
+  const rec = winSnap.table.get(pid);
+  if (!rec) return null;
+  // ANSI 解码把非 ASCII 路径打成了 U+FFFD：只有这几个真要用的 pid 值得再花一次
+  // CIM 单查（约 0.4 秒）把命令行换成正确的。修过就写回快照，不重复付这个钱
+  if (winSnap.ansi && rec.command.includes(REPLACEMENT_CHAR)) {
+    const fixed = winCimOne(pid, exec);
+    const merged = { ...rec, command: fixed?.command || rec.command };
+    winSnap.table.set(pid, merged);
+    return merged;
+  }
+  return rec;
+}
+
 /**
  * 读父进程的启动时刻，返回可用于拼 id 的短字符串；读不到返回 null。
  *
  * 用 ps 的 lstart（绝对时间）而不是 etime（相对时长）：etime 每秒都在变，
  * 拿它拼 id 等于每次重启都换一个新 id，白改。
+ *
+ * Windows 上没有 lstart，取 WMI 的 CreationDate。它**只当不透明常量用**：这里对
+ * 它的全部要求是「同一个父进程恒定、pid 被回收复用后不同」，从不还原成时间，
+ * 所以不解析格式（微秒分辨率，撞不上）。Date.parse 认不出这两种格式，于是它天然
+ * 走下面那条哈希出口——和 mac 上 locale 异常时是同一条路，不是新加的分支。
  */
 export function parentStartToken(ppid, exec = execFileSync) {
   if (!Number.isInteger(ppid) || ppid <= 1) return null;
   try {
-    const out = exec("/bin/ps", ["-o", "lstart=", "-p", String(ppid)], {
-      encoding: "utf8",
-      timeout: 2000,
-    });
+    const out =
+      process.platform === "win32"
+        ? winProcInfo(ppid, exec)?.start || ""
+        : exec("/bin/ps", ["-o", "lstart=", "-p", String(ppid)], {
+            encoding: "utf8",
+            timeout: 2000,
+          });
     const s = String(out || "").trim();
     if (!s) return null;
     const t = Date.parse(s);
@@ -303,6 +499,11 @@ export function pruneClaims({ dir = defaultDataDir(), fs = fsMod, isAlive = pidA
 /** 读某个进程的命令行（含参数）；读不到返回空串 */
 export function processInfo(pid, exec = execFileSync) {
   if (!Number.isInteger(pid) || pid <= 1) return { ppid: null, command: "" };
+  // Windows 走同一份进程表快照（见上）：这里和 clientPid 的每一跳都不再单独 spawn
+  if (process.platform === "win32") {
+    const p = winProcInfo(pid, exec);
+    return p && Number.isInteger(p.ppid) ? { ppid: p.ppid, command: p.command } : { ppid: null, command: p?.command || "" };
+  }
   try {
     const out = exec("/bin/ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
     const s = String(out || "").trim();
@@ -322,12 +523,26 @@ export function processInfo(pid, exec = execFileSync) {
  *
  * 例外：命令行里含 `--mcp-config` 的，是**把配置递给我们的客户端**（我们的路径出现在
  * 它 argv 里的那份 JSON 里），不是启动器。见文件头第四次事故。
+ *
+ * Windows 上同一个启动器换了两身皮：`.sh` 在这儿没人执行，装出去的是
+ * `mcp-launcher.cmd`（cmd 拉起）和 `mcp-launcher.ps1`（PowerShell 拉起）。
+ * 名字漏认一个，那一层就不会被跳过——身份锚在一个「每拉起一次就新建一个」的
+ * 进程上，正是第二次事故的形状。
+ *
+ * 还有一处只在 Windows 上成立：**路径不分大小写**。同一份 server.mjs，客户端配置里
+ * 写成 `C:\Users\…` 还是 `c:\users\…` 都能跑，父进程 argv 里就照原样出现；按字面比
+ * 就会漏判。所以 win32 上两边一起折成小写再比——折的是大小写，不是分隔符：把 `/`
+ * 和 `\` 也当同一个字符会让判据变松，而这条判据宁可漏判也不该误判（误判 = 跳过一个
+ * 真正的客户端，把身份绑到它的父进程上）。
  */
 export function isLauncherFor(command, self) {
   if (!command) return false;
   if (command.includes("mcp-launcher.sh")) return true;
+  if (process.platform === "win32" && /mcp-launcher\.(cmd|ps1)\b/i.test(command)) return true;
   if (command.includes("--mcp-config")) return false;
-  return !!(self && command.includes(self));
+  if (!self) return false;
+  if (process.platform === "win32") return command.toLowerCase().includes(String(self).toLowerCase());
+  return command.includes(self);
 }
 
 /**

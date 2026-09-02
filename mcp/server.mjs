@@ -27,7 +27,9 @@ import {
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SERVER_INFO_VERSION = "0.1.0";
-const HELPER = process.env.AGENT_ON_MAC_HELPER || join(ROOT, "bin", "axd");
+const HELPER =
+  process.env.AGENT_ON_MAC_HELPER ||
+  join(ROOT, "bin", process.platform === "win32" ? "axd.exe" : "axd");
 const HELPER_TIMEOUT_MS = 30_000;
 
 // Commands that can raise the destructive-operation confirmation panel BLOCK in

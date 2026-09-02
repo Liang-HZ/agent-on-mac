@@ -215,7 +215,13 @@ function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {})
   );
 }
 
-function checkJsonEntry(name, file, expected, { execCheck = false, section = DEFAULT_SECTION } = {}) {
+/**
+ * target：要去 fs.existsSync 的那个文件。默认是 args[0]（macOS 上条目就是
+ * {command: 启动器} 或 {command:"node", args:[server]}，取第一个参数正好）。
+ * Windows 的 GUI 条目形状是 {"command":"cmd","args":["/c", 启动器]}——args[0] 是 "/c"，
+ * 按默认规则会去检查一个叫 "/c" 的文件，永远报「不存在」。所以那条路显式把启动器传进来。
+ */
+function checkJsonEntry(name, file, expected, { execCheck = false, section = DEFAULT_SECTION, target: targetOverride = null } = {}) {
   if (!fs.existsSync(file)) return bad(`${name}: 未注册（${file} 不存在）`);
   let cfg;
   try {
@@ -236,7 +242,7 @@ function checkJsonEntry(name, file, expected, { execCheck = false, section = DEF
     return warn(
       `${name}: 已注册但指向 ${curCmd} ${curArg1 || ""}（期望 ${expCmd} ${expArg1 || ""}），重装可修`
     );
-  const target = expArg1 || expCmd;
+  const target = targetOverride || expArg1 || expCmd;
   if (!fs.existsSync(target)) return warn(`${name}: 已注册但 ${target} 不存在，跑一次 install 即可`);
   // Windows 没有可执行位（libuv 按扩展名演一个，.bat 有时演不上），存在即可执行
   if (execCheck && process.platform !== "win32" && !(fs.statSync(target).mode & 0o111)) return warn(`${name}: ${target} 没有可执行位`);
@@ -387,7 +393,13 @@ const DSH_ENTRY_ID = "mcp-agent-on-mac";
 /** YAML 单引号字符串：路径里的空格、引号都兜住 */
 const yamlStr = (s) => `'${String(s).replace(/'/g, "''")}'`;
 
-function dshBlock(mcpLauncher) {
+/**
+ * entry：拉起启动器的 command/args。默认就是「直接把启动器当命令」（macOS 的形状）；
+ * Windows 上调用方传的是 {command:"cmd", args:["/c", 启动器]}，理由同 buildAgents 里的
+ * guiEntry —— 批处理得有人套一层 cmd.exe。dsh 的 Windows 形态没实测（它是常驻 web 进程，
+ * 本机没跑起来过），但 cmd /c 这层在别家客户端上是通用写法，比直接扔个 .cmd 过去更可能成。
+ */
+function dshBlock(mcpLauncher, entry = { command: mcpLauncher, args: [] }) {
   return [
     MARKER,
     "- insert:",
@@ -396,8 +408,8 @@ function dshBlock(mcpLauncher) {
     "      config:",
     `        serverName: ${MCP_NAME}`,
     "        transport: stdio",
-    `        command: ${yamlStr(mcpLauncher)}`,
-    "        args: []",
+    `        command: ${yamlStr(entry.command)}`,
+    `        args: [${(entry.args || []).map(yamlStr).join(", ")}]`,
   ];
 }
 
@@ -459,9 +471,9 @@ function dshShapeKnown(lines) {
   return lines.every((l) => l.trim() === "" || /^[\s#-]/.test(l));
 }
 
-function dshUpsert(text, mcpLauncher) {
+function dshUpsert(text, mcpLauncher, entry) {
   const trimmed = String(text || "").trim();
-  const block = dshBlock(mcpLauncher);
+  const block = dshBlock(mcpLauncher, entry);
   if (!trimmed || trimmed === "[]") return { next: block.join("\n") + "\n" };
   const lines = text.split("\n");
   if (!dshShapeKnown(lines)) return { error: "不是顶层列表形状的 YAML" };
@@ -471,13 +483,13 @@ function dshUpsert(text, mcpLauncher) {
   return { next: (base ? base + "\n\n" : "") + block.join("\n") + "\n" };
 }
 
-function dshInstallProfile(name, file, mcpLauncher) {
+function dshInstallProfile(name, file, mcpLauncher, entry) {
   const existed = fs.existsSync(file);
   const text = existed ? fs.readFileSync(file, "utf8") : "";
-  const r = dshUpsert(text, mcpLauncher);
+  const r = dshUpsert(text, mcpLauncher, entry);
   if (r.error) {
     warn(`${name}: ${file} ${r.error}，没动它。手动加这一段（HMR 会热加载）：`);
-    for (const l of dshBlock(mcpLauncher)) console.log(`      ${l}`);
+    for (const l of dshBlock(mcpLauncher, entry)) console.log(`      ${l}`);
     return;
   }
   if (r.next === text) {
@@ -563,6 +575,39 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
     home === os.homedir() ? process.env : { ...process.env, HOME: home, USERPROFILE: home };
   const claudeBin = findOnPath("claude");
   const claudeJson = path.join(home, ".claude.json");
+  /**
+   * 跑 `claude mcp add/remove`。
+   *
+   * Windows 上 claude 的落盘形态多半是 npm 的 shim（claude.cmd）——批处理不是可执行文件，
+   * 而 Node 20.12+/22+ 修 CVE-2024-27980 之后不带 shell 直接 spawn .cmd 会抛 EINVAL，
+   * 于是「注册 Claude Code」在 Windows 上必然失败，然后退回直接编辑 ~/.claude.json。
+   * 那条兜底其实也能用，但它把一个纯环境问题打成了一句吓人的红字。
+   *
+   * shell:true 的代价：Node 不再替你转义参数——命令行就是 file 和 args 用空格拼起来。
+   * 所以这条路上每一项都得自己按 cmd 的规则加引号（服务器路径来自家目录，带空格是常态）。
+   * 实测（2026-09-02，替身 .cmd 放在 "bin dir (x86)" 里、参数带 "Zhang Liang"）：
+   * 加引号的每个参数都原样到达；不加引号直接失败。
+   *
+   * 而且是**整条命令拼成一个字符串**传给 execFileSync，不走 args 数组：Node 24 对
+   * 「shell:true 且传了 args」会打一条 DEP0190 弃用警告到 stderr，安装器的输出里
+   * 平白多一段吓人的红字。拼成一个字符串走的是同一条 cmd /d /s /c "…"，没有警告。
+   *
+   * 非 .cmd/.bat（macOS 的可执行文件、Windows 上原生分发的 claude.exe）走原来那条路，
+   * 一个字符都不动：那条路上参数是按数组传的，本来就没有引号问题。
+   */
+  // 判据用的是 platform 参数而不是 process.platform：整个模块的平台行为都由它决定，
+  // 测试正是靠传 platform:"darwin" 把行为钉死在一套形状上。真实用户两者永远相等。
+  const claudeNeedsShell = platform === "win32" && /\.(cmd|bat)$/i.test(claudeBin || "");
+  const cmdq = (s) => (/[\s&|<>^"()]/.test(String(s)) ? `"${String(s).replace(/"/g, `""`)}"` : String(s));
+  const runClaude = (args) =>
+    claudeNeedsShell
+      ? execFileSync([claudeBin, ...args].map(cmdq).join(" "), {
+          stdio: "pipe",
+          env: childEnv,
+          shell: true,
+          windowsHide: true,
+        })
+      : execFileSync(claudeBin, args, { stdio: "pipe", env: childEnv });
   // Windows 的 GUI 应用配置住 %APPDATA%（Roaming），不是 ~/.config。
   // 必须从 home 参数推导，不能直接抓 process.env.APPDATA——测试靠换 home 把探测
   // 关进沙盒，抓了环境变量就会在「干净 HOME」里认出用户真装的客户端。
@@ -594,6 +639,12 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
   //   opencode   ~/.config/opencode/opencode.json   段落 mcp，条目 {type:"local", command:[...]}
   //   Kimi CLI   ~/.kimi/mcp.json                   标准 mcpServers
   //   Gemini CLI ~/.gemini/settings.json            标准 mcpServers（和别的配置同住一个文件）
+  //
+  // 这三条在 Windows 上照写家目录下的同名路径（~/.kimi、~/.gemini 是纯 dotfolder，
+  // 跨平台一致）。**opencode 的 ~/.config/opencode 存疑**：走 XDG 约定的工具在 Windows 上
+  // 常改读 %APPDATA%\opencode 或 %XDG_CONFIG_HOME%。本机没装 opencode，验不了；
+  // 保持现状的代价是「在 Windows 上写了个它可能不读的文件」，而不是写坏别人的东西——
+  // 谁在 Windows 上装了 opencode，请核一遍它真正读哪个路径再改这里。
   const opencodeConfig = path.join(home, ".config", "opencode", "opencode.json");
   const kimiConfig = path.join(home, ".kimi", "mcp.json");
   const geminiConfig = path.join(home, ".gemini", "settings.json");
@@ -631,9 +682,21 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
    * 实测：国际版没有 B，写 A 就通（拉起 server、缓存 toolCount:36）；CN 版有 B，
    * 写 A 完全没反应（它缓存的 userConfigMD5 一直等于空壳 B 的哈希），改写 B 立刻拉起。
    * 所以规则是：**B 存在就写 B，否则写 A**（写 A 之后首启会自己迁过去）。
+   *
+   * B 在 Windows 上的落点：%APPDATA%\{Qoder,QoderCN}\SharedClientCache\mcp.json
+   * ——「Application Support 对应 %APPDATA%(Roaming)」是 Electron userData 的标准映射，
+   * 和上面 Claude Desktop / Trae 那几条用的是同一条规则。**没有实测**：这台机器上
+   * 没装 Qoder IDE，装不上就没法看它到底建在哪、读不读得到。A（~/.qoder/mcp.json）
+   * 是纯家目录路径，两个平台本来就一样，所以最坏情况也只是退回「写 A、首启迁移」——
+   * 谁装了 Windows 版 Qoder，请把 B 的真实路径核一遍再改这里。
    */
   const qoderLive = (dataFolder, appDataName) => {
-    const b = path.join(home, "Library", "Application Support", appDataName, "SharedClientCache", "mcp.json");
+    const b =
+      platform === "darwin"
+        ? path.join(home, "Library", "Application Support", appDataName, "SharedClientCache", "mcp.json")
+        : platform === "win32"
+          ? path.join(appData, appDataName, "SharedClientCache", "mcp.json")
+          : path.join(home, ".config", appDataName, "SharedClientCache", "mcp.json");
     const a = path.join(home, dataFolder, "mcp.json");
     return { live: fs.existsSync(b) ? b : a, all: [a, b] };
   };
@@ -695,16 +758,40 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
   const nodeEntry = { command: "node", args: [serverPath] };
   const ZCODE_SECTION = ["mcp", "servers"];
   const OPENCODE_SECTION = ["mcp"];
+  /**
+   * GUI 客户端拉起启动器的那对 command/args。
+   *
+   * macOS：启动器是带 shebang、有可执行位的 .sh，直接当 command 就行。
+   * Windows：启动器是 .cmd。批处理**不是**可执行文件——execve 那一层认不了它，
+   *   谁去 spawn 谁负责套一层 cmd.exe。而且 Node 20.12+/22+ 修 CVE-2024-27980 之后，
+   *   不带 shell 直接 spawn .cmd 会抛 EINVAL（不是跑失败，是起不来），
+   *   各家客户端的 stdio transport 大多就是那样 spawn 的。
+   *   所以写成 {"command":"cmd","args":["/c", 启动器]}：这是各家都咽得下的最大公约数，
+   *   命令行由 cmd 自己解析，路径里的空格靠它的引号规则兜住（我们写的是一个独立的
+   *   argv 项，客户端把它转成命令行时会自己加引号）。
+   *
+   * 未逐家实测：本机没装这些 GUI 客户端（Windows 上的 Claude Desktop / Trae /
+   * Qoder / ZCode / WorkBuddy），形状是按「cmd /c 是 Windows 上 stdio MCP 的通行写法」
+   * 推的。哪家真机验过了，就把结论补在这条注释里。
+   */
+  // 展开成 { command, args } 两个键（顺序也照旧）：条目是按 JSON.stringify 逐字比对
+  // 「有没有变」的，凭空调换键序会让每台老机器都被判成「要改」，白备份一遍。
+  const guiEntry = () =>
+    platform === "win32"
+      ? { command: "cmd", args: ["/c", mcpLauncher] }
+      : { command: mcpLauncher, args: [] };
   // ZCode 是 GUI 应用（拿不到终端 PATH），所以走 launcher；timeoutMs 跟它自己的默认对齐
-  const zcodeDesktopEntry = { type: "stdio", command: mcpLauncher, args: [], timeoutMs: 60000 };
+  const zcodeDesktopEntry = { type: "stdio", ...guiEntry(), timeoutMs: 60000 };
   // opencode：command 是一个数组（可执行文件 + 参数），且必须显式 enabled
   const opencodeEntry = { type: "local", command: ["node", serverPath], enabled: true };
   // Claude Code 用户级配置的条目形状（和 claude mcp add 写出来的一致）
   const claudeEntry = { type: "stdio", command: "node", args: [serverPath], env: {} };
   // GUI 应用没有终端的 PATH，`node` 常找不到——必须走固化了 node 绝对路径的 launcher
-  const desktopEntry = { command: mcpLauncher, args: [] };
+  const desktopEntry = guiEntry();
   // WorkBuddy 自家 UI 写出来的形状（真机取证）：type/disabled 都带，disabled:false 即启用
-  const workbuddyEntry = { type: "stdio", command: mcpLauncher, args: [], disabled: false };
+  const workbuddyEntry = { type: "stdio", ...guiEntry(), disabled: false };
+  // 上面这些条目里，真正要「存在且能跑」的是启动器本身，不是 args[0]（win32 上那是 "/c"）
+  const guiCheck = { execCheck: true, target: mcpLauncher };
 
   return [
     {
@@ -719,13 +806,10 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       install() {
         if (claudeBin) {
           try {
-            execFileSync(claudeBin, ["mcp", "remove", "--scope", "user", MCP_NAME], { stdio: "pipe", env: childEnv });
+            runClaude(["mcp", "remove", "--scope", "user", MCP_NAME]);
           } catch {} // 没注册过就会失败，正常
           try {
-            execFileSync(claudeBin, ["mcp", "add", "--scope", "user", MCP_NAME, "--", "node", serverPath], {
-              stdio: "pipe",
-              env: childEnv,
-            });
+            runClaude(["mcp", "add", "--scope", "user", MCP_NAME, "--", "node", serverPath]);
             ok(`Claude Code: claude mcp add 完成（scope: user，落在 ${claudeJson}）`);
             return;
           } catch (e) {
@@ -741,7 +825,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       uninstall() {
         if (claudeBin) {
           try {
-            execFileSync(claudeBin, ["mcp", "remove", "--scope", "user", MCP_NAME], { stdio: "pipe", env: childEnv });
+            runClaude(["mcp", "remove", "--scope", "user", MCP_NAME]);
             ok(`Claude Code: claude mcp remove 完成（scope: user）`);
           } catch {}
         }
@@ -778,7 +862,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
         skip(`Claude Desktop: 不注册（Claude Code 已在 user scope 注册）—— ${DESKTOP_WHY}`);
       },
       check() {
-        if (!userScopeRegistered()) return checkJsonEntry("Claude Desktop", desktopConfig, desktopEntry, { execCheck: true });
+        if (!userScopeRegistered()) return checkJsonEntry("Claude Desktop", desktopConfig, desktopEntry, guiCheck);
         if (desktopHasOurs()) return warn(`Claude Desktop: 有一条和 Claude Code user scope 同名的连接器，重跑 install 会摘掉它 —— ${DESKTOP_WHY}`);
         skip(`Claude Desktop: 有意不注册（走 Claude Code 的 user scope）`);
       },
@@ -804,7 +888,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
           if (JSON.parse(fs.readFileSync(workbuddyLegacyConfig, "utf8"))?.mcpServers?.[MCP_NAME])
             warn(`WorkBuddy: ${workbuddyLegacyConfig} 里有一条没人读的注册（那是 WorkBuddy 自己的输出文件），重跑 install 会摘掉它`);
         } catch {}
-        checkJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry, { execCheck: true });
+        checkJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry, guiCheck);
       },
       uninstall() {
         uninstallJsonEntry("WorkBuddy", workbuddyConfig);
@@ -819,7 +903,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       target: zcodeConfig,
       preview: previewJson(zcodeDesktopEntry, ZCODE_SECTION),
       install: () => installJsonEntry("ZCode", zcodeConfig, zcodeDesktopEntry, { section: ZCODE_SECTION }),
-      check: () => checkJsonEntry("ZCode", zcodeConfig, zcodeDesktopEntry, { execCheck: true, section: ZCODE_SECTION }),
+      check: () => checkJsonEntry("ZCode", zcodeConfig, zcodeDesktopEntry, { ...guiCheck, section: ZCODE_SECTION }),
       uninstall: () => uninstallJsonEntry("ZCode", zcodeConfig, { section: ZCODE_SECTION }),
     },
     {
@@ -887,7 +971,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       target: qoderCnIdeConfig,
       preview: previewJson(desktopEntry),
       install: () => installJsonEntry("Qoder CN IDE", qoderCnIdeConfig, desktopEntry),
-      check: () => checkJsonEntry("Qoder CN IDE", qoderCnIdeConfig, desktopEntry, { execCheck: true }),
+      check: () => checkJsonEntry("Qoder CN IDE", qoderCnIdeConfig, desktopEntry, guiCheck),
       uninstall: () => qoderCnIde.all.filter((f) => fs.existsSync(f)).forEach((f) => uninstallJsonEntry("Qoder CN IDE", f)),
     },
     {
@@ -897,7 +981,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       target: traeCnConfig,
       preview: previewJson(desktopEntry),
       install: () => installJsonEntry("Trae CN", traeCnConfig, desktopEntry),
-      check: () => checkJsonEntry("Trae CN", traeCnConfig, desktopEntry, { execCheck: true }),
+      check: () => checkJsonEntry("Trae CN", traeCnConfig, desktopEntry, guiCheck),
       uninstall: () => uninstallJsonEntry("Trae CN", traeCnConfig),
     },
     {
@@ -908,7 +992,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       target: qoderIdeConfig,
       preview: previewJson(desktopEntry),
       install: () => installJsonEntry("Qoder IDE", qoderIdeConfig, desktopEntry),
-      check: () => checkJsonEntry("Qoder IDE", qoderIdeConfig, desktopEntry, { execCheck: true }),
+      check: () => checkJsonEntry("Qoder IDE", qoderIdeConfig, desktopEntry, guiCheck),
       uninstall: () => qoderIde.all.filter((f) => fs.existsSync(f)).forEach((f) => uninstallJsonEntry("Qoder IDE", f)),
     },
     {
@@ -918,7 +1002,7 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       target: traeConfig,
       preview: previewJson(desktopEntry),
       install: () => installJsonEntry("Trae", traeConfig, desktopEntry),
-      check: () => checkJsonEntry("Trae", traeConfig, desktopEntry, { execCheck: true }),
+      check: () => checkJsonEntry("Trae", traeConfig, desktopEntry, guiCheck),
       uninstall: () => uninstallJsonEntry("Trae", traeConfig),
     },
     {
@@ -930,9 +1014,10 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       name: "DeepSeek Harness",
       detected: dshProfiles(home).length > 0,
       target: dshProfiles(home).map((p) => p.patchFile).join("、") || path.join(home, ".dsh", "profiles"),
-      preview: dshBlock(mcpLauncher),
+      preview: dshBlock(mcpLauncher, guiEntry()),
       install() {
-        for (const p of dshProfiles(home)) dshInstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher);
+        for (const p of dshProfiles(home))
+          dshInstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher, guiEntry());
       },
       check() {
         for (const p of dshProfiles(home)) dshCheckProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher);

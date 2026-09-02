@@ -13,12 +13,12 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "./scripts/build.sh",
-    "test": "./scripts/test.sh",
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
     "install-agents": "node scripts/install.mjs",
     "check": "node scripts/install.mjs --check",
     "uninstall": "node scripts/install.mjs --uninstall",
-    "test:bg": "./scripts/test.sh --bg"
+    "test:bg": "node scripts/test.mjs --bg"
   },
   "files": [
     "bin/",
@@ -36,6 +36,7 @@
   "keywords": [
     "mcp",
     "macos",
+    "windows",
     "accessibility",
     "computer-use",
     "agent",
