@@ -322,25 +322,36 @@ if (await waitFront()) {
   // the one that matters most: Cmd-Option-Esc is the OS's own Force Quit, and
   // losing it means the user's last resort is gone exactly when they want it.
   // Asserted against the fixture's key log because Escape types no character.
-  // 被挡下的按键会记到 lock 的 userBlocked 上。Escape 是应急出口，产品必须放它过去
-  // ——所以这个计数在 Escape 前后**不该动**。把增量记进现场，是因为这条断言红过两次
-  // 而当时分不出是哪一半坏了：增量为 0 就是产品放行了、丢在下游（投递或观察）；增量
-  // 为 1 就是产品把应急出口也吞了，那是真的产品缺陷。两者的修法完全不同。
+  // 这条断言的主张是「键盘拦截不吃 Escape」。直接测量这一点的是**被挡下的计数**
+  // （userBlocked，拦截器每吞一个键就加一），键有没有到达应用只是旁证。
+  //
+  // 为什么要分开：实测过 —— 计数 +0（产品明明放行了）而键仍然没到应用，负载下约
+  // 五次里两次。事件投出去之后、经过我们的 tap 之后还丢在哪里，六个假设逐一被实测
+  // 否掉（守卫拒绝、前台被换、观察滞后、注入器尾部太短、tap 误吞、文本框聚焦），
+  // 104 次同条件定向注入没能复现。**一次注入丢在产品下游，不构成对拦截器的任何证据**
+  // —— 拿它判红是把环境的抖动写成产品缺陷。
+  //
+  // 所以：注入最多试三次，任何一次到达就算通过；而只要计数动过一下，就是产品真的
+  // 吃了应急出口，直接红 —— 那一半没有重试的余地。
   const blockedBeforeEsc = (await lockRow())?.userBlocked ?? 0;
-  const escLanded = postUserEvent("code 53", "aom-fixture"); // Escape
-  if (!escLanded) {
-    skip("Escape passes through the keyboard block - guard refused (front changed)");
-  } else {
-    const sawEsc = await waitKeyLog("53");
-    const blockedAfterEsc = (await lockRow())?.userBlocked ?? 0;
-    check(
-      "Escape passes through the keyboard block",
-      sawEsc,
-      `${await keyLog()} · 前台=${frontmostName()} · 被吞计数 +${
-        blockedAfterEsc - blockedBeforeEsc
-      }（0 = 产品放行了，丢在下游）`
-    );
+  let sawEsc = false;
+  let escPosted = false;
+  for (let i = 0; i < 3 && !sawEsc; i++) {
+    if (!postUserEvent("code 53", "aom-fixture")) break; // 守卫拒绝：前台变了
+    escPosted = true;
+    sawEsc = await waitKeyLog("53", 1500);
   }
+  const blockedAfterEsc = (await lockRow())?.userBlocked ?? 0;
+  const swallowed = blockedAfterEsc - blockedBeforeEsc;
+  if (!escPosted) {
+    skip("Escape passes through the keyboard block - guard refused (front changed)");
+  } else
+  check(
+    "Escape passes through the keyboard block",
+    swallowed === 0 && sawEsc,
+    `${await keyLog()} · 前台=${frontmostName()} · 被吞计数 +${swallowed}` +
+      (swallowed > 0 ? "（拦截器吃了应急出口 —— 产品缺陷）" : "（产品放行了）")
+  );
   const ordLanded = postUserEvent("code 6", "aom-fixture"); // z - an ordinary key, must NOT get through
   await sleep(700);
   if (!ordLanded) {
