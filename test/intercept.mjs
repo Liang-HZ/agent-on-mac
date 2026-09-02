@@ -117,17 +117,21 @@ if (!/fixture/i.test(front || "")) {
         check("提示不与「接管」按钮重叠", !overlaps, JSON.stringify({ chip, hint: hint.frame }));
       }
 
-      // 连点不会被喊五遍
+      // 连点不会被喊五遍。
+      // 守卫拒绝注入（前台在那一刻变了）是产品的正确行为，可它和"产品没记账"在结果
+      // 里长得一模一样 —— 原来这里丢掉了返回值，于是一次拒绝就变成一条产品红。按
+      // **真的发出去几下**来算账。
+      let posted = 1; // 上面那一下
       for (let i = 0; i < 3; i++) {
-        postUserEvent(`click ${px} ${py}`, "aom-fixture");
+        if (postUserEvent(`click ${px} ${py}`, "aom-fixture")) posted++;
         await sleep(120);
       }
       await sleep(500);
       const spammed = await held();
       check(
         "连点：次数照记，但两秒内只喊一遍",
-        (spammed?.userBlocked ?? 0) >= 4 && (spammed?.hintsShown ?? 99) <= 2,
-        JSON.stringify({ blocked: spammed?.userBlocked, hints: spammed?.hintsShown })
+        (spammed?.userBlocked ?? 0) >= posted && (spammed?.hintsShown ?? 99) <= 2,
+        JSON.stringify({ blocked: spammed?.userBlocked, hints: spammed?.hintsShown, posted })
       );
 
       // 被吞掉的按键是同一件事的另一半

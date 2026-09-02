@@ -237,6 +237,13 @@ LOGDIR="${TMPDIR:-/tmp}/agent-on-mac-test-$$"
 mkdir -p "$LOGDIR"
 failed=0
 failed_names=""
+# 跳过必须和失败一样被数出来。跳过不是绿：环境条件（有人在用机器、前台没拿到、
+# 守卫拒绝注入）会让**整段**用例静默不跑，而套件照样打印 "all passed"，全量照样
+# 打印 "all suites green"。实测过一次：intercept 紧跟在 takeover 后面跑，上一个
+# 套件自己注入的合成事件把空闲门槛顶住，于是它整段拦截用例一条没跑，输出是绿的。
+# 一次什么都没验的全绿比一条红危险得多，因为没人会去查一条绿。
+skipped_total=0
+skipped_names=""
 for suite in $SUITES; do
   cleanup
   printf '\n=== %s ===\n' "$suite"
@@ -256,6 +263,11 @@ for suite in $SUITES; do
         failed_names="$failed_names $suite"
         ;;
     esac
+  fi
+  n_skipped=$(grep -cE "^SKIP" "$LOGDIR/$suite.log" 2>/dev/null || echo 0)
+  if [ "$n_skipped" -gt 0 ]; then
+    skipped_total=$((skipped_total + n_skipped))
+    skipped_names="$skipped_names $suite:$n_skipped"
   fi
   # A suite just went red. Before that red is allowed to stand as a statement
   # about the product, ask the machine whether it was even in a state to answer.
@@ -282,7 +294,16 @@ for suite in $SUITES; do
 done
 cleanup
 
+report_skips() {
+  [ "$skipped_total" -eq 0 ] && return
+  echo ""
+  echo "SKIPPED: $skipped_total 条断言这一跑没有执行 —$skipped_names"
+  echo "  跳过不是绿 —— 这些断言什么都没验证。看 $LOGDIR/<suite>.log 里的 SKIP 行知道为什么。"
+  echo "  上线前它们必须真的跑过一次。"
+}
+
 if [ "$failed" -gt 0 ]; then
+  report_skips
   echo "
 $failed suite(s) FAILED:$failed_names"
   echo "per-suite output kept in $LOGDIR"
@@ -291,6 +312,12 @@ $failed suite(s) FAILED:$failed_names"
     grep -E "^FAIL|^[0-9]+ failed|failure\(s\)" "$LOGDIR/$s.log" | head -10
   done
   exit 1
+fi
+if [ "$skipped_total" -gt 0 ]; then
+  report_skips
+  echo ""
+  echo "all suites green —— 但上面那 $skipped_total 条没跑。日志留在 $LOGDIR"
+  exit 0
 fi
 rm -rf "$LOGDIR"
 echo "

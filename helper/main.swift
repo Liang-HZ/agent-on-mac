@@ -851,7 +851,16 @@ func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
 
 func resolveAppUnrecorded(_ params: [String: Any]) throws -> NSRunningApplication {
   if let pid = params["pid"] as? Int {
-    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)) else {
+    guard let app = workspaceApp(pid_t(pid)) else {
+      // 进程还在、只是这一刻查表没答上来，和"这个进程没了"是两件事，而原来这两件
+      // 事共用一句话。实测：启停密集时查表会对活着的进程返回 nil，于是一句"没有
+      // 这个 pid 的应用"送给一个就在屏幕上的窗口，调用方无从知道该不该重试。
+      if !processIsGone(pid_t(pid)) {
+        throw HelperError(
+          "app_lookup_failed: pid \(pid) IS running, but the system's process table did not "
+            + "answer for it just now — this is transient (it happens while apps are launching "
+            + "and quitting in bursts), not a statement about the app. Retry the same call.")
+      }
       throw HelperError("no running application with pid \(pid)")
     }
     return app
@@ -5514,13 +5523,32 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
   let ordinary = INPUT_INJECTION_COMMANDS.contains(currentCommand)
   let shell = SHELL_INJECTION_COMMANDS.contains(currentCommand)
   guard ordinary || shell else { return }
-  guard let app = NSRunningApplication(processIdentifier: pid) else { return }
-  let bid = (app.bundleIdentifier ?? "").lowercased()
-  let nm = (app.localizedName ?? "").lowercased()
+  // 这里原来是 `guard let app = NSRunningApplication(…) else { return }` —— 而 return
+  // 就是放行。进程表对**活着的**进程返回 nil 是实测过的（见 processIsGone 上的数据），
+  // 于是一次查表失手就把默认拒绝变成允许。抓到过一次现场：同一跑里另外四条断言都
+  // 正确拒绝了，只有这一条把 AXSelectedText 写了进去。别的闸门失手都朝安全那边倒
+  // （认不出就弹窗问、认不出就用 "pid N" 当名字），只有这一个朝放行倒。
+  //
+  // 名字改成两个来源：进程表能答就用它（它还带 bundle id），答不出就问内核要可执行
+  // 文件名 —— 进程还在，这个就一定答得出。两个都空只可能是进程真没了，那时候
+  // "认不出目标"不能等于"它不是终端"，默认拒绝。
+  let app = workspaceApp(pid)
+  let bid = (app?.bundleIdentifier ?? "").lowercased()
+  var nm = (app?.localizedName ?? "").lowercased()
+  if nm.isEmpty, let path = processPath(pid) {
+    nm = ((path as NSString).lastPathComponent).lowercased()
+  }
+  if bid.isEmpty, nm.isEmpty, ordinary {
+    throw HelperError(
+      "unidentified_target: pid \(pid) could not be identified (the process is gone, or the "
+        + "system's process table is not answering for it). Text injection is refused here: "
+        + "whether a target is a terminal is decided by WHO it is, and an unidentified target "
+        + "cannot be claimed not to be one. Query the app again and retry with a fresh ref.")
+  }
   let refused = textInputRefused(bid, nm)
-  let who = app.localizedName ?? app.bundleIdentifier ?? "this app"
+  let who = app?.localizedName ?? app?.bundleIdentifier ?? (nm.isEmpty ? "this app" : nm)
   if ordinary && refused {
-    let token = app.localizedName ?? app.bundleIdentifier ?? "the app"
+    let token = app?.localizedName ?? app?.bundleIdentifier ?? (nm.isEmpty ? "the app" : nm)
     throw HelperError(
       "blocked_shell_input: \"\(who)\" is a terminal/shell-capable app, so text injection "
         + "(type / key / set_value) is refused here — typing into it runs shell commands with "
@@ -6968,7 +6996,14 @@ final class SharedState {
         let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
         let ownerPid = obj["pid"] as? Int
       else { continue }
-      if NSRunningApplication(processIdentifier: pid_t(ownerPid))?.isTerminated ?? true {
+      // 判据是内核，不是进程表那一刻查不查得到。进程表对活着的进程返回 nil 是实测
+      // 过的（见 processIsGone），而这里把 nil 读成"这个 agent 没了"要付两份账，都
+      // 量到过：另一个 agent 的注册文件**被删掉**，于是 custodian(of:) 返回 nil、
+      // guardNotOtherAgentsApp 放行 —— 别的 agent 就往人家托管着的窗口里打字了；
+      // 同时 refreshOwnership() 少数一个 live pid，两个 helper 各自算出自己是面板
+      // 宿主，一个窗口上叠出两套遮罩。
+      let owner = pid_t(ownerPid)
+      if processIsGone(owner) || (workspaceApp(owner)?.isTerminated ?? false) {
         try? fm.removeItem(at: f)
         continue
       }

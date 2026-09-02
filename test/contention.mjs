@@ -42,7 +42,10 @@ const STATE = join(
 execSync(`rm -rf "${STATE}" && mkdir -p "${STATE}"`);
 
 const helpers = [];
-function startHelper(session, { identify = true, agent = "Claude Code", label = null } = {}) {
+function startHelper(
+  session,
+  { identify = true, agent = "Claude Code", label = null, seamBlind = false } = {}
+) {
   const h = spawn(join(ROOT, "bin", "axd"), [], {
     stdio: ["pipe", "pipe", "ignore"],
     env: {
@@ -53,6 +56,7 @@ function startHelper(session, { identify = true, agent = "Claude Code", label = 
       // real prompts here would also make every helper LOOK like a panel owner
       // (a pending confirmation forces its status item visible by design).
       AGENT_ON_MAC_TEST_CONSENT: "session",
+      ...(seamBlind ? { AGENT_ON_MAC_TEST_SEAM_WORKSPACE_BLIND: "1" } : {}),
     },
   });
   let id = 1;
@@ -310,6 +314,50 @@ if (owners.length === 1) {
     "every shared state file is owner-only",
     bad.length === 0,
     bad.map(([f, m]) => `${f}=${m}`).join(" ") || "all 600"
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 进程表失手的时候，托管权还算不算数
+// ---------------------------------------------------------------------------
+// 判断"另一个 agent 还在不在"曾经用的是 `NSRunningApplication(pid)?.isTerminated ?? true`
+// —— 而进程表对**活着的**进程返回 nil 是实测过的（axflake 第 5 节：1436 次里 23 次）。
+// 那个 nil 会让 everything() 把对方的注册文件**删掉**，于是 custodian(of:) 返回 nil、
+// guardNotOtherAgentsApp 放行。实测抓到过现场：一次 --bg + 启停风暴的跑里，另一个
+// agent 往托管着的窗口里打字成功（`{"typed":1,"ok":true}`），同一轮里两个 helper 还
+// 各自算出自己是面板宿主。
+//
+// 真触发器要几十秒风暴才撞一次，进不了套件；缝让那一刻变确定。缝开在**评判方**身上
+// ——是它的 everything() 在决定对方算不算数。
+{
+  // 前提要**验**，不能假设。托管权本来就可能被这个套件前面的段落握在别人手里，
+  // 那时 one 拿不到锁；不检查就往下跑，这条断言测的是"没有托管时能不能打字"——
+  // 答案当然是能，于是它红在一个和被测性质无关的地方。（今天在 takeover 那边修的
+  // 是同一个毛病，这里是我自己又犯了一次。）
+  const held = await one.call("lock", { app: "aom-fixture", keyboard: false });
+  await sleep(1800);
+  const custody = await one.call("lock_status", {});
+  const oneHolds = (custody.data?.locks || []).some((l) => /fixture/i.test(l.name || ""));
+  const blind = startHelper("s-blind-custody", { seamBlind: true });
+  await sleep(1800);
+  const blindTyped = await blind.call("type", { app: "aom-fixture", text: "X" });
+  if (!oneHolds) {
+    skip(
+      `进程表失手的托管权用例 — 前提没建立：one 没拿到 aom-fixture 的托管权 ${JSON.stringify(
+        held
+      ).slice(0, 120)}`
+    );
+  } else
+  check(
+    "进程表失手时，别的 agent 照样不能往托管着的窗口里打字",
+    !blindTyped.ok && /custody_conflict/.test(blindTyped.error || ""),
+    JSON.stringify(blindTyped).slice(0, 160)
+  );
+  const blindRead = await blind.call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
+  check(
+    "…而且看还是能看（失手不该顺手把读也关掉）",
+    blindRead.ok === true,
+    JSON.stringify(blindRead).slice(0, 120)
   );
 }
 
