@@ -5514,13 +5514,32 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
   let ordinary = INPUT_INJECTION_COMMANDS.contains(currentCommand)
   let shell = SHELL_INJECTION_COMMANDS.contains(currentCommand)
   guard ordinary || shell else { return }
-  guard let app = NSRunningApplication(processIdentifier: pid) else { return }
-  let bid = (app.bundleIdentifier ?? "").lowercased()
-  let nm = (app.localizedName ?? "").lowercased()
+  // 这里原来是 `guard let app = NSRunningApplication(…) else { return }` —— 而 return
+  // 就是放行。进程表对**活着的**进程返回 nil 是实测过的（见 processIsGone 上的数据），
+  // 于是一次查表失手就把默认拒绝变成允许。抓到过一次现场：同一跑里另外四条断言都
+  // 正确拒绝了，只有这一条把 AXSelectedText 写了进去。别的闸门失手都朝安全那边倒
+  // （认不出就弹窗问、认不出就用 "pid N" 当名字），只有这一个朝放行倒。
+  //
+  // 名字改成两个来源：进程表能答就用它（它还带 bundle id），答不出就问内核要可执行
+  // 文件名 —— 进程还在，这个就一定答得出。两个都空只可能是进程真没了，那时候
+  // "认不出目标"不能等于"它不是终端"，默认拒绝。
+  let app = workspaceApp(pid)
+  let bid = (app?.bundleIdentifier ?? "").lowercased()
+  var nm = (app?.localizedName ?? "").lowercased()
+  if nm.isEmpty, let path = processPath(pid) {
+    nm = ((path as NSString).lastPathComponent).lowercased()
+  }
+  if bid.isEmpty, nm.isEmpty, ordinary {
+    throw HelperError(
+      "unidentified_target: pid \(pid) could not be identified (the process is gone, or the "
+        + "system's process table is not answering for it). Text injection is refused here: "
+        + "whether a target is a terminal is decided by WHO it is, and an unidentified target "
+        + "cannot be claimed not to be one. Query the app again and retry with a fresh ref.")
+  }
   let refused = textInputRefused(bid, nm)
-  let who = app.localizedName ?? app.bundleIdentifier ?? "this app"
+  let who = app?.localizedName ?? app?.bundleIdentifier ?? (nm.isEmpty ? "this app" : nm)
   if ordinary && refused {
-    let token = app.localizedName ?? app.bundleIdentifier ?? "the app"
+    let token = app?.localizedName ?? app?.bundleIdentifier ?? (nm.isEmpty ? "the app" : nm)
     throw HelperError(
       "blocked_shell_input: \"\(who)\" is a terminal/shell-capable app, so text injection "
         + "(type / key / set_value) is refused here — typing into it runs shell commands with "

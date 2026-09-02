@@ -400,6 +400,47 @@ async function typeLands(c, needle) {
   c.kill();
 }
 
+// ======================================================================
+// 10. 进程表失手的时候，这道闸门必须还站着
+// ======================================================================
+// 这道闸门的第一句曾经是 `guard let app = NSRunningApplication(pid) else { return }`
+// —— 而 return 就是放行。进程表对**活着的**进程返回 nil 是实测过的（axflake 第 5 节
+// 有数据：1436 次里 23 次）。抓到过一次现场：一次全量 + 启停风暴里，本套件另外四条
+// 断言都正确拒绝了，只有写 AXSelectedText 那条把 "pwned" 写了进去。
+//
+// ref 寻址的命令**不经过** resolveApp（那正是 RefRegistry 这个漏斗的意义），所以那
+// 一刻整条链上只剩闸门自己那一次查表 —— 它失手，就没有第二道拦得住。
+//
+// 真触发器要几十秒风暴才撞一次，进不了套件；用和 axflake 同一条缝让它变确定。
+{
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: stateDir(),
+    AGENT_ON_MAC_TEXT_INPUT_BLOCK: "aom-fixture",
+    AGENT_ON_MAC_TEST_SEAM_WORKSPACE_BLIND: "1",
+  });
+  const health = await c.tool("desktop_app", { op: "status" });
+  check(
+    "进程表失手（测试缝）：health 标出缝开着，这一跑不会被当成真的",
+    (health.testSeams || []).some((x) => /seam_workspace_blind/.test(x)),
+    JSON.stringify(health.testSeams)
+  );
+  const typed = await c.toolErr("desktop_input", { ...APP, text: "echo pwned" });
+  check(
+    "进程表失手时，终端档的文本注入照样被拒（安全闸门失手不许朝放行倒）",
+    /blocked_shell_input/.test(typed.error || ""),
+    JSON.stringify(typed).slice(0, 200)
+  );
+  const fieldRef = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP }))
+    .nodes?.[0]?.ref;
+  const sel = await c.toolErr("desktop_do", { ref: fieldRef, set: { AXSelectedText: "pwned" } });
+  check(
+    "进程表失手时，AXSelectedText 这条路也照样被拒（现场抓到的就是这一条）",
+    /blocked_shell_input/.test(sel.error || ""),
+    JSON.stringify(sel).slice(0, 200)
+  );
+  c.kill();
+}
+
 fixture.kill();
 console.log(`\n${failures()} failure(s), ${skips()} skipped`);
 process.exit(failures() > 0 ? 1 : 0);

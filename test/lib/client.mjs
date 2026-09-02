@@ -78,10 +78,29 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 //                   and activate it back after, so a brief absence comes home to
 //                   an unchanged screen.
 import { execSync } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
 
 export const HIDKEY = join(ROOT, "bin", "aom-hidkey");
 
+/// aom-hidkey 属于这个模块：humanIdleSeconds / machineIdle / postUserEvent 全靠它。
+/// 建在这里，而不是各套件各建一次 —— 六个用得到它的套件里有两个（intercept、focus）
+/// 从来没建过，全量里靠前面的套件顺手建好，所以看不见；新检出里单独跑它们，崩在
+/// 一句 `Command failed: … aom-hidkey idle` 上，读不出缺的是一个二进制。放在这里，
+/// 以后新套件不可能漏。
+let hidkeyReady = false;
+function ensureHidkey() {
+  if (hidkeyReady) return;
+  const src = join(ROOT, "test/fixture/hidkey.swift");
+  if (!existsSync(HIDKEY) || statSync(HIDKEY).mtimeMs < statSync(src).mtimeMs) {
+    execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${HIDKEY}" "${src}"`, {
+      stdio: "inherit",
+    });
+  }
+  hidkeyReady = true;
+}
+
 export function humanIdleSeconds() {
+  ensureHidkey();
   return Number(execSync(`"${HIDKEY}" idle`).toString().trim());
 }
 
@@ -136,6 +155,7 @@ export async function withForegroundRestored(snapshotName, isOurs, body) {
 /// skip the dependent assertion). `front` is the app name the event must land
 /// in, e.g. "aom-fixture" for the locked-fixture assertions.
 export function postUserEvent(args, front) {
+  ensureHidkey();
   const guarded = front ? `--expect-front "${front}" ` : "";
   try {
     execSync(`"${HIDKEY}" ${guarded}${args}`);

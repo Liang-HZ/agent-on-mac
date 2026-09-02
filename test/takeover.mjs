@@ -198,6 +198,26 @@ async function keyLog() {
   return hit?.value ?? (r.texts || []).find((t) => /^keys:/.test(t)) ?? "";
 }
 
+/// 轮询等某个键出现在日志里。存在性断言按本文件的规矩就该轮询 —— 见 waitFieldValue
+/// 上面那条："缺席断言不许用它"，反过来就是存在性断言不许用一次性 sleep。原来这条
+/// 应急出口的断言是 sleep(700) 之后读一次，机器忙的时候读早了就是一条假红。
+/// （2026-09-02 全量里它红过一次，现场没留下足以归因的东西；79 次定向注入没能复现，
+/// 所以这里改的是"按本文件的标准写"，不声称修好了那一次。）
+/// 这个 fixture 当前那条锁的记录（userBlocked 等计数就挂在上面）。
+async function lockRow() {
+  const st = await c.tool("desktop_session", { op: "status" });
+  return (st.locks || []).find((l) => /fixture/i.test(l.name));
+}
+
+async function waitKeyLog(needle, ms = 2500) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (new RegExp(needle).test(await keyLog())) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(200);
+  }
+}
+
 async function statusText() {
   const r = await c.tool("desktop_query", { filter: { text: "status:" }, ...APP });
   const hit = (r.nodes || []).find((e) => /^status:/.test(e.value || ""));
@@ -302,16 +322,25 @@ if (await waitFront()) {
   // the one that matters most: Cmd-Option-Esc is the OS's own Force Quit, and
   // losing it means the user's last resort is gone exactly when they want it.
   // Asserted against the fixture's key log because Escape types no character.
+  // 被挡下的按键会记到 lock 的 userBlocked 上。Escape 是应急出口，产品必须放它过去
+  // ——所以这个计数在 Escape 前后**不该动**。把增量记进现场，是因为这条断言红过两次
+  // 而当时分不出是哪一半坏了：增量为 0 就是产品放行了、丢在下游（投递或观察）；增量
+  // 为 1 就是产品把应急出口也吞了，那是真的产品缺陷。两者的修法完全不同。
+  const blockedBeforeEsc = (await lockRow())?.userBlocked ?? 0;
   const escLanded = postUserEvent("code 53", "aom-fixture"); // Escape
-  await sleep(700);
   if (!escLanded) {
     skip("Escape passes through the keyboard block - guard refused (front changed)");
-  } else
-  check(
-    "Escape passes through the keyboard block",
-    /53/.test(await keyLog()),
-    await keyLog()
-  );
+  } else {
+    const sawEsc = await waitKeyLog("53");
+    const blockedAfterEsc = (await lockRow())?.userBlocked ?? 0;
+    check(
+      "Escape passes through the keyboard block",
+      sawEsc,
+      `${await keyLog()} · 前台=${frontmostName()} · 被吞计数 +${
+        blockedAfterEsc - blockedBeforeEsc
+      }（0 = 产品放行了，丢在下游）`
+    );
+  }
   const ordLanded = postUserEvent("code 6", "aom-fixture"); // z - an ordinary key, must NOT get through
   await sleep(700);
   if (!ordLanded) {
@@ -449,20 +478,38 @@ r = await c.tool("desktop_session", { op: "status" });
 let lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
 const chip = lockEntry?.chip;
 check("lock_status reports the chip position", Array.isArray(chip), JSON.stringify(lockEntry));
-if (chip && (await fixtureIsFront())) {
-  const chipClicked = postUserEvent(
-    `click ${chip[0] + Math.floor(chip[2] / 2)} ${chip[1] + Math.floor(chip[3] / 2)}`,
+/// 按下 chip，并确认接管**真的建立了**。返回 false 时调用方必须跳过后面那一整段。
+///
+/// 那一段每一条都是「接管期间必须拒绝」的反例：没有接管就去调用它们，它们会真的
+/// 执行 —— 其中 desktop_app{op:"quit"} 会把被测应用关掉。实测过一次：chip 那一下
+/// 没生效，于是 5 条红加一段 unhandledRejection，fixture 被自己的断言杀掉，后面
+/// 整个套件报废，而没有一条红说的是真正坏掉的那件事（chip 没按上）。
+///
+/// 注入被守卫拒绝（前台变了）也走这条路：那不是产品失败，但它同样没能建立前提，
+/// 而"前提没建立"和"产品没拒绝"必须分开说。
+async function pressChipAndConfirmTakeover(chipFrame) {
+  const clicked = postUserEvent(
+    `click ${chipFrame[0] + Math.floor(chipFrame[2] / 2)} ${
+      chipFrame[1] + Math.floor(chipFrame[3] / 2)
+    }`,
     "aom-fixture"
   );
   await sleep(600);
   r = await c.tool("desktop_session", { op: "status" });
   lockEntry = (r.locks || []).find((l) => /fixture/i.test(l.name));
+  if (!clicked) {
+    skip("pressing the chip hands control to the user - guard refused (front changed)");
+    return false;
+  }
   check(
     "pressing the chip hands control to the user",
     lockEntry?.mode === "user",
     JSON.stringify(lockEntry)
   );
+  return lockEntry?.mode === "user";
+}
 
+if (chip && (await fixtureIsFront()) && (await pressChipAndConfirmTakeover(chip))) {
   // while the user holds control, agent actions must refuse rather than act
   const refused = await c.toolErr("desktop_input", { ...APP, text: "should-not-land" });
   check(
@@ -543,28 +590,43 @@ if (chip && (await fixtureIsFront())) {
     );
     await sleep(700);
     r = await c.tool("desktop_session", { op: "status" });
-    check(
-      "the user can still hand control back after working in the app",
-      (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "agent",
-      JSON.stringify(r.locks)
-    );
-    // reset the status so the next assertion cannot pass on a stale value
-    const cb = (await c.tool("desktop_query", { filter: { text: "Fixture Checkbox" }, ...APP }))
-      .nodes?.[0]?.ref;
-    if (cb) await c.tool("desktop_do", { ref: cb });
-    await sleep(300);
-    const plain3 = (await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP }))
-      .nodes?.[0]?.ref;
-    await c.tool("desktop_do", { ref: plain3 });
-    await sleep(300);
-    check(
-      "agent resumes after control is handed back",
-      (await statusText()).includes("clicked:plain"),
-      await statusText()
-    );
+    const backToAgent =
+      (r.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "agent";
+    if (!chip2Clicked) {
+      skip("the user can still hand control back - guard refused (front changed)");
+    } else {
+      check(
+        "the user can still hand control back after working in the app",
+        backToAgent,
+        JSON.stringify(r.locks)
+      );
+    }
+    if (!backToAgent) {
+      // 控制权还在用户手里，下面那几个 agent 动作会被 takeover_by_user 拒绝并抛出，
+      // 套件以一段堆栈收场 —— 同 chip 那一处：一条前提失败换来一堆不相干的现场。
+      skip("agent resumes after control is handed back — 控制权没交还回来，跳过");
+    } else {
+      // reset the status so the next assertion cannot pass on a stale value
+      const cb = (await c.tool("desktop_query", { filter: { text: "Fixture Checkbox" }, ...APP }))
+        .nodes?.[0]?.ref;
+      if (cb) await c.tool("desktop_do", { ref: cb });
+      await sleep(300);
+      const plain3 = (await c.tool("desktop_query", { filter: { text: "Plain Button" }, ...APP }))
+        .nodes?.[0]?.ref;
+      await c.tool("desktop_do", { ref: plain3 });
+      await sleep(300);
+      check(
+        "agent resumes after control is handed back",
+        (await statusText()).includes("clicked:plain"),
+        await statusText()
+      );
+    }
   }
 } else {
-  skip("chip assertions — no chip position or fixture not frontmost");
+  skip(
+    "chip 之后的整段断言 — chip 位置拿不到、fixture 不在前台，或者接管没能建立。" +
+      "跳过是必须的：后面那些「必须拒绝」的反例在没有接管时会真的执行，quit 会关掉被测应用"
+  );
 }
 
 // desktop_lock is the documented way to reclaim control without the user
