@@ -28,7 +28,31 @@ func kids(_ el: AXUIElement) -> [AXUIElement] {
 }
 func title(_ el: AXUIElement) -> String { attr(el, kAXTitleAttribute as String) as? String ?? "" }
 
-func closeMenu() {
+/// 关掉一个**确实开着**的状态栏菜单。
+///
+/// 这里发的 Escape 走 `.cghidEventTap`，是**系统级**的：它不投给某个 pid，而是落到投递
+/// 那一刻的前台应用。原来的写法无条件发——包括"先关掉可能残留的菜单"这种防御性调用，
+/// 而绝大多数时候根本没有菜单开着。于是那个 Escape 落到了当时的前台应用身上。
+///
+/// 实测（2026-09-02）：跑测时前台通常是 Claude 桌面端，而 Escape 在它那里就是"中断当前
+/// 会话"。直接注入一个 Escape 可复现：`LocalSessions.interrupt` 当场触发，同一秒里
+/// HID 空闲计时器被清零（58ms），看起来就像"用户拒绝了这次工具调用"。四天里累计 60 余次，
+/// 每次都掐掉一个正在执行的工具调用，而人根本没碰键盘。
+///
+/// 两道闸门，缺一不可：
+///   1. 菜单没开就什么都不发 —— 没有要关的东西，这个 Escape 只会误伤别人。这是主闸门，
+///      用 AX 直接看状态项下面有没有 AXMenu，是权威判据。
+///   2. 前台不是被驱动的那个 helper 就不发 —— 菜单开着时它的宿主必然在前台；不在前台
+///      就说明我们要关的菜单不在那儿。这是兜底。
+/// 两道都过不去时**静默返回**：没关成最多让后续查找落空（本来就有重试和 NOT_FOUND 路径），
+/// 而误发一个 Escape 是在别人的窗口上乱按。
+func menuIsOpen(_ item: AXUIElement) -> Bool {
+  kids(item).contains { (attr($0, kAXRoleAttribute as String) as? String) == "AXMenu" }
+}
+
+func closeMenu(_ item: AXUIElement) {
+  guard menuIsOpen(item) else { return }
+  guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
   let src = CGEventSource(stateID: .hidSystemState)
   for down in [true, false] {
     CGEvent(keyboardEventSource: src, virtualKey: 53, keyDown: down)?.post(tap: .cghidEventTap)
@@ -52,7 +76,7 @@ if args[1] == "badge" {
 // Start from a closed menu. A menu left open by a previous invocation swallows
 // the press that is meant to open ours, and the item lookup then fails against a
 // stale tree — which showed up as an intermittent NOT_FOUND.
-closeMenu()
+closeMenu(statusItem)
 usleep(300_000)
 AXUIElementPerformAction(statusItem, kAXPressAction as CFString)
 usleep(700_000)
@@ -91,7 +115,7 @@ if args[1] == "list" {
     }
   }
   dump(statusItem, "", 0)
-  closeMenu()
+  closeMenu(statusItem)
   exit(0)
 }
 
@@ -115,7 +139,7 @@ if args[1] == "press", args.count >= 5 {
       exit(0)
     }
     print("NOT_FOUND item=\(itemNeedle)")
-    closeMenu()
+    closeMenu(statusItem)
     exit(1)
   }
   // 候选必须在同一次打开的菜单里逐个试：关掉重开会让 menuNeedsUpdate 重建
@@ -133,10 +157,10 @@ if args[1] == "press", args.count >= 5 {
     }
   }
   print("NOT_FOUND row=\(rowNeedle) item=\(itemNeedle) matched=\(candidates.count) rows=\(rows.count)")
-  closeMenu()
+  closeMenu(statusItem)
   exit(1)
 }
 
-closeMenu()
+closeMenu(statusItem)
 print("bad arguments")
 exit(2)

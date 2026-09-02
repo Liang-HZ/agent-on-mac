@@ -146,7 +146,9 @@ await sleep(900);
 
 // ─────────────────────────────────── 4. 用户刚动过手，就不跟用户较劲
 if (await waitMachineIdle()) {
-  const posted = postUserEvent("key 0", null); // 只为刷新"用户刚活动过"的时钟
+  // 顶一下"人刚动过"的时钟。用 bump（单独一个 Shift）而不是 `key 0`：后者会把一个
+  // "0" 敲进当时的前台窗口，而这里根本不需要输入任何字符。
+  const posted = postUserEvent("bump", null);
   if (posted) {
     await steal();
     await sleep(2000);
