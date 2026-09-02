@@ -68,6 +68,23 @@ if let expect = expectFront {
   }
 }
 
+// 只为把"人刚动过"的时钟顶到 0，不输入任何东西。
+//
+// 原来调用方用的是 `key 0`（见 test/focus.mjs），它会把一个字符 "0" 敲进**投递那一刻的
+// 前台窗口**——跑测时那通常是人正在用的应用，等于往别人的输入框里乱按。
+// flagsChanged 同样被 secondsSinceHumanInput() 计为人的输入（见上面的类型表），而单独
+// 一个 Shift 不产生字符、不触发任何快捷键，所以拿它顶时钟是无副作用的等价物。
+if mode == "bump" {
+  for down in [true, false] {
+    let ev = CGEvent(keyboardEventSource: src, virtualKey: 56, keyDown: down)  // 56 = Shift
+    ev?.flags = down ? .maskShift : []
+    ev?.post(tap: .cghidEventTap)
+    usleep(20_000)
+  }
+  usleep(60_000)  // post 是异步的，早退会丢事件
+  exit(0)
+}
+
 if mode == "click", args.count >= 4, let x = Double(args[2]), let y = Double(args[3]) {
   let pt = CGPoint(x: x, y: y)
   CGWarpMouseCursorPosition(pt)
