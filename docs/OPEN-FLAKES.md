@@ -60,6 +60,21 @@ SKIP takeover-escape assertions — could not establish the takeover through the
 
 **下一步**：面板内容来自 `SharedState.everything()` 加 `isOwner`。失败时把这两样一起取证——该 helper 有没有把自己发布出去（`agents/<session>.json` 在不在、内容是什么）、`isOwner` 是不是真的为真。二选一就能定位。
 
+**取证钩子已装（2026-09-03，未复现）**：面板重建（`menuNeedsUpdate`）读到空态、而本进程手里还有托管锁或 agent 打开的应用时，往 stderr 写一行 `axd: panel read EMPTY while managing something — self=<文件名>:<absent|N entries> isOwner=… jsonFiles=… lastPayloadBytes=… locks=… opened=…`。helper 的 stderr 是 inherit 的，跑测时直接进 `$LOGDIR/takeover.log`。下次红时先找这一行：`self=…:absent` 是没发布出去，`self=…:0 entries` 是发布时锁已经不在（reaper 那条线），`isOwner=false` 是宿主选举——三种各指向不同的代码。
+
+**复现并抓到了（2026-09-03 合并后跑 FG 套件，用户当时在用机器）**：
+`axd: panel read EMPTY while managing something — self=s6729-mtl4wtbc.json:0 entries isOwner=true jsonFiles=3 lastPayloadBytes=384 locks=1 opened=0`
+——自己的状态文件在、`isOwner` 为真，但文件里是 **0 条**，而本进程此刻手里有 1 把锁。三条线里落在「发布时锁已经不在」那条：
+`publish()` 写文件的那一拍与 `lock()` 之间有窗口，面板恰好在这一拍重建。下一步是在 `lock()` 末尾同步 `publish()` 一次
+（而不是等 1.6s 的慢拍），并在 `menuNeedsUpdate` 读到「自己有锁但文件 0 条」时改读内存里的 `locks` 兜底。
+
+**已修（同日）**：`updateTap()`（lock / unlock / 接管翻转都经过它）末尾同步 `shared.publish()`；
+`cmdOpen` 记下 agent 打开的 pid 后也发布一次；`menuNeedsUpdate` 在本进程手里有锁或有打开的
+应用时先发布再读文件（读写同在主线程，不再有 1.6s 的窗口）。修后 takeover 套件复跑
+`0 failure(s), 0 skipped`，取证行没有再出现。
+
+顺带核过一条本来可能的嫌疑：`publish()` 用 `replaceItemAt` 原子落盘，目标文件不存在时它也成功（定向实测两次，文件都在、tmp 都被收走），所以「第一次发布落不了盘」不成立。
+
 ---
 
 ## 3. 已经量到、但没有修的

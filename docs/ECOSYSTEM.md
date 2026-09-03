@@ -21,7 +21,26 @@
 
 - 目标在网页里 → `browser_*`（agent-in-chrome）
 - 目标在网页外 → `desktop_*`（agent-on-mac）
+- 目标是 **Electron / CEF 应用里的网页** → `desktop_web`（agent-on-mac，见下）
 - 网页任务被原生弹窗挡住 → `desktop_*` 拆弹，拆完回 `browser_*` 继续
+
+## Electron 应用：同一条通道，两个入口
+
+Electron / CEF 应用的界面就是一张网页，AX 树只是它的影子。`desktop_web` 用和 agent-in-chrome
+相同的 DevTools 协议直接打进渲染进程，动词也照那边的：`read`（带 ref 的元素表）、`click`、
+`type`、`key`、`eval`、`screenshot`。两者的分界不是「谁更强」，是**谁拉起的进程**：
+
+| | agent-in-chrome | agent-on-mac `desktop_web` |
+|---|---|---|
+| 目标 | 用户自己的 Chrome，任何标签页 | agent 用 `desktop_app{open}` 拉起的 Electron / CEF 应用 |
+| 接入 | 扩展 `chrome.debugger`，进程早就在跑 | 启动时带 `--remote-debugging-port`，直连 WebSocket |
+| 登录态 | 用户的 | 应用自己的（Notion 桌面端的登录态在它的 profile 里） |
+| 用户开着的实例 | 能接（扩展在里面） | **接不上**，`cdp_unavailable`；改走 AX 那几档，不退出它 |
+| 输入 | 后台标签页收不到，先切前 | 窗口不是 key window 也收得到（实测 insertText / 鼠标事件） |
+| Cmd/Ctrl 组合键 | 发 | 不发（实测挂死端点），指回 `eval` / `desktop_input` |
+
+判据：网页在浏览器里 → `browser_*`；网页在桌面应用的壳里、且这个应用是 agent 拉起的 →
+`desktop_web`；是用户开着的 → `desktop_query` / `desktop_do`。
 
 ## 联动机制（已实现）
 
@@ -59,7 +78,7 @@ browser_wait_for 上传完成          ← 回 agent-in-chrome
 **agent-in-chrome 独有**：登录态、DOM 级 ref、console/network 观测、
 按会话隔离的标签组、页内求值。
 
-**agent-on-mac 独有**：任意原生应用（`open` 拉起 → `wait_for` → `find` →
+**agent-on-mac 独有**：Electron / CEF 应用的渲染进程（`desktop_web`，agent 拉起的实例）、任意原生应用（`open` 拉起 → `wait_for` → `find` →
 `click`/`type` → `read` 验证）、菜单树（`menu`，252 项的 Finder 菜单 15KB 结构化
 路径表）、**后台操作不抢焦点**（事件只进目标应用的队列，用户继续用自己的前台应用；
 实测在后台 TextEdit 完成打字+保存全程，用户焦点未动）、跨应用流程（从网页取数 →

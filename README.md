@@ -34,16 +34,25 @@ desktop_app { op: "log", app: "Numbers", seconds: 30 }             // 它自己�
 
 desktop_script { app: "Numbers", op: "capabilities" }              // 它有没有对象模型可谈
 desktop_script { app: "Numbers", script: "name of every sheet of document 1" }
+desktop_app { op: "stack", app: "WebStorm" }                       // 它是什么栈、有哪几扇门、先走哪扇（实测见 docs/STACKS.md）
+
+// Electron / CEF 应用：直接打进渲染进程，和 agent-in-chrome 一条路，完全不经过界面
+desktop_app { op: "open", app: "Obsidian" }                        // Chromium 内核的应用默认带调试端口拉起 → cdp:{port}
+desktop_web { app: "Obsidian", op: "read" }                        // 页面里的可交互元素，带 ref
+desktop_web { app: "Obsidian", op: "click", ref: "ref_7" }         // 真鼠标事件；被遮挡会拒绝并说是谁盖着
+desktop_web { app: "Obsidian", op: "type", text: "daily" }
+desktop_web { app: "Obsidian", op: "eval", expression: "app.vault.getFiles().length" }
 ```
 
-**十四个原语，分三层。** 层与层的分界是**代价**，不是功能：
+**十五个原语，分四层。** 层与层的分界是**代价**，不是功能：
 
 | 层 | 原语 | 代价 |
 |---|---|---|
+| 应用对象通道 | `web`（Electron / CEF 应用的渲染进程：DevTools 协议读 DOM、点、打字、求值、截图） | 无——不读树、不投事件、不录屏，窗口甚至不需要在前；只对 agent 自己 `open` 的进程存在 |
 | 观察 | `overview`（整台机器：显示器 / 应用 / 窗口 / 弹层）、`read_window`（一个窗口的元素树）、`query`（读树 / 寻址 / 等待 / 菜单，一个工具）、`screenshot` | 无 |
 | AX 动作 | `do`（Press / 选中 / 聚焦 / 写属性）、`input`（打字与按键） | 无——不抢焦点、不动鼠标 |
 | 逃生舱 | `ax`（原始属性读写、动作、父子导航） | 无 |
-| 应用自身接口 | `script`（Apple Events：应用的对象模型，不是它的界面） | 需要 Apple Events 授权；只有约四分之一的应用有字典 |
+| 应用自身接口 | `script`（Apple Events：应用的对象模型，不是它的界面） | 需要 Apple Events 授权；只有约四分之一的应用有字典。发送前先不弹面板地查授权：没问过的应用第一条 Apple Event 会弹出**抢前台**的系统面板，所以默认拒绝并说明去哪授权，带 `allow_prompt:true` 才让它弹 |
 | 物理通道 | `pointer`（点击 / 拖拽 / 滚轮，三者都走后台通道） | 走事件记录时无代价；只有它不成立时才回落到 HID，那时才要窗口可见、短暂抬起、可能被你的鼠标打断 |
 | 生命周期 | `app`（列表 / 窗口 / 打开 / 切前台 / 退出 / 自检 / 日志） | activate 会抢前台，其余不会 |
 | 治理 | `session`（托管 / 交还 / 状态 / 任务名）、`trace`、`batch` | 无 |
@@ -99,6 +108,17 @@ ref 和 frame。它还不信自己——走完树再用命中测试扫一遍窗�
 两件事这条通道**不许做**：`do shell script`（那是绕开你自己 shell 工具的审批）和脚本
 合成按键（那是绕开按应用分档的文本注入闸）——两条都直接拒绝，并指回该走的那条路。
 
+**Electron 应用有一档更便宜的：应用对象通道。** 本机 `/Applications` 里 78 个应用有 23 个是
+Electron（Notion、Obsidian、VS Code、Discord、draw.io……），它们的界面是网页，AX 树是那张网页的
+影子。`desktop_app {op:"open"}` 对 bundle 里带 Electron / CEF 框架的应用默认带
+`--remote-debugging-port` 拉起，`desktop_web` 直接连渲染进程——和姊妹项目 agent-in-chrome
+驱动 Chrome 是同一条路、同一套动词（`read` 出带 ref 的元素表、`click`、`type`、`key`、`eval`、
+`screenshot`），只是那边经扩展、这边直连。实测 Obsidian：`read` 38 个元素 3 KB、`click` 56 ms、
+`type` 7 ms、被别的窗口盖着 `screenshot` 140 ms；100ms 采样器旁观全程零翻转。端口只能在
+启动时给，所以**只对 agent 自己拉起的进程存在**——用户开着的实例如实报 `cdp_unavailable`，
+走 AX 那几档，绝不为了接上而退出它。Cmd/Ctrl 组合键这条通道不发（实测会把渲染进程的调试
+端点挂死），`key_refused` 会指回 `eval` 或 `desktop_input`。
+
 **问得出"它到底怎么了"。** `desktop_app { op: "log" }` 给出这个应用自己写进统一日志
 的内容——浏览器那边是 console，桌面这边就是它。"点了没反应"分三种：没送到、它在忙、
 它收到了但抛了——界面看不出区别，日志能。
@@ -128,18 +148,48 @@ ref 和 frame。它还不信自己——走完树再用命中测试扫一遍窗�
 `session status` 里带着 `userBlocked` 和一句"他多半是想自己来，问问要不要交还"——
 有人在敲你正开着的窗口，该问一句，而不是继续埋头干。
 
-**应用自己抢前台，会被还回去。** 我们保证 agent 不抢你的前台，但被操作的应用自己会抢
-（弹窗、下载完成、干脆自己 activate）。托管期间这种自作主张会被撤销——**但只在托管
-期间**，而且四道边界一道都不越：用户自己切过去的不撤销（围栏不能变成牢笼）、agent
-自己要的激活不撤销、用户刚动过键鼠就不跟他抢、应用反复抢就**停手并上报**，不做无限
-拉锯。做法是"还回去"而不是"拦住"——拦住要走私有接口禁止一个进程上前台，那条路最坏
-会把用户自己也关在外面。
+**应用自己抢前台，会在几毫秒内被还回去。** 我们保证 agent 不抢你的前台，但被操作的应用
+自己会抢（Electron 应用启动必抢、Notes「新建」这类建窗口的动作、弹窗、干脆自己 activate）。
+从外部**预防不了**——对别的进程改激活策略返回 -600，SkyLight 私有的 PreventsActivation
+标志返回成功却没作用（实测见 [docs/NO-FOREGROUND-ROUTES.md](docs/NO-FOREGROUND-ROUTES.md)）
+——所以做的是**还回去，但快到你察觉不到**：一根 1ms 轮询 WindowServer 的守卫线程，
+被托管的应用、agent 后台拉起的应用（启动期）、动作观察窗内的目标一上前台就直接设回你
+原来的应用，实测 3–7ms 落地；你停在全屏 Space 里也不会被切走（不还的话 +280ms 就切）。
+四道边界一道都不越：用户自己切过去的不撤销（围栏不能变成牢笼；看的是**硬件**输入，agent
+自己打字不算）、agent 自己要的激活不撤销、10 秒内抢 5 次就**停手并上报**，不做无限拉锯。
+`desktop_app {op:"status"}` 里 `frontGuard` 写明这条路可不可用；不可用时退回通知路径
+（+0.5s 才落地）。还回的那几毫秒里你敲的键本来是给自己应用的：托管的键盘 tap 把它们扣住，
+落地后重放到你原来的应用（session status 里 `heldKeys` / `replayedKeys` / `droppedKeys`），
+半秒内没还回就丢弃并计数，不会攥着你的键不放。
 
 ```jsonc
 desktop_session { op: "hold", app: "Numbers" }   // 走马灯 + 挡住用户的鼠标和键盘
 desktop_session { op: "hold", app: "Numbers", keyboard: false }  // 只挡鼠标，键盘留给用户
 desktop_session { op: "status" }                 // 谁被托管着、现在是 agent 还是 user 在开
 desktop_session { op: "release", app: "Numbers" }  // 收工
+```
+
+**舞台：agent 自己的显示器。** 托管解决的是"窗口在你眼前动"，舞台把窗口从你眼前拿走：
+helper 建一块你看不见的虚拟显示器（私有 `CGVirtualDisplay`，默认 1920×1080），把 agent 要开的
+窗口搬上去，`desktop_do` / `desktop_pointer` / `desktop_screenshot { stage: true }` 都在那上面
+照常工作，主屏上什么都不盖；你通过一个**永不抢焦点**的浮动画中画看过程，角上有「接管」——
+按下窗口搬回主屏、托管翻到你手里（和角标同一个状态机，agent 的下一步收到 `takeover_by_user`）。
+收工 `release`：窗口回原位，显示器消失。显示器由一个子进程持有：`CGVirtualDisplay` 没有"拆掉"
+的方法，释放对象也不消失（实测），只有进程退出才消失——所以子进程退出就是释放，helper 被
+`kill -9` 它也跟着退（实测 302ms 内显示器消失），不会留下一块幽灵屏。搬窗两条路：AX 位置写入；
+AX 看不见窗口时（你停在全屏 Space 里，别的应用的窗口对 AX 一律隐藏）走 SkyLight 的 Space 桥接
+操作把窗口挪进舞台的 Space——它有自己的 Space，AX 因此重新看得见，位置再由 AX 写。舞台落在所有
+现有显示器之外（重叠就用 `CGConfigureDisplayOrigin` 挪开，挪不开不算建成）。私有类逐级在运行时
+探测，别人的 macOS 上缺哪一级就报 `stage_unavailable` 说缺什么，不崩、不假装。实测数据见
+[docs/NO-FOREGROUND-ROUTES.md](docs/NO-FOREGROUND-ROUTES.md)。
+
+```jsonc
+desktop_session { op: "stage", stage: "create" }                  // 一次任务建一次（触发一次显示重排）
+desktop_session { op: "stage", stage: "move", app: "Numbers" }    // 搬上去；window 可选（序号或标题）
+desktop_session { op: "stage", stage: "pip", show: true }         // 画中画（需要 Screen Recording）
+desktop_screenshot { app: "Numbers", stage: true }                // 截整块舞台
+desktop_session { op: "stage", stage: "move", app: "Numbers", back: true }  // 搬回
+desktop_session { op: "stage", stage: "release" }                 // 收工：窗口回原位、显示器消失
 ```
 
 **菜单栏面板**：窗口上的角标只能回答"这一个窗口怎么了"，而你要找的恰恰是
@@ -183,6 +233,9 @@ Claude Desktop · flomo-agent
 同类实现（ZCode Computer Use、Claude 桌面版的 app-cu-helper、OpenAI CuaDriver）的
 对照，以及从它们身上吸收了什么，见 [docs/PRIOR-ART.md](docs/PRIOR-ART.md)。
 
+一次完整的真机试用实录（agent 视角的第一手反馈：五个场景、按设计工作的部分、
+踩到的边界与待修清单）见 [docs/FIELD-TEST.md](docs/FIELD-TEST.md)。
+
 设计取向（详见 [docs/DESIGN.md](docs/DESIGN.md)）：
 
 - **为 agent 的成本而设计**：一次读取默认 ~1.3k tokens，按角色过滤降到 ~0.2k，
@@ -198,7 +251,8 @@ Claude Desktop · flomo-agent
   拦截立刻全部失效
 - **权限面小**：只需要 Accessibility（托管的键盘拦截也是它，不额外要
   Input Monitoring）；Screen Recording 可选（只影响截图）
-- **可通读**：一个 Swift 源文件 + 一个零依赖 Node 文件，编译产物 476KB，无遥测
+- **可通读**：一个 Swift 源文件 + 一个零依赖 Node 文件（外加移植来的身份 / trace 模块），
+  编译产物约 1.1MB，无遥测
 
 ## 安装
 
@@ -217,9 +271,24 @@ claude mcp add agent-on-mac -s user -- node "$(pwd)/mcp/server.mjs"
 
 其他 MCP 客户端：命令为 `node <仓库路径>/mcp/server.mjs`，stdio 传输。
 
-**授权**：首次使用时给「拉起 MCP server 的宿主应用」（终端 / Claude 等）授
-Accessibility 权限：系统设置 → 隐私与安全性 → 辅助功能。`desktop_app { op: "status" }`
-会报告当前权限状态。想用 `desktop_screenshot` 再补 Screen Recording，不用可以不给。
+用 `node scripts/install.mjs`（或 `npx agent-on-mac install`）装的话，客户端跑的是同步到
+`~/.agent-on-mac/runtime/` 的那份副本，不是仓库——**改完源码要重跑 install**，否则已连接的
+客户端一直用旧版而没有任何提示。`desktop_app { op: "status" }` 的 `runtime` 里有 server 和
+helper 各自的时间戳，agent 一问便知自己多旧；`node scripts/install.mjs --check` 会比对仓库与运行时。
+
+**授权（按一台全新的 Mac 来说）**。三种 TCC 权限都记在「拉起 MCP server 的宿主应用」
+名下（终端、Claude 桌面版、IDE……），换一个宿主就要再给一次；`desktop_app { op: "status" }`
+报告当前状态（`axTrusted` / `screenCapture`）。
+
+- **辅助功能（Accessibility）——必需，且要手动开**：系统设置 → 隐私与安全性 → 辅助功能，
+  给宿主应用打开开关，然后重启该应用。macOS 不会为此自动弹窗；没给之前每个工具都返回
+  `accessibility_not_granted`。托管时的键盘拦截也走这一项，不另外要「输入监控」。
+- **屏幕录制（Screen Recording）——可选**：只有 `desktop_screenshot` 用得到。第一次截图时
+  系统会弹授权提示；不给的话只是截图失败，其余工具照常。
+- **自动化（Automation / Apple Events）——按目标应用逐个问**：只有 `desktop_script` 用得到。
+  对某个应用第一次发 Apple Event 时，macOS 会弹「X 想要控制 Y」的面板——实测它会抢前台、
+  并让这次调用挂着直到有人回答（见 docs/NO-FOREGROUND-ROUTES.md 实验六）。同意一次后
+  这对（宿主，目标）就记住了。
 
 ## 测试
 
@@ -254,6 +323,9 @@ npm run test:bg       # 只跑不占前台的那些——你正在用电脑时�
 注入文本原样带回供引用，绝不静默改写）、
 `test/multidisplay.mjs`（窗口真的放到副屏上：几何、坐标点击、遮罩、删除闸门；
 单屏机器整体 SKIP 并明说）、
+`test/web.mjs`（应用对象通道：运行时探测一个没在跑的 Electron / CEF 应用，经 DevTools
+协议 open → targets → read → click → type → key → screenshot，探针元素塞进页面验完删掉，
+100ms 采样器旁观前台；一个都没装就整套 SKIP 并明说）、
 `test/appconsent.mjs`（应用级同意：首次触碰任何应用先问人，拒绝/允许一次/
 本会话允许/永久允许四档，永久档写进 config.json；deny 名单不弹窗直接拒；
 读也算触碰）、
@@ -319,6 +391,8 @@ Cmd 快捷键，锁上时不该落，解锁后必须落——单看任何一半�
   精确条目 > 组 > 内置默认；**任何 desktop_* 工具都不许读写这个文件**
 - 共享状态目录 0700、文件 0600（不靠父目录的权限兜底）
 - 无网络访问、无遥测
+
+这一轮没做完的事（每条写清是什么、为什么没做、从哪里接手）见 [docs/TODO.md](docs/TODO.md)。
 
 ## License
 

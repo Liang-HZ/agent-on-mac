@@ -1,0 +1,155 @@
+# 真机试用实录（2026-09-02）
+
+一次完整的 agent 视角试用：ZCode 会话连着已安装的 runtime，跑了五个场景
+（计算器端到端、Notes 建笔记并用 AppleScript 读回交叉验证、后台指针坐标点击、
+托管 hold→status→release、trace 留痕），全程用户在前台干自己的事。
+本文记下**当时观察到的现场**和**建议的下一步**；规矩与 OPEN-FLAKES 相同——
+没有实测证据就不要写因果句，写成"怀疑"的就还是怀疑。
+
+试用后发现新人已重装（`scripts/install.mjs --yes --no-agents`），新版
+`desktop_overview` / `desktop_read_window` 已实测可用。试用期间连的是旧运行时，
+第 1、3 条的场景发生在其上。
+
+---
+
+## 1. Notes 抢前台：已归因——「File > New Note」的动作语义，不是 open（2026-09-02 复测坐实）
+
+**现场（原始 trace 核正后的时间线）**
+
+- 17:15:05 `desktop_app {op:"open"}`（后台，`activates:false`）；17:15:09 起两次 query 报
+  `no_windows`（iCloud 同步期 AX 窗口全瞒）。期间前台是 **ZCode**（不是早先以为的 Chrome）。
+- 17:16:07 `desktop_query {scope:"menubar"}` 纯读 249 项，读后 9 秒前台仍是 ZCode。
+- 17:16:16.888 `desktop_do` 对 "File > New Note" AXPress；**10 毫秒后**的下一条 trace 里
+  frontmost 已是 Notes。
+
+**受控复测（runtime 为 HEAD 行为；自拉 server；250ms 轮询 + 45ms burst，样本落盘 /tmp/aom-burst-*.log）**
+
+- R1 冷启动观察：open 后 18s 纯观察，前台零翻转 →「应用启动期自激活」排除。
+- R2 完整复刻（退净重开、等 55s 稳态）：menubar 纯读后 8s 零翻转；AXPress
+  "File > New Note" 后 **0.23–0.32s** 前台 ZCode→Notes，且是全程唯一翻转。
+- R3 机制隔离：对后台 Notes AXPress「Notes > Settings…」，设置窗口打开了而
+  **Notes 全程没上前台**（1300+ 样本零翻转）；另一次误中的「系统设置」项把
+  System Settings 激活了、菜单属主 Notes 没动 → 激活跟随**动作语义**（新建并展示
+  窗口的动作自带激活），不是 AXPress 的通用副作用。
+- R4：后台 Notes 上 menubar 纯读再次零翻转 →「读取菜单栏有激活副作用」排除。
+
+**结论与边界**
+
+- 坐实：这次抢前台由那次 AXPress 引起；很可能是「File > New Note」的动作语义
+  自带激活。open 本身（三次冷启动共 146s 观察零翻转）与菜单读取均排除。
+- 不可测残余：原始事件时 Notes 处 iCloud 同步期（AX 隐藏），复刻时窗口已就绪；
+  两种状态下该动作的激活行为是否一致未分别验证。
+- 标题要反过来写：**open 是清白的，危险的是对后台应用触发会建窗口的菜单动作**。
+  修复方向因此跟着机制走——不是只守 open，而是任何动作之后「应用上了前台且不是
+  agent 要的」都如实报告。
+
+**修复实施（2026-09-02 同日，动作层，已重装 runtime、未 commit）**
+
+- 挂点：`observePostActionFocus()`（helper/main.swift:4516），盖住四个 AXPress
+  入口——desktop_do（含 batch 每步）、desktop_pointer 语义点击、desktop_input 的
+  cmd 组合键菜单翻译、desktop_ax perform——同一扇门同源守卫。只对**菜单域目标**
+  付 800ms 观察窗（按三次实测翻转 0.23/0.25–0.35/0.51–0.56s 定标）；窗口按钮、
+  表格行等常规目标零附加延迟（八连按 batch 实测 945–965ms vs HEAD 942–1181ms）。
+- 还回是**一次性**的，四道边界与托管层同源（agent 要的不看、用户刚动过键鼠不抢
+  ——实测 hidkey 注入后确实不还、反复抢/还不上/抖动三种情形都停手并写明）。
+  实测 V1：翻转 +0.25s、还回落地 +0.53s，之后 6–14s 零再抢。
+- 实测教训两条：① Notes 的激活是**两段**的——动作激活一次、新窗口出现
+  （+0.3~0.7s）再激活一次，「翻转即还回」会被第二段抢回；等激活序列稳定 500ms
+  再一次还回才粘得住。② 角色要在**动作前**读（动作后 AX IPC 被阻塞数百毫秒），
+  前台直读 NSWorkspace 且不经 main 派发（经派发 0.8s 实付 1.3s）。
+- open 层加只读上报（600ms 观察窗，报 `tookForeground` 不还回）：首启动/恢复期
+  抢回风险大于收益，且 open 路径实测本来就清白。
+- 遗留风险：观察窗外的慢翻转静默错过（「安静=没抢」在尾部情形不成立）；工具栏
+  按钮按挂点取舍不设防；动作把**第三方**应用顶上前台（实测 Recent Items > 系统
+  设置 +0.26s）不触发；settle 期 RPC 最长挂 ~2.3s，期间最多一次可见闪动。
+
+## 2. open 之后应用不建窗口，agent 搁浅（错误语义对了，但少一句提示）
+
+**现场**
+
+旧 runtime：open Notes 后它忙 iCloud 同步，不建窗口；`desktop_query` 报
+`no_windows`，错误把三件事都说清了（不是空窗口、是树在撒谎、给出
+screenshot+pointer / scope:"menubar" / desktop_ax 三条替代路）。最后是走
+菜单栏「文件 > 新建备忘录」救回来的——AXPress 菜单项，窗口出现，继续任务。
+
+**说明什么**
+
+恢复路径完全存在且好使，但**走到那条路是 agent 自己想到的**。从
+"应用没窗口"到"去菜单栏按 文件>新建"是可推导的一步，不该留给猜。
+
+**下一步**
+
+`no_windows` 的错误文本里直接点名：文档类应用常因恢复/同步暂不建窗，
+`scope:"menubar"` 里通常有「文件 > 新建」；或 `open` 结果里对该情况提示。
+
+## 3. 菜单栏读取一次回了 274 项
+
+**现场**
+
+旧 runtime：`desktop_query {scope:"menubar"}` 对 Notes 返回全量菜单树
+（含大量 disabled 的 Format/Font 子菜单项）。是本次试用单次最大的 payload。
+
+**下一步**
+
+menu 视角支持按顶层菜单收窄或只回 enabled 项，或顶层截断 +
+`container` 下钻——和窗口树的"下钻而不是调大预算"同一哲学。
+
+## 4. 带 op 的工具对无关参数静默忽略
+
+**现场**
+
+`desktop_session {label:"…"}`（漏了 `op:"label"`）被当成默认的 `status`
+成功执行，label 没设置、无任何报错。agent 以为做了，实际没做。
+
+**下一步**
+
+op 风格的工具对「传了但该 op 不认识的参数」应拒绝或至少在结果里警告。
+拼错的旗标必须报错这条原则（install.mjs 的 parseFlags 已经这么做了），
+参数名同样适用。
+
+## 5. 运行时会悄悄落后于仓库（部署链路的洞）
+
+**现场**
+
+注册出去的 server 指向 `~/.agent-on-mac/runtime/`。仓库当天新加的两个
+工具（overview / read_window），在已连接的客户端里**不存在**——agent
+永远测不到最新的东西，而没有任何东西提醒重装。`install.mjs --check`
+能发现不一致，但前提是有人想到去跑。
+
+**下一步**
+
+- 短平快：README 安装一节加一句「改完源码要重跑 install，客户端跑的是
+  runtime 那份」；
+- 更进一步：`desktop_app {op:"status"}` 带上 runtime 的构建时间戳，
+  agent 一问便知自己多旧（server 和 helper 各报一份，两者不一致也是信息）。
+
+## 6. 试用中按设计工作的部分（同样要记，免得只留下偏见）
+
+- **一次 batch 九步**：八次 AXPress + 一次 diff 读回，计算器算完 123+456=579；
+  diff 连「all clear → clear」的按钮态变化都报了。
+- **双通道互证**：UI 通道写笔记（71 字符），AppleScript 对象模型读回第一行
+  正是写入的标题。动手的和验货的是两条独立路径。
+- **后台指针实测可用**：`method:"event_record"`、`activated:false`，
+  坐标点击落在后台 Calculator 上，前台没动。
+- **托管状态机**：hold→status→release 干净利落；status 里 `me`/`otherAgents`
+  （当时机器上另 4 个 agent 会话）/`openedByAgent`（"60 秒前打开了 Notes"）
+  同屏给出。
+- **trace 纪律**：44 步全留痕、打字内容自动打码成「71 字符」、每步记当时的
+  前台应用——第 1 条的前台疑点正是它暴露的，留痕不是合规摆设。
+- **新版两工具**：`desktop_overview` 给出显示器/浮层/通知/menuBarExtras/
+  axRead 标注/"其他 Space 不在内"提示；`desktop_read_window` 给出带
+  path/ref/frame 的惰性全量树。二者均已实测。
+- **Notes 的树，新版读到了**（旧 runtime 当时 `AXWindows` 全瞒）。已归因（很可能）：
+  read_window 的窗口根解析从来只走 AX 三属性 union（`allAXWindowsChecked`，
+  helper/main.swift:8498；union 定义 905–949），新旧版没有差别；真正的窗口服务器
+  兜底装在 query/overview 的「枚举+命中测试反查」（`unlistedWindowRoots`，
+  helper/main.swift:1587–1633，docs/CROSS-PROCESS-SEAM.md §3.1），read_window
+  不走它。差异最可能是 **Notes 的状态时相**——启动+iCloud 同步期 AX 三属性全不答，
+  就绪后正常；当时的沉默期无法受控复现，故不标坐实。
+
+## 7. 顺带发现：selector 以窗口为根时，第一步永远匹配不到窗口本身
+
+`desktop_query` 的 selector 解析对 root 跳过匹配（helper/main.swift:1276–1281），
+`AXWindow#0/Button[...]` 这类以窗口为根的写法第一步必然落空。寻窗口装饰件应写
+单步：`Button[subrole=AXCloseButton]`。归因实验中实测踩到，建议写进 selector 的
+文档或错误信息。

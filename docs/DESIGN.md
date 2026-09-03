@@ -30,9 +30,10 @@ agent-in-chrome 仓库 `docs/internal/对比-cua-driver.md`）为蓝本：
 3. **交互优先走 AX 动作，不走鼠标**。`click` 先尝试 `AXPress`（零鼠标事件、
    零焦点变化、坐标无关），拿不到才退回投递给目标 pid 的 CGEvent 点击。
    `set_value` 直接写 AXValue，长文本免打字。
-4. **可审计性**。cua-driver 是 47MB 的 Rust 二进制；我们是一个 ~600 行的
-   Swift 源文件（本地 `swiftc` 编译出 136KB 的 `bin/axd`）+ 一个 ~400 行的
-   零依赖 Node MCP server。一顿饭的时间能通读。无遥测。
+4. **可审计性**。cua-driver 是 47MB 的 Rust 二进制；我们是一个 Swift 源文件
+   （现约 9.4k 行，本地 `swiftc -O` 编译出约 1.1MB 的 `bin/axd`）+ 一个约 1.4k 行的
+   零依赖 Node MCP server，外加身份 / trace 两个从姊妹项目整份移植的模块。仍然能通读，
+   只是不再是一顿饭的事。无遥测。
 
 ## 架构
 
@@ -165,7 +166,11 @@ macOS 上的任意原生应用
     拿到句柄时才碰巧能用。`RunLoop.main.run()` 不够，要把读取本身
     `DispatchQueue.main.sync` 到主线程（这也正是 AppKit 要求的用法）。
     现在所有 `runningApplications` / `frontmostApplication` 的访问统一走
-    `runningApps()` / `frontmostApp()`，源码里不许再出现直接访问。
+    `runningApps()` / `frontmostApp()`，源码里不许再出现直接访问。**一处有实测支撑的
+    例外**：动作层前台守卫的热循环用 `frontPidFast()` 直读 `frontmostApplication`
+    ——那个属性经 KVO 刷新，从请求线程直读能看见翻转（FIELD-TEST §1 的复测就是靠它
+    量到的），而每 25ms 一次 onMain 往返会把 0.8s 的观察窗实付成 1.3s。`runningApplications`
+    的列表没有这条豁免。
 18. **`wait_for` 必须能等「应用还没起来」**。它原来在 `resolveApp` 那一步直接抛错，
     而「刚 `open`、应用还在启动」恰恰是最该等的时刻。现在只对
     "no running application" 这一种错误继续等待，其他错误照常立刻抛出。
@@ -239,15 +244,18 @@ macOS 上的任意原生应用
 
 ## 关键行为
 
-- **ref 的生命周期**：每次 `read`/`menu` 清空注册表重新编号。跨 read 使用旧 ref
-  返回 `stale_ref` 错误——AXUIElement 引用本来就会随 UI 变化失效，与其静默指错
-  元素（参考 OOPIF 跨会话指错的教训），不如强制拿新的。
+- **ref 的生命周期**：持久绑定——同一个元素跨查询拿到同一个 ref，直到元素消失
+  （见下文「ref 是持久绑定」）。失效分三种：`stale_ref`（本 helper 没发过）、
+  `dead_ref`（元素没了）、`app_gone`（进程没了或 pid 被别的应用复用）。
 - **AXUIElementSetMessagingTimeout(2s)**：默认 6s/属性，卡住的应用会把一次
   读树拖进分钟级。2s 超时让忙死的应用快速失败。
-- **树走查上限**：默认 400 元素 / 40 层 / visited 20×上限，防病态树（Electron
-  应用的 AX 树可以非常深）。截断时 `stats.truncated=true` 明示。
-- **表格只报行数不展开**：AXTable/AXOutline 一条元素 + `rows` 计数，要看内容
-  再定向读（盲展开一个千行表格就是又一次 61KB 事故）。
+- **树走查上限**：`query` 默认 200 节点 / 40 层 / visited 20×上限，`read_window`
+  默认 400 节点 / 30 层外加 10s 墙钟，防病态树（Electron 应用的 AX 树可以非常深，
+  Java 桥每个节点都慢）。截断时 `stats.truncated=true` 明示。
+- **表格是容器，行是节点**：AXTable/AXOutline 进 `containers`，可选中的行各自带 ref
+  并把单元格文本折叠成自己的标签；单个容器最多占预算的四分之一，挤掉的记在
+  `containers[].elided`，要看更多就以那个 ref 为 `container` 再读（盲展开一个千行
+  表格就是又一次 61KB 事故）。
 - **`_fromApp` 标注**：read/find/menu/windows/apps/截图等结果里，凡是被检应用
   自己写的内容（窗口文字、控件标签、标题、截图像素），都在 `_fromApp` 里列出字段名，
   与姊妹项目的 `_fromPage` 同一契约——**只标注、不改写**：注入文本原样带回，
@@ -402,8 +410,9 @@ desktop_input -> Warp  =>  {"typed":1}    ← 一个字符真的进了终端
 里双向覆盖,优先级 a)精确 block b)精确 allow c)组 block d)组 allow e)内置
 `@terminals` f)放行——精确压过组(正是 ZCode 那种"从被拦的组里挑一个出来"的场景),
 同级 block 赢(失败偏安全)。**任何 desktop_* 工具都不许读写这个文件**:能被 agent
-自己改的闸不是闸(源码里有断言级的约束:`configFileURL()` 只出现在闸的读取、报错
-文案和它自己的定义处)。
+自己改的闸不是闸(源码里的约束:`configFileURL()` 只出现在三道闸和总览的读取、报错
+文案、`consentGrantForever`——那是人在面板上按「永久允许」的唯一写入口——和它自己的
+定义处;没有任何 desktop_* 命令读写它)。
 
 ### 不可逆操作：由人确认，且 agent 没有任何路径能替自己批准
 
@@ -716,18 +725,22 @@ helper 退出时清掉自己的文件（`atexit` + 信号），否则它的窗�
   托管的键盘拦截也在这个授权之内（实测 AX 授权即可建可拦截的 session tap，
   不额外要 Input Monitoring）。不要求 Screen Recording（缺了只有 `screenshot`
   失败，报错会引导用 `read`）。
-- 无网络、无遥测、无落盘状态（截图临时文件除外）。
+- 无网络、无遥测。落盘的只有 `~/.agent-on-mac`（或 `AGENT_ON_MAC_STATE_DIR`）下
+  自己的状态：trace 副本、托管与授权的会话文件、跨 agent 的共享注册（目录 0700、
+  文件 0600），以及截图的临时文件（server 读走即删）。
 
-## 工具面（11 个原语，按代价分层）
+## 工具面（14 个原语，按代价分层）
 
 | 层 | 工具 | 通道 | 代价 |
 |---|---|---|---|
-| 观察 | `query` | AX 读 | 无 |
-| | `screenshot` | ScreenCaptureKit | 另一套权限 |
+| 观察 | `overview` | 窗口服务器 + NSWorkspace | 无，且永不弹授权面板 |
+| | `read_window` / `query` | AX 读 | 无 |
+| | `screenshot` | `screencapture` | 另一套权限（屏幕录制） |
 | AX 动作 | `do` | AX 写 | 无 |
-| | `input` | CGEvent → 目标 pid | 无 |
+| | `input` | CGEvent → 目标 pid | 无（`keys` 带 `activate:true` 时显式微激活） |
 | 逃生舱 | `ax` | 原始 AX | 无 |
-| 物理 | `pointer` | HID + 微激活 | 要窗口可见、抢 0.5 秒焦点、可被人打断 |
+| 应用接口 | `script` | Apple Events（osascript 子进程） | Automation 授权，首次会弹 TCC 面板 |
+| 物理 | `pointer` | 事件记录直投窗口队列；不成立才 HID + 微激活 | 前者无；后者要窗口可见、借 0.5 秒焦点、可被人打断（`method` 写明走的哪条） |
 | 生命周期 | `app` | LaunchServices | 只有 activate 抢前台 |
 | 治理 | `session` / `trace` / `batch` | — | 无 |
 | 例外 | `type_shell` | CGEvent → 终端 | 宿主按工具名单独授权 |
@@ -871,6 +884,12 @@ batch 里对两步之前读到的东西下手。失效也分两种，不混为�
    前台，紧接着被前台归属逻辑还了回去；
 4. **反复抢就停手**——一分钟三次为限，之后不再较劲并在 status 里说明。有些应用会
    一直抢，拉锯只会让屏幕闪个不停，赢不了也帮不上忙。
+
+上面是通知路径（NSWorkspace 通知 → activate，+0.5s 落地）的四道边界。毫秒级守卫
+（`FrontGuard`，见 NO-FOREGROUND-ROUTES.md）可用时它接管同一件事：同样四道边界，
+第三道改读硬件输入（agent 自己打字不算），第四道看爆发（10 秒 5 次）；通知路径
+在守卫保护着这个 pid 时不再动手，`status` 里的 `focusRestored` / `focusEvents`
+也来自守卫。`desktop_app {op:"status"}` 的 `frontGuard` 说明当前走的是哪条。
 
 ## 从 agent-in-chrome 搬过来的教训
 
