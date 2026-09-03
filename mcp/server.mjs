@@ -776,16 +776,38 @@ const TOOLS = [
       " Taking over is the USER's to end: after they press 接管, every action on that app" +
       " fails with takeover_by_user, and release and re-hold are both refused — say you are" +
       " waiting, and hold {reclaim:true} only after they tell you in chat to carry on." +
-      " One agent per app: holding an app another conversation holds is refused.",
+      " One agent per app: holding an app another conversation holds is refused." +
+      " op stage: the agent's own display. A virtual display the user cannot see; windows moved" +
+      " onto it are driven there (desktop_do / desktop_pointer / desktop_screenshot {stage:true}" +
+      " all work on it), the user watches through a floating picture-in-picture with a 接管" +
+      " button, and nothing covers their screen. `stage` picks the action: create (once per task;" +
+      " it triggers a display re-layout) · move {app|pid, window?, back?} · pip {show} · status ·" +
+      " release (windows go back where they were, the display disappears). Also lets AX see an" +
+      " app's windows while the user sits on a full-screen Space, where AX otherwise hides them." +
+      " stage_unavailable means this macOS lacks the virtual-display classes — drive in place.",
     inputSchema: {
       type: "object",
       properties: {
         ...TARGET_PROPS,
         op: {
           type: "string",
-          enum: ["hold", "release", "status", "label"],
+          enum: ["hold", "release", "status", "label", "stage"],
           description: "Default status.",
         },
+        stage: {
+          type: "string",
+          enum: ["create", "move", "release", "status", "pip"],
+          description: "op stage: which stage action (default status).",
+        },
+        width: { type: "number", description: "stage create: display width in points (default 1920)." },
+        height: { type: "number", description: "stage create: display height (default 1080)." },
+        hiDPI: { type: "boolean", description: "stage create: Retina-style 2x backing (default false)." },
+        window: {
+          type: ["number", "string"],
+          description: "stage move: window index or title substring (default: every window of the app).",
+        },
+        back: { type: "boolean", description: "stage move: move the app's windows back off the stage." },
+        show: { type: "boolean", description: "stage pip: show (default true) or hide (false) the picture-in-picture." },
         keyboard: {
           type: "boolean",
           description: "op hold: also suppress the user's keystrokes into the app (default true).",
@@ -843,6 +865,12 @@ const TOOLS = [
       properties: {
         ...TARGET_PROPS,
         ref: { type: "string", description: "Capture the window containing this node." },
+        stage: {
+          type: "boolean",
+          description:
+            "Capture the whole stage display instead of one window (desktop_session {op:\"stage\"});" +
+            " only the agent's own windows live there, so nothing of the user's is in the picture.",
+        },
       },
     },
   },
@@ -924,6 +952,8 @@ const OP_ROUTES = {
   desktop_pointer: { click: "click_at", drag: "drag", scroll: "scroll" },
 };
 const OP_DEFAULTS = { desktop_app: "list", desktop_session: "status", desktop_pointer: "click" };
+// 舞台是 desktop_session 下的一组子动作：helper 那边是五条 stage_* 命令。
+const STAGE_ACTIONS = ["create", "move", "release", "status", "pip"];
 
 /// Rewrites a call on an op-shaped tool into the helper command + params it wants.
 /// Returns [cmd, params] or null when the tool is not op-shaped.
@@ -931,6 +961,16 @@ function routeOp(name, args) {
   const table = OP_ROUTES[name];
   if (!table) return null;
   const op = args.op || OP_DEFAULTS[name];
+  if (name === "desktop_session" && op === "stage") {
+    const action = args.stage || "status";
+    if (!STAGE_ACTIONS.includes(action)) {
+      throw new Error(`unknown stage action "${action}"; use ${STAGE_ACTIONS.join(" | ")}`);
+    }
+    const params = { ...args };
+    delete params.op;
+    delete params.stage;
+    return ["stage_" + action, params];
+  }
   const cmd = table[op];
   if (!cmd) {
     throw new Error(`unknown op "${op}" for ${name}; use ${Object.keys(table).join(" | ")}`);

@@ -14,6 +14,13 @@ import ApplicationServices
 import Foundation
 import QuartzCore
 
+// 舞台宿主：同一个二进制以 --stage-host 起一个子进程，只负责持有一块虚拟显示器
+// （helper/stage.swift）。放在所有顶层语句之前——main.swift 的全局量是按顺序立即初始化的
+// （状态目录、面板、守卫线程……），宿主一个都不该碰。
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--stage-host" {
+  stageHostMain(CommandLine.arguments)
+}
+
 let VERSION = "0.1.0"
 
 let BROWSER_BUNDLES: Set<String> = [
@@ -835,6 +842,8 @@ func actionVerb(_ cmd: String) -> String? {
   case "open": return "打开"
   case "quit": return "退出"
   case "activate": return "切到前台"
+  case "script": return "脚本"
+  case "stage_move": return "搬窗"
   default: return nil  // lock/unlock/health/apps aren't "doing something to an app"
   }
 }
@@ -4752,6 +4761,8 @@ func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {
       "screen_recording_not_granted: screenshots need Screen Recording permission. "
         + "Everything else (read/click/type) works without it — prefer `read`.")
   }
+  // stage:true 截整块舞台显示器（上面只有 agent 搬上去的窗口）——见 helper/stage.swift
+  if (params["stage"] as? Bool) == true { return try stage.screenshot() }
   // With a ref, capture the window that element is actually in. Without one,
   // "the first on-screen window of this pid" is a guess, and it guesses wrong for
   // exactly the case a screenshot is usually being taken for — a sheet or dialog
@@ -6188,6 +6199,20 @@ final class OverlayManager: NSObject {
   @objc func chipTapped(_ sender: NSButton) {
     guard let l = locks[pid_t(sender.tag)] else { return }
     l.mode = (l.mode == .agent) ? .user : .agent
+    applyVisibility(l)
+    updateTap()
+  }
+
+  /// 舞台画中画上的「接管」：和角标同一个状态机，翻到 user 态。没托管的应用先立一把
+  /// 不挡键盘的锁再翻——不立锁，agent 的下一步就收不到 takeover_by_user，"接管"就
+  /// 只是把窗口搬了回来。别家 agent 托管的应用不碰（自定义权归它）。
+  func takeOverFromStage(pid: pid_t, name: String) {
+    if locks[pid] == nil {
+      if shared.claimApp(pid) != nil { return }
+      _ = lock(pid: pid, name: name, blockKeyboard: false)
+    }
+    guard let l = locks[pid] else { return }
+    l.mode = .user
     applyVisibility(l)
     updateTap()
   }
@@ -9894,6 +9919,12 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "script": return try cmdScript(params)
   case "log": return try cmdLog(params)
   case "screenshot": return try cmdScreenshot(params)
+  // 舞台：helper/stage.swift
+  case "stage_create": return try cmdStageCreate(params)
+  case "stage_status": return cmdStageStatus(params)
+  case "stage_release": return try cmdStageRelease(params)
+  case "stage_move": return try cmdStageMove(params)
+  case "stage_pip": return try cmdStagePip(params)
   default: throw HelperError("unknown command \"\(cmd)\"")
   }
 }
@@ -9949,9 +9980,11 @@ statusBar.install()
 overlays.updateTap()  // starts the timer that publishes state and claims the panel
 // Leave no ghosts: a helper that exits without clearing its state file would keep
 // its windows listed in every other agent's panel forever.
-atexit { shared.retire() }
+// 舞台上的窗口在退出前搬回原位；显示器本身随进程消失（实测见 docs/NO-FOREGROUND-ROUTES.md）。
+atexit { stage.retire(); shared.retire() }
 for sig in [SIGTERM, SIGINT, SIGHUP] {
   signal(sig) { _ in
+    stage.retire()
     shared.retire()
     exit(0)
   }
