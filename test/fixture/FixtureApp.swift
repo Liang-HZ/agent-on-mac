@@ -135,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
 {
   var window: NSWindow!
   var frontSignal: DispatchSourceSignal?
+  var hideSignal: DispatchSourceSignal?
   var status = NSTextField(labelWithString: "status: ready")
   var check = NSButton(checkboxWithTitle: "Fixture Checkbox", target: nil, action: nil)
   var radioA = NSButton(radioButtonWithTitle: "Radio Alpha", target: nil, action: nil)
@@ -444,6 +445,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
       src.setEventHandler { [weak self] in self?.comeToFront() }
       src.resume()
       frontSignal = src
+      // 反向的一条：SIGUSR2 让它把自己藏起来，前台回到之前那个应用。扣住—重放的
+      // 检查要在「用户待在自己的应用里、fixture 稍后自己抢」这个起点上开始，而起动
+      // 时那次 activate 已经把前台拿走了；测试不能去 activate 用户的应用来还，
+      // 让 fixture 自己让开是唯一不碰别人窗口的路。
+      signal(SIGUSR2, SIG_IGN)
+      let hide = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+      hide.setEventHandler { NSApp.hide(nil) }
+      hide.resume()
+      hideSignal = hide
     }
   }
 
@@ -452,6 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   /// 依赖这个前置条件的断言暴露出它到底会不会说话。
   func comeToFront() {
     guard ProcessInfo.processInfo.environment["AOM_FIXTURE_NO_FRONT"] != "1" else { return }
+    NSApp.unhide(nil)  // SIGUSR2 藏起来之后还能再被叫上来
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
   }

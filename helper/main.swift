@@ -1070,6 +1070,18 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
     // owns, and the answer is whether it arrived. See BackgroundPointer.
     "backgroundPointer": bg.available ? "available" : "unavailable",
     "backgroundPointerNote": bg.note,
+    // 毫秒级前台守卫：被托管 / 刚拉起 / 动作观察窗内的应用自己上前台时，1ms 轮询发现、
+    // SkyLight 直接还回（实测 3–7ms）。不可用时退回通知路径（+0.5s）。
+    "frontGuard": frontGuard.available ? "available" : "unavailable",
+    "frontGuardNote": frontGuard.available
+      ? "1ms WindowServer poll; a guarded app that takes the foreground is handed back in ms"
+      : "\(frontGuard.unavailableReason ?? "not started") — falling back to the notification path (~0.5s to hand the foreground back)",
+    // 运行时多旧：客户端跑的是 ~/.agent-on-mac/runtime 那份，改完源码不重跑 install 它
+    // 不会变（真机试用里当天新加的两个工具在已连接的客户端里根本不存在，没人提醒）。
+    // server 另报自己那份；两者不一致本身也是信息。
+    "helperBuiltAt": helperBuildStamp().stamp,
+    "helperBuiltAtSource": helperBuildStamp().source,
+    "helperPath": _dyld_get_image_name(0).map { String(cString: $0) } ?? CommandLine.arguments[0],
     // Env-gated test seams that CHANGE BEHAVIOUR must be visible wherever health
     // is read: a run with one active must never be mistaken for production
     // behaviour (each affected result also marks itself, e.g. seamsBlocked.why).
@@ -2816,6 +2828,8 @@ func refFromSelector(_ params: [String: Any], sel: String, requireOne: Bool) thr
 
 func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
+  // 前台守卫的基线必须在动作**之前**取：动作后的写入会拖延取点，翻转可能已经发生
+  let frontBefore = frontmostApp()
   var refOpt = params["ref"] as? String
   if refOpt == nil, let sel = params["selector"] as? String {
     refOpt = try refFromSelector(params, sel: sel, requireOne: true)
@@ -2851,8 +2865,12 @@ func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
     throw HelperError("stale_ref: \(ref) was never issued by this helper; query again")
   }
   var applied: [[String: Any]] = []
+  // 前台守卫需要的角色必须在**动作前**读（动作后应用正忙，AX IPC 会被阻塞数百毫秒）。
+  // 只在将执行 AXPress 或要走梯子时读；梯子本来就要读它，顺带复用。
+  let willPress = (action == kAXPressAction as String) || ladder
+  let elRole = willPress ? (axString(el, kAXRoleAttribute as String) ?? "") : ""
   if ladder {
-    let role = axString(el, kAXRoleAttribute as String) ?? ""
+    let role = elRole
     let cap = capability(el, role: role)
     if cap.actions.contains(kAXPressAction as String) {
       action = kAXPressAction as String
@@ -2926,7 +2944,15 @@ func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
       : (applied.first?["set"] as? String) == (kAXSelectedAttribute as String)
         ? "ax_select" : "ax_focus"
   }
-  return ["ok": true, "method": method, "applied": applied]
+  var out: [String: Any] = ["ok": true, "method": method, "applied": applied]
+  // 动作层前台守卫：AXPress 落在菜单域目标上时观察一个有界窗口，翻转则如实上报并
+  // 一次性还回（见 observePostActionFocus 顶部注释）。其他路径安静且零附加成本。
+  if applied.contains(where: { ($0["action"] as? String) == kAXPressAction as String }),
+    let focus = observePostActionFocus(el: el, pid: pid, before: frontBefore, role: elRole)
+  {
+    for (k, v) in focus { out[k] = v }
+  }
+  return out
 }
 
 // MARK: - ax (escape hatch)
@@ -3061,11 +3087,18 @@ func cmdAx(_ params: [String: Any]) throws -> [String: Any] {
     guard let a = (params["action"] as? String).map(axAttrName) else {
       throw HelperError("op perform needs `action`")
     }
+    let frontBefore = frontmostApp()  // 前台守卫基线（动作前取，同 cmdDo）
+    // 角色读取在动作前（应用空闲时），见 observePostActionFocus
+    let pressRole = a == kAXPressAction as String ? (axString(el, kAXRoleAttribute as String) ?? "") : ""
     let err = AXUIElementPerformAction(el, a as CFString)
     guard err == .success else {
       throw HelperError("ax_action_failed: \(a) returned AXError \(err.rawValue)")
     }
-    return ["ok": true, "performed": a]
+    var out: [String: Any] = ["ok": true, "performed": a]
+    if a == kAXPressAction as String,
+      let focus = observePostActionFocus(el: el, pid: pid, before: frontBefore, role: pressRole)
+    { for (k, v) in focus { out[k] = v } }
+    return out
   case "children":
     let limit = (params["limit"] as? Int) ?? 100
     let kids = axChildren(el)
@@ -3156,14 +3189,25 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   guard let (el, pid) = try refs.lookup(ref) else {
     throw HelperError("stale_ref: \(ref) is from an earlier read; call read again")
   }
+  // 前台守卫的基线必须在动作之前取（同 cmdDo）
+  let frontBefore = frontmostApp()
   let forceMouse = (params["mouse"] as? Bool) == true || (params["button"] as? String) == "right"
   if !forceMouse {
     // an explicitly requested AX action is performed as-is (some elements handle
     // actions they don't advertise — steppers respond to Increment, for example)
     if let requested = params["action"] as? String {
       let name = "AX" + requested
+      // 前台守卫的角色读取必须在动作前（应用空闲时），见 observePostActionFocus
+      let pressRole =
+        name == kAXPressAction as String ? (axString(el, kAXRoleAttribute as String) ?? "") : ""
       let err = AXUIElementPerformAction(el, name as CFString)
-      if err == .success { return ["method": "ax_action", "action": name] }
+      if err == .success {
+        var out: [String: Any] = ["method": "ax_action", "action": name]
+        if name == kAXPressAction as String,
+          let focus = observePostActionFocus(el: el, pid: pid, before: frontBefore, role: pressRole)
+        { for (k, v) in focus { out[k] = v } }
+        return out
+      }
       throw HelperError("action \(name) failed (AXError \(err.rawValue))")
     }
     let role = axString(el, kAXRoleAttribute as String) ?? ""
@@ -3198,8 +3242,14 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
       }
     }
     if axActions(el).contains(kAXPressAction as String) {
+      // 角色读取在动作前（应用空闲时），见 observePostActionFocus
+      let elRole = axString(el, kAXRoleAttribute as String) ?? ""
       if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
-        return ["method": "ax_action", "action": kAXPressAction as String]
+        var out: [String: Any] = ["method": "ax_action", "action": kAXPressAction as String]
+        if let focus = observePostActionFocus(el: el, pid: pid, before: frontBefore, role: elRole) {
+          for (k, v) in focus { out[k] = v }
+        }
+        return out
       }
     }
   }
@@ -3706,35 +3756,37 @@ func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
   // has none). Explicit activate:true does the honest thing: micro-activation —
   // activate the target, inject for real, hand focus back to whoever had it.
   if (params["activate"] as? Bool) == true {
-    let previous = frontmostApp()
-    app.activate()
-    usleep(250_000)
-    defer {
-      if let prev = previous, prev.processIdentifier != pid {
-        usleep(150_000)
-        prev.activate()
-      }
-    }
-    return try injectKey(code: code, flags: flags, pid: pid, combo: combo)
+    // 走 withActivation，和 HID 路径同一套微激活：它先打「这是 agent 要的前台」的标记——
+    // 没有这个标记，托管中的应用刚被激活就会被毫秒级守卫在 3–7ms 内还回去（原来的通知路径
+    // 也会在半秒内还回），随后投进去的快捷键落在一个后台应用上，文档级命令空按；
+    // 并且它轮询到真的激活为止，而不是固定睡 250ms（DESIGN 第 13 条：固定 sleep 是竞态）。
+    return try withActivation(pid) { try injectKey(code: code, flags: flags, pid: pid, combo: combo) }
   }
   // The menu route is a TRANSLATION, not a delivery detail: pressing the item
   // dispatches the app's command, while the keystroke would have gone to whatever
   // the app has focused. Usually the same thing; when it is not, the caller has to
   // be able to see it — hence the item's own path in the result, and `menu:false`
   // for callers who mean the keystroke and nothing else.
+  let frontBefore = frontmostApp()  // 动作层前台守卫的基线（同 cmdDo）
   if flags.contains(.maskCommand), keyName.count == 1, (params["menu"] as? Bool) != false,
     let item = findMenuItem(pid: pid, char: keyName, flags: flags)
   {
     // works for app-level commands (New, Quit); document-level ones need activate:true
     if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
       let path = menuItemPath(item)
-      return [
+      var out: [String: Any] = [
         "pressed": combo, "method": "menu_item", "menuItem": path,
         "note": "\(combo) was delivered by pressing the menu item \"\(path)\", not as a "
           + "keystroke. An app whose menu command differs from what the key does in the focused "
           + "control will behave differently — pass menu:false to inject the key itself, or "
           + "activate:true for document-level commands.",
       ]
+      // 菜单翻译与 desktop_do 的 AXPress 是同一个动作、同一扇门，守卫同源。
+      // findMenuItem 只在菜单栏里找，角色必然是 AXMenuItem，无须再读。
+      if let focus = observePostActionFocus(el: item, pid: pid, before: frontBefore, role: "AXMenuItem") {
+        for (k, v) in focus { out[k] = v }
+      }
+      return out
     }
   }
   return try injectKey(code: code, flags: flags, pid: pid, combo: combo)
@@ -3814,6 +3866,9 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   guard let url = appURL else {
     throw HelperError("application \"\(name)\" not found; pass a bundle id or exact app name")
   }
+  // open 层前台守卫的基线（动作前取）。open 路径实测清白（activates:false 三次实验零翻转），
+  // 这里只报不还——见 observeOpenForeground 注释。
+  let frontBefore = frontmostApp()
   let cfg = NSWorkspace.OpenConfiguration()
   cfg.activates = (params["activate"] as? Bool) ?? false
   // 新拉起来的应用如果被要求上前台，同样是我们要的，不是它自作主张
@@ -3836,7 +3891,10 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   // nothing about it and every further command is refused by the same gate.
   try guardAppConsent(app.processIdentifier)
   // remember that this window is ours, not the user's — see agentOpenedPids
-  agentOpenedPids.insert(app.processIdentifier)
+  // （主线程读它、也在信箱和面板里改它，写就一并归到主线程）
+  onMain { _ = agentOpenedPids.insert(app.processIdentifier); shared.publish() }
+  // 后台拉起的应用，启动期的自激活由毫秒级守卫还回（Electron 必定自激活，原生看应用）
+  if !cfg.activates { frontGuard.protect(app.processIdentifier, seconds: FOCUS_OPEN_GUARD_S) }
   noteAction(pid: app.processIdentifier)
   return ["app": appInfo(app), "alreadyRunning": false]
 }
@@ -4152,10 +4210,97 @@ func scriptCapabilities(_ app: NSRunningApplication) -> [String: Any] {
   return out
 }
 
+/// Automation（Apple Events）授权现在是什么状态——**不弹面板地**问。
+///
+/// 实测（2026-09-03，NO-FOREGROUND-ROUTES 实验六）：对一个还没授权的应用发第一条
+/// Apple Event，系统在用户屏幕正中弹 TCC 面板，面板**抢前台并一直挡着**，osascript
+/// 阻塞到面板被回答或请求进程被杀。「绝不抢前台」在这里只能靠先问：
+/// AEDeterminePermissionToAutomateTarget(askUserIfNeeded: false) 只查不弹——
+/// noErr 已授权；-1744（errAEEventWouldRequireUserConsent）还没问过，发了就会弹；
+/// -1743（errAEEventNotPermitted）发了会直接失败、不再弹：用户拒过，或者宿主在沙盒里
+/// 没有 Apple Events 的 entitlement（子进程继承沙盒，两种在这个返回值上分不开，
+/// 靠 APP_SANDBOX_CONTAINER_ID 区分说法）。
+/// 查的是本进程对目标应用的授权；TCC 记在 responsible process（宿主）头上，
+/// osascript 子进程同样算到它，面板和设置里写的也是它的名字（见 responsibleHostName）。
+/// 这个 API 10.14 起才有；更老的系统或符号缺失时返回 .unavailable，行为退回「直接发」。
+enum AutomationPermission: String {
+  case granted, undetermined, denied
+  case notRunning = "not_running"
+  case unavailable, unknown
+}
+
+func automationPermission(pid: pid_t) -> (state: AutomationPermission, status: OSStatus) {
+  guard #available(macOS 10.14, *) else { return (.unavailable, 0) }
+  let target = NSAppleEventDescriptor(processIdentifier: pid)
+  guard let desc = target.aeDesc else { return (.unavailable, -1) }
+  let wild = AEEventClass(typeWildCard)
+  let status = AEDeterminePermissionToAutomateTarget(desc, wild, AEEventID(wild), false)
+  switch status {
+  case noErr: return (.granted, status)
+  case OSStatus(errAEEventWouldRequireUserConsent): return (.undetermined, status)
+  case OSStatus(errAEEventNotPermitted): return (.denied, status)
+  case OSStatus(procNotFound): return (.notRunning, status)
+  default: return (.unknown, status)
+  }
+}
+
+/// TCC 把 Apple Events 的授权记在 **responsible process** 上——终端里跑的 agent 是那个
+/// 终端，桌面应用里跑的是那个应用；axd 自己从不出现在设置里。名字必须运行时查：
+/// 这个项目装到谁的机器上、宿主是什么，事先不知道。先问 libquarantine 的
+/// responsibility_get_pid_responsible_for_pid（TCC 用的就是它；私有符号，缺了就退回
+/// 沿父进程链找第一个有 bundle 的应用），都问不到就说「宿主应用」。
+func responsibleHostName() -> String {
+  typealias RespFn = @convention(c) (pid_t) -> pid_t
+  var candidates: [pid_t] = []
+  if let sym = dlsym(dlopen(nil, RTLD_LAZY), "responsibility_get_pid_responsible_for_pid") {
+    let fn = unsafeBitCast(sym, to: RespFn.self)
+    let r = fn(getpid())
+    if r > 0, r != getpid() { candidates.append(r) }
+  }
+  var cur: pid_t = getpid()
+  for _ in 0..<8 {
+    guard let pp = parentPid(cur) else { break }
+    candidates.append(pp)
+    cur = pp
+  }
+  for pid in candidates {
+    if let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier != nil,
+      let n = app.localizedName, !n.isEmpty
+    {
+      return n
+    }
+  }
+  return "the app hosting this agent"
+}
+
 func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
   let app = try resolveApp(params)
   let op = (params["op"] as? String) ?? "run"
-  if op == "capabilities" { return scriptCapabilities(app) }
+  if op == "capabilities" {
+    currentCommand = "read"  // 只读应用包里的字典，不是动作：过同意闸，不过托管/删除闸
+    noteAction(pid: app.processIdentifier)
+    try enforceBoundaries(pid: app.processIdentifier)
+    var caps = scriptCapabilities(app)
+    // 有字典还不够：还得知道发过去会不会弹面板。查是免费的，弹是抢前台。
+    if (caps["scriptable"] as? Bool) == true {
+      let perm = automationPermission(pid: app.processIdentifier)
+      caps["automation"] = perm.state.rawValue
+      caps["automationHost"] = responsibleHostName()
+      if perm.state == .unavailable || perm.state == .unknown {
+        caps["automationNote"] =
+          "consent could not be checked without prompting (AE status \(perm.status)); "
+          + "run may raise the system's Automation panel"
+      }
+    }
+    return caps
+  }
+  if op == "shortcuts" { return try cmdShortcuts(params) }
+  if op == "shortcut_run" {
+    // 换成它自己的命令名再走一遍：确认闸按 currentCommand 认操作，"script" 不在
+    // 它的表里，而 shortcut_run 在。
+    currentCommand = "shortcut_run"
+    return try cmdShortcutRun(params)
+  }
   guard op == "run" else {
     throw HelperError("unknown op \"\(op)\" for script; use run | capabilities")
   }
@@ -4204,6 +4349,53 @@ func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
   currentCommand = destructive.contains(where: { lowered.contains($0) }) ? "quit" : "click"
   noteAction(pid: app.processIdentifier)
   try enforceBoundaries(pid: app.processIdentifier)
+
+  // 发之前先查 Automation 授权（见 automationPermission）。还没问过的应用，第一条
+  // Apple Event 会在用户屏幕正中弹出抢前台的 TCC 面板并一直挡着——只有 agent 显式带
+  // allow_prompt:true 才允许触发；否则结构化拒绝，把授权路径说清楚。
+  let allowPrompt = (params["allow_prompt"] as? Bool) == true
+  let perm = automationPermission(pid: app.processIdentifier)
+  let hostName = responsibleHostName()
+  let settingsPath =
+    "System Settings > Privacy & Security > Automation > \(hostName) > \(name)"
+  let sandboxed = ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+  var promptNote: String? = nil
+  switch perm.state {
+  case .granted, .notRunning:
+    break
+  case .unavailable, .unknown:
+    // 查不了（老系统、符号缺失、意外状态码）就照旧发，但把「可能会弹面板」说出来，
+    // 而不是假装查过。
+    promptNote =
+      "Automation consent could not be checked beforehand (\(perm.state.rawValue), AE status "
+      + "\(perm.status)); if \(hostName) had not been granted access to \(name) yet, the "
+      + "system's Automation panel may have appeared and taken the foreground"
+  case .denied:
+    throw HelperError(
+      "automation_denied: \(hostName) is not allowed to send Apple Events to \(name) "
+        + "(AE status \(perm.status)). "
+        + (sandboxed
+          ? "\(hostName) runs sandboxed and its sandbox does not allow Apple Events to \(name), "
+            + "so no prompt will ever appear and no setting can enable it. "
+          : "The user answered the Automation prompt with Don't Allow, and the system will not "
+            + "ask again on its own. Ask the user to enable it under \(settingsPath), or to run "
+            + "`tccutil reset AppleEvents` for a fresh prompt. ")
+        + "Until then, drive \(name) through desktop_query / desktop_do instead.")
+  case .undetermined:
+    guard allowPrompt else {
+      throw HelperError(
+        "automation_consent_needed: the user has not yet decided whether \(hostName) may "
+          + "automate \(name), so the first Apple Event would pop the system's Automation "
+          + "panel in the middle of the screen — it TAKES THE FOREGROUND and stays on top "
+          + "until answered (measured; see docs/NO-FOREGROUND-ROUTES.md, experiment 6). "
+          + "Not sent. Either tell the user first and call again with allow_prompt:true so "
+          + "they can answer the panel, ask them to pre-approve it under \(settingsPath), "
+          + "or drive \(name) through desktop_query / desktop_do instead.")
+    }
+    promptNote =
+      "the user had not yet decided on Automation for \(name); this call was allowed to "
+      + "raise the system panel (allow_prompt:true), which takes the foreground until answered"
+  }
 
   // Run through osascript rather than in-process OSAKit for one reason: a script
   // that hangs (a modal dialog, a busy app) must be abandonable, and only a
@@ -4397,15 +4589,695 @@ func secondsSinceUserInput() -> Double {
 }
 
 /// agent 自己要的激活：在这个时间窗口内到达的前台变更不算"应用自作主张"。
+/// 守卫线程也读它，所以加锁（守卫不在 main 上跑，见 FrontGuard）。
 var agentActivationUntil: [pid_t: Date] = [:]
+let agentActivationLock = NSLock()
 
 func noteAgentActivation(_ pid: pid_t, seconds: Double = 2.0) {
+  agentActivationLock.lock(); defer { agentActivationLock.unlock() }
   agentActivationUntil[pid] = Date().addingTimeInterval(seconds)
 }
 
 func agentAskedForFront(_ pid: pid_t) -> Bool {
+  agentActivationLock.lock(); defer { agentActivationLock.unlock() }
   guard let until = agentActivationUntil[pid] else { return false }
   return Date() < until
+}
+
+// MARK: - 毫秒级前台守卫（FrontGuard）
+//
+// 「被操作的应用自己上前台」从外部**预防不了**（2026-09-03 实测：对别的进程调
+// TransformProcessType 返回 -600；SkyLight 的 SLSSetPreventsActivation /
+// SLSSetAvoidsActivation / SLSSetDeferActivation 对目标窗口全部返回 0 却毫无作用；
+// Electron 无视 `open -g` 与隐藏启动，1 秒内必定自激活）。能做的只有还回去——
+// 而还回去的代价完全取决于**多快**。
+//
+// 原来的两条还回路径都慢：托管层靠 NSWorkspace 通知（经 main 派发）+ activate()，
+// 动作层靠 25ms 轮询 + 500ms「等它稳定」，实测落地 +0.53s。那半秒里用户的按键会落进
+// 被操作的应用，全屏 Space 的用户还会被整个切走（实测：Obsidian 激活后 +280ms 触发
+// Space 29→1 的切换）。
+//
+// 这里换成：一根独立线程每 1ms 直接问 WindowServer 谁在前台（SLPSGetFrontProcess，
+// 不经 NSWorkspace 也不经 main），一翻转就用 SLPSSetFrontProcessWithOptions 把用户
+// 原来的应用设回去。实测（本机 14.5，1ms 轮询）：翻转到还回 **3–7ms**，全屏 Space
+// 不再被切走，Claude 的焦点窗口原样保留；SLPS 和 NSRunningApplication.activate 两种
+// 还法在这个粒度下都是个位数毫秒——慢的从来不是「还」，是「发现」。
+//
+// 四道边界与托管层同源，缺一不可：
+//   1. 只守「被保护」的 pid：托管中且 agent 模式的应用、agent 刚拉起（activate:false）
+//      的应用的启动期、以及动作层观察窗内的目标。别的应用上前台一律不管。
+//   2. agent 自己要的激活不还（agentAskedForFront）。
+//   3. 用户刚有**硬件**输入不还：读的是 HID 系统状态（.hidSystemState），agent 自己的
+//      CGEventPostToPid / 事件记录投递不刷新它——所以 agent 一直在打字也不会把守卫
+//      关掉；而用户 Cmd-Tab / 点击到那个应用是 HID 事件，守卫因此让路。
+//   4. 短时间内还回超过上限就停手并记下来（10 秒 5 次；那边一次还回闪半秒，这边闪
+//      5ms，拉锯的代价不同，但一个 10 秒抢 5 次的应用多半在等人回答什么）。
+//
+// 还回的目标是「用户最后待着的、不受保护的应用」，由守卫自己在同一根线程上跟踪；
+// 找不到（已退出 / 本身受保护）就不动手。
+struct SkyLightFront {
+  typealias GetFrontFn = @convention(c) (UnsafeMutableRawPointer) -> OSStatus
+  typealias SetFrontFn = @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> OSStatus
+  typealias PsnPidFn = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<pid_t>) -> OSStatus
+  typealias PidPsnFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> OSStatus
+  let getFront: GetFrontFn
+  let setFront: SetFrontFn
+  let psnToPid: PsnPidFn
+  let pidToPsn: PidPsnFn
+  /// kCPSUserGenerated：让 WindowServer 把这次设置当成用户发起的，别的应用随后的
+  /// 「合作式激活」请求不会压过它。
+  static let userGenerated: UInt32 = 0x200
+
+  /// 这四个符号全是私有或已弃用的（SkyLight 的两个没有公开头文件；GetProcessPID /
+  /// GetProcessForPID 是 Carbon 遗留，随时可能从新版 macOS 里消失）。任何一个解析不到，
+  /// `shared` 就是 nil、守卫报 unavailable，托管层退回通知路径——不猜、不崩。
+  /// 缺的是哪一个写进 `unavailableReason`，status 里能看见。
+  static var unavailableReason: String? = nil
+  static let shared: SkyLightFront? = {
+    guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else {
+      unavailableReason = "SkyLight.framework could not be loaded on this macOS"
+      return nil
+    }
+    let selfHandle = dlopen(nil, RTLD_LAZY)
+    var missing: [String] = []
+    let gf = dlsym(h, "SLPSGetFrontProcess"); if gf == nil { missing.append("SLPSGetFrontProcess") }
+    let sf = dlsym(h, "SLPSSetFrontProcessWithOptions"); if sf == nil { missing.append("SLPSSetFrontProcessWithOptions") }
+    let pp = dlsym(selfHandle, "GetProcessPID"); if pp == nil { missing.append("GetProcessPID") }
+    let pf = dlsym(selfHandle, "GetProcessForPID"); if pf == nil { missing.append("GetProcessForPID") }
+    guard let gf, let sf, let pp, let pf else {
+      unavailableReason = "private symbol(s) not found on this macOS: \(missing.joined(separator: ", "))"
+      return nil
+    }
+    return SkyLightFront(
+      getFront: unsafeBitCast(gf, to: GetFrontFn.self),
+      setFront: unsafeBitCast(sf, to: SetFrontFn.self),
+      psnToPid: unsafeBitCast(pp, to: PsnPidFn.self),
+      pidToPsn: unsafeBitCast(pf, to: PidPsnFn.self))
+  }()
+
+  func frontPid() -> pid_t {
+    var psn: (UInt32, UInt32) = (0, 0)
+    let e = withUnsafeMutableBytes(of: &psn) { getFront($0.baseAddress!) }
+    guard e == 0 else { return -1 }
+    var pid: pid_t = 0
+    let e2 = withUnsafeMutableBytes(of: &psn) { psnToPid($0.baseAddress!, &pid) }
+    return e2 == 0 ? pid : -1
+  }
+
+  func bringToFront(_ pid: pid_t) -> Bool {
+    var psn: (UInt32, UInt32) = (0, 0)
+    guard withUnsafeMutableBytes(of: &psn, { pidToPsn(pid, $0.baseAddress!) }) == 0 else { return false }
+    return withUnsafeMutableBytes(of: &psn) { setFront($0.baseAddress!, 0, Self.userGenerated) } == 0
+  }
+}
+
+/// 硬件输入距今多久。与 secondsSinceUserInput 的区别：这个只数 HID 路径（真键鼠、
+/// cghidEventTap 投递），agent 自己的 postToPid / 事件记录不算——所以它能回答
+/// "是不是人刚动了"，而不只是"有没有人在动"。
+func secondsSinceHardwareInput() -> Double {
+  let anyEvent = CGEventType(rawValue: ~0) ?? .null
+  return CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyEvent)
+}
+
+let FRONT_GUARD_POLL_US: useconds_t = 1_000
+/// 用户硬件输入在这之内就不还：Cmd-Tab / 点击到那个应用都是他自己切的。与托管层的
+/// 1.2s 同一个数：应用响应用户操作而激活可能晚半秒以上（fixture 的 Steal Front 就是
+/// +0.5s），0.5s 会把用户自己引发的切换判成应用自作主张。
+let FRONT_GUARD_USER_INPUT_S = 1.2
+/// 短时间内的还回上限；超过就停手上报。看的是**爆发**而不是每分钟：Notes 的两段式激活
+/// 是 1 秒内 2 次、Electron 启动 1 次，都正常；10 秒内 5 次以上只有「对话框循环」这类
+/// 情形——那时应用多半在等人回答，继续还回帮不上忙。
+let FRONT_GUARD_MAX_RESTORES = 5
+let FRONT_GUARD_BURST_WINDOW_S = 10.0
+/// 一次还回最多等它落地多久。实测 3–7ms；50ms 之外就认作没还上。
+let FRONT_GUARD_VERIFY_MS = 50
+
+// MARK: - 按键扣住—重放（HeldKeys）
+//
+// 守卫把应用自抢的前台在几毫秒内还回，但那几毫秒里用户敲的键已经按「当时谁在前台」
+// 路由——落进被托管的应用，或者被托管 tap 吞掉。两种都是丢：那几个键本来是给他自己
+// 正在用的应用的。这里把它们扣住，等前台还回落地后重放到 HID 流。
+//
+// 只扣「守卫正要还回」的那种情况：守卫在过完四道边界、决定动手的那一刻发布
+// beginRestore，还回落地后 endRestore 重放。用户自己 Cmd-Tab 切过去的（边界 3 放行）
+// 守卫不发布，按键走原来的吞掉—提示路径；那是围栏本来的行为。逃生快捷键在 tap 回调
+// 里先于扣住判断放行，永远不扣。
+//
+// 重放事件带 eventSourceUserData 魔数：tap 见到魔数直接放行，第三方 tap 也看得到
+// （原型 listen.swift 读到 userData=0x41474E54，front=用户的应用）。重放投到
+// **session** tap 而不是原型用的 HID tap：实测（hidprobe，2026-09-03）投 HID 会刷新
+// 守卫边界 3 读的 .hidSystemState 时钟，投 session 只刷新 combinedSessionState——
+// 用 HID 投时，fixture 紧接着的第二次 activate 被守卫判成「硬件输入 0.08s 前——不跟
+// 用户抢」而留在了前台；换 session 投后同一场景两次都还回。路由不受影响：session
+// 级事件照样送到此刻的前台应用（用带注解的 session tap 读 eventTargetUnixProcessID
+// 验过，落到用户的应用）。
+//
+// 有界：扣住超过 HELD_KEY_MAX_HOLD_S 没等到还回就丢弃并计数（tap 下一次见到键、或
+// 守卫下一次开始/放弃时清）；一次最多扣 HELD_KEY_MAX_COUNT 个，多的丢弃计数。用户的键
+// 不能被无限期攥着。
+//
+// 覆盖不到的缝：守卫每 1ms 轮询，翻转发生到 beginRestore 之间的键仍按旧路由走。
+// 原型里人为把还回延到 300ms 才注入到键；真实窗口 3–7ms，这条是保险不是主力。
+//
+// 线程：tap 线程和守卫线程各自只经这个对象的锁访问，不碰 AppKit、不碰 locks 字典；
+// main 只读计数给 status。
+//
+// 没有毫秒级守卫（SkyLight 私有符号缺失，frontGuard.available=false）时，beginRestore
+// 永远不会被调用，offer 一律返回 false——tap 退回原来的纯吞掉行为，不需要另开开关。
+let HELD_KEY_MAGIC: Int64 = 0x41474E54  // "AGNT"
+let HELD_KEY_MAX_HOLD_S = 0.5
+let HELD_KEY_MAX_COUNT = 64
+
+final class HeldKeys {
+  private let lock = NSLock()
+  /// 扣住上限。默认取常量；测试钩子可以调小，好在不把用户切走 Space 的前提下验「超时丢弃」
+  /// （真把还回拖到 500ms 以上会切走全屏用户的 Space，之后的翻转守卫按边界三放行，验不到）。
+  var maxHoldS: Double = HELD_KEY_MAX_HOLD_S
+  private var holdingPid: pid_t = -1
+  private var holdingSince = Date.distantPast
+  private var held: [CGEvent] = []
+  private var heldCount: [pid_t: Int] = [:]
+  private var replayedCount: [pid_t: Int] = [:]
+  private var droppedCount: [pid_t: Int] = [:]
+
+  /// 守卫线程：决定还回 pid 的那一刻。重复调用（还回没落地、下一拍重试）不重置起点，
+  /// 超时是从第一次算的。
+  func beginRestore(_ pid: pid_t) {
+    lock.lock(); defer { lock.unlock() }
+    if holdingPid == pid { return }
+    if holdingPid != -1 { dropLocked() }  // 换了对象：上一个的扣住已经没意义
+    holdingPid = pid
+    holdingSince = Date()
+  }
+
+  /// 守卫线程：还回落地 → 重放；没还上且不再重试 → 丢弃计数。
+  /// 返回重放/丢弃的个数，写进守卫的事件记录。
+  @discardableResult
+  func endRestore(_ pid: pid_t, restored: Bool) -> (replayed: Int, dropped: Int) {
+    lock.lock()
+    guard holdingPid == pid else { lock.unlock(); return (0, 0) }
+    // 落地太晚也不重放：半秒前的键现在才送到，用户多半已经重打过一遍。
+    let restored = restored && Date().timeIntervalSince(holdingSince) <= maxHoldS
+    holdingPid = -1
+    // 原型里 `let replay = held`（-O）拿到的是空数组，`Array(held)` 才对；那里 held 是
+    // main.swift 顶层脚本变量、由 @convention(c) 回调和另一根线程共用，没有查到是
+    // 优化器的哪条假设让它把跨线程写丢了。这里 held 是类的私有属性、两端都只经方法
+    // 和同一把锁访问，并且仍显式复制——用真实 helper 验过 heldKeys == replayedKeys。
+    let batch = Array(held)
+    held.removeAll()
+    if !restored { droppedCount[pid, default: 0] += batch.count }
+    lock.unlock()
+    guard restored else { return (0, batch.count) }
+    for e in batch {
+      e.setIntegerValueField(.eventSourceUserData, value: HELD_KEY_MAGIC)
+      e.post(tap: .cgSessionEventTap)
+    }
+    lock.lock()
+    replayedCount[pid, default: 0] += batch.count
+    lock.unlock()
+    return (batch.count, 0)
+  }
+
+  /// 守卫线程：看见 pid 在前台却不还（边界放行、拉锯停手、没有还回目标）。不在扣的
+  /// pid 上调用是空操作。
+  func abandon(_ pid: pid_t) {
+    lock.lock(); defer { lock.unlock() }
+    guard holdingPid == pid else { return }
+    dropLocked()
+  }
+
+  /// tap 线程：正在扣住就收下（复制一份），返回 true 让回调吞掉原事件。
+  func offer(_ event: CGEvent) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    guard holdingPid != -1 else { return false }
+    if Date().timeIntervalSince(holdingSince) > maxHoldS {
+      dropLocked()  // 守卫没在期限内还回：不再攥着，之前扣的作废
+      return false
+    }
+    guard held.count < HELD_KEY_MAX_COUNT, let copy = event.copy() else {
+      droppedCount[holdingPid, default: 0] += 1
+      return true  // 仍然吞掉：前台此刻是被托管的应用，放过去就落进它
+    }
+    held.append(copy)
+    heldCount[holdingPid, default: 0] += 1
+    return true
+  }
+
+  func counts(pid: pid_t) -> (held: Int, replayed: Int, dropped: Int) {
+    lock.lock(); defer { lock.unlock() }
+    return (heldCount[pid] ?? 0, replayedCount[pid] ?? 0, droppedCount[pid] ?? 0)
+  }
+
+  private func dropLocked() {
+    droppedCount[holdingPid, default: 0] += held.count
+    held.removeAll()
+    holdingPid = -1
+  }
+}
+
+let heldKeys = HeldKeys()
+
+final class FrontGuard {
+  struct Event {
+    let pid: pid_t
+    let at: Date
+    let restored: Bool
+    let restoreMs: Double  // 从翻转被发现到前台回到用户应用
+    let note: String
+  }
+  /// 线程模型：`protect/unprotect/isProtected/events/stats/recentNotes` 从 main 或 stdin
+  /// 线程来，`loop()` 在守卫线程上——所有可变状态只在 `lock` 下碰，且持锁期间不做任何
+  /// IPC（WindowServer 查询、AX、NSRunningApplication 都在锁外），锁的持有时间是微秒级，
+  /// 不会把 1ms 的轮询拖慢。`available` 只在 start() 里写一次（线程起来之前），之后只读。
+  private let lock = NSLock()
+  private var protected: [pid_t: Date?] = [:]  // nil = 直到显式解除
+  private var restoreTimes: [pid_t: [Date]] = [:]
+  private var stopped: Set<pid_t> = []
+  /// 每个 pid 累计还回次数，独立于 `events` 的滚动上限：events 只留最近 200 条，
+  /// 靠过滤它计数会在长托管里悄悄变小。
+  private var restoreCounts: [pid_t: Int] = [:]
+  /// 最近的事件，滚动保留 200 条（每次翻转最多产生一条，正常托管一小时也到不了；
+  /// 到了也只是丢最旧的，不会无界增长）。
+  private var events: [Event] = []
+  private var thread: Thread?
+  private(set) var available = false
+  /// 不可用时缺的是什么，给 status 用；可用时为 nil。
+  private(set) var unavailableReason: String? = nil
+  /// 用户最后待着的不受保护的应用。守卫线程自己维护，不问 NSWorkspace。
+  private var lastUserFront: pid_t = -1
+  /// 测试钩子：决定还回之后先等这么久再动手。真实窗口只有 3–7ms，从外面没法把
+  /// 「用户的键」塞进去；把窗口人为拉长，扣住—重放才测得到。只经 test_guard_delay 设置。
+  var testRestoreDelayMs = 0
+
+  func start() {
+    guard thread == nil else { return }
+    guard let sky = SkyLightFront.shared else {
+      unavailableReason = SkyLightFront.unavailableReason ?? "SkyLight symbols unavailable"
+      return
+    }
+    // 符号在不等于能用：没有窗口服务器会话（SSH 登录、登录窗之前）时 SLPSGetFrontProcess
+    // 会返回错误。起线程前问一次，答不上来就整个不启用——每 1ms 轮询一个永远失败的调用
+    // 只是白烧 CPU，而且守卫「以为」自己在管。
+    guard sky.frontPid() != -1 else {
+      unavailableReason = "SLPSGetFrontProcess returned no front process (no window server session for this helper?)"
+      return
+    }
+    available = true
+    let t = Thread { [weak self] in self?.loop() }
+    t.name = "agent-on-mac.frontguard"
+    t.qualityOfService = .userInteractive
+    thread = t
+    t.start()
+  }
+
+  /// 把 pid 纳入保护。`seconds` 为 nil 表示直到 unprotect；给了时长就到点自动失效
+  ///（启动期、动作观察窗用后者）。已有无限期保护的不会被限时保护缩短。
+  func protect(_ pid: pid_t, seconds: Double? = nil) {
+    lock.lock(); defer { lock.unlock() }
+    let now = Date()
+    // 限时条目只在那个 pid 上前台时才会被顺手清掉（protectedNow）；从没上过前台的会留着。
+    // 每个菜单动作、每次 open 都加一条，长会话里无界——超过一小把就扫掉过期的。
+    if protected.count > 32 {
+      protected = protected.filter { $0.value == nil || $0.value! > now }
+    }
+    let until = seconds.map { now.addingTimeInterval($0) }
+    if let existing = protected[pid], existing == nil { return }  // 无限期优先
+    if let until, let existing = protected[pid], let e = existing, e > until { return }
+    // 新一段保护从零开始数：上一段（比如十分钟前一次菜单动作的观察窗）里触到的拉锯
+    // 上限不该让这一段一上来就是「已停手」——原来 stopped/restoreTimes 只在 unprotect
+    // 里清，而限时保护到期时不经过 unprotect，同一个 pid 再被保护就永远停着。
+    if protected[pid] == nil { forgetEpisode(pid) }
+    protected[pid] = until
+  }
+
+  func unprotect(_ pid: pid_t) {
+    heldKeys.abandon(pid)  // 不再守它，也就没有「还回之后」可等
+    lock.lock(); defer { lock.unlock() }
+    protected.removeValue(forKey: pid)
+    forgetEpisode(pid)
+  }
+
+  /// 一段保护结束（显式解除、限时到期、或新一段开始）时清掉它的计数。持锁调用。
+  private func forgetEpisode(_ pid: pid_t) {
+    stopped.remove(pid)
+    restoreTimes.removeValue(forKey: pid)
+    restoreCounts.removeValue(forKey: pid)
+  }
+
+  func isProtected(_ pid: pid_t) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return protectedNow(pid)
+  }
+
+  /// 持锁调用。限时保护到期就地清掉，连同这一段的计数。
+  private func protectedNow(_ pid: pid_t) -> Bool {
+    guard let entry = protected[pid] else { return false }
+    guard let until = entry else { return true }
+    if Date() < until { return true }
+    protected.removeValue(forKey: pid)
+    forgetEpisode(pid)
+    return false
+  }
+
+  func events(pid: pid_t, since: Date) -> [Event] {
+    lock.lock(); defer { lock.unlock() }
+    return events.filter { $0.pid == pid && $0.at >= since }
+  }
+
+  func stats(pid: pid_t) -> (restores: Int, stopped: Bool) {
+    lock.lock(); defer { lock.unlock() }
+    return (restoreCounts[pid] ?? 0, stopped.contains(pid))
+  }
+
+  /// 最近几条记录的可读形式，给 status 用：「它抢了、我们怎么处理的」要能被看见。
+  func recentNotes(pid: pid_t, limit: Int = 5) -> [String] {
+    lock.lock(); defer { lock.unlock() }
+    return events.filter { $0.pid == pid }.suffix(limit).map { $0.note }
+  }
+
+  private func record(_ e: Event) {
+    lock.lock(); defer { lock.unlock() }
+    if e.restored { restoreCounts[e.pid, default: 0] += 1 }
+    events.append(e)
+    if events.count > 200 { events.removeFirst(events.count - 200) }
+  }
+
+  private func loop() {
+    guard let sky = SkyLightFront.shared else { return }
+    var last = sky.frontPid()
+    lock.lock()
+    if last != -1, !protectedNow(last) { lastUserFront = last }
+    lock.unlock()
+    while true {
+      usleep(FRONT_GUARD_POLL_US)
+      let f = sky.frontPid()
+      guard f != last else { continue }
+      let seen = Date()
+      lock.lock()
+      let protectedPid = protectedNow(f)
+      if !protectedPid {
+        if f != -1 { lastUserFront = f }
+        lock.unlock()
+        last = f
+        continue
+      }
+      let target = lastUserFront
+      let alreadyStopped = stopped.contains(f)
+      lock.unlock()
+
+      // 边界 2：agent 自己要的
+      if agentAskedForFront(f) { heldKeys.abandon(f); last = f; continue }
+      // 边界 3：人刚动了硬件
+      let hid = secondsSinceHardwareInput()
+      if hid < FRONT_GUARD_USER_INPUT_S {
+        // 上一拍还回没落地、这一拍因为硬件输入放行：扣住的键作废（它们本身就是 HID
+        // 事件，会把这个时钟顶到 0——所以重试只可能在没人敲键时继续）。
+        heldKeys.abandon(f)
+        record(Event(pid: f, at: seen, restored: false, restoreMs: 0,
+          note: String(format: "took the foreground; hardware input %.2fs ago — left it (not fighting the user)", hid)))
+        last = f; continue
+      }
+      // 边界 4：拉锯上限
+      if alreadyStopped { heldKeys.abandon(f); last = f; continue }
+      lock.lock()
+      var times = (restoreTimes[f] ?? []).filter { seen.timeIntervalSince($0) < FRONT_GUARD_BURST_WINDOW_S }
+      let overLimit = times.count >= FRONT_GUARD_MAX_RESTORES
+      if overLimit { stopped.insert(f) } else { times.append(seen) }
+      restoreTimes[f] = times
+      lock.unlock()
+      if overLimit {
+        heldKeys.abandon(f)
+        record(Event(pid: f, at: seen, restored: false, restoreMs: 0,
+          note: "took the foreground \(FRONT_GUARD_MAX_RESTORES) times within \(Int(FRONT_GUARD_BURST_WINDOW_S))s — guard stopped for this app"))
+        last = f; continue
+      }
+      // 还回目标要活着、不受保护、不是它自己。processIsGone 从这根线程调是安全的：
+      // 它只做 kill(pid,0)，errno 是线程局部的，不碰 NSWorkspace 那份进程表。
+      guard target != -1, target != f, !isProtected(target), !processIsGone(target) else {
+        heldKeys.abandon(f)
+        record(Event(pid: f, at: seen, restored: false, restoreMs: 0,
+          note: "took the foreground; no user app to give it back to"))
+        last = f; continue
+      }
+      // 决定还回了：从这一刻起 tap 把用户的键扣住，落地后重放（见 HeldKeys）。
+      heldKeys.beginRestore(f)
+      if testRestoreDelayMs > 0 { usleep(UInt32(testRestoreDelayMs) * 1000) }
+      // 先走 SkyLight 直设（实测 3–7ms）；半个验证窗内没落地就换 AppKit 的 activate
+      //（同一粒度下实测 2ms）——两条路在 focus 套件里各自失手过一次，没查清是 WindowServer
+      // 的哪条规则拒了谁，所以两条都走。
+      var ok = sky.bringToFront(target)
+      var spins = 0
+      let half = FRONT_GUARD_VERIFY_MS / 2
+      while ok && sky.frontPid() == f && spins < half { usleep(1_000); spins += 1 }
+      var via = "SkyLight"
+      // NSRunningApplication 从守卫线程用：Apple 文档写明它的属性读取是线程安全的，
+      // activate 从这根线程调实测 2.2ms 落地（docs/NO-FOREGROUND-ROUTES.md 实验四）。
+      // 启停密集时它会对活着的进程返回 nil（见 processIsGone），那时只是少了这条后备。
+      if sky.frontPid() == f, let back = NSRunningApplication(processIdentifier: target) {
+        via = "AppKit"
+        back.activate()  // .activateIgnoringOtherApps 在 macOS 14 上已无效（编译器明说），不带
+        ok = true
+        while sky.frontPid() == f && spins < FRONT_GUARD_VERIFY_MS { usleep(1_000); spins += 1 }
+      }
+      let now = sky.frontPid()
+      let restored = ok && now != f
+      let ms = Date().timeIntervalSince(seen) * 1000
+      // 落地了才重放；没落地就继续扣着等下一拍重试（总时长仍由 HELD_KEY_MAX_HOLD_S 兜底）。
+      let replay = restored ? heldKeys.endRestore(f, restored: true) : (replayed: 0, dropped: 0)
+      let keysNote = replay.replayed > 0 ? "; replayed \(replay.replayed) held key event(s)" : ""
+      record(Event(pid: f, at: seen, restored: restored, restoreMs: ms,
+        note: restored
+          ? String(format: "took the foreground; gave it back to %@ in %.0fms via %@%@", frontAppName(target), ms, via, keysNote)
+          : "took the foreground; restore did not land within \(FRONT_GUARD_VERIFY_MS)ms (will retry on the next tick, bounded by the burst limit)"))
+      // 没还上就把 last 留在目标上：下一拍它仍在前台会再被当作一次翻转重试；
+      // 重试也计入爆发上限，所以有界。
+      last = restored ? now : target
+    }
+  }
+}
+
+let frontGuard = FrontGuard()
+
+// MARK: - 动作层前台守卫（post-action focus guard）
+//
+// 归因（2026-09-02 真机实验，Notes 本尊，前台 45ms 粒度轮询）：desktop_app{open}
+// （activates:false）与菜单栏读取都清白；唯一实测的抢前台路径是「对后台应用触发会建窗口
+// 的 UI 动作」——File > New Note 的 AXPress 把 Notes 顶上前台，三次实测翻转点 0.23s /
+// 0.25-0.35s / 0.51-0.56s。所以挂点在动作之后，不在 open 层拦。
+//
+// 做法与托管层 considerRestoringFocus 同源：**还回去，而不是拦住**——拦要走私有接口去禁止
+// 一个进程上前台，失败模式是用户自己想切也切不过去；还回去最坏是用户看见一次闪动。
+// 四道边界逐条对应托管层那四道：
+//   1. 动作前目标已在前台 → 没有「抢」可言，连观察窗都不开（零成本路径）
+//   2. agent 自己要的前台（agentAskedForFront：activate / 微激活 / 带 activate 的 open）
+//      → 不看、不还、不报
+//   3. 用户刚动过键鼠（secondsSinceUserInput < 1.2s，与托管层同一时钟同一阈值）→
+//      照看照报，但不动手：跟人抢是最糟的结果
+//   4. 还回只做一次：没还上、或还上后它又抢，都停手并如实上报，绝不拉锯
+//
+// 挂点范围（成本红线）：翻转发生在动作后 ~0.3-0.6s，给每个动作都挂观察窗会让 batch 按
+// 步数付钱。所以只有「菜单域目标」（AXMenuItem / AXMenuBarItem——建窗口类动作的实测
+// 来源）付一个有界观察窗，检测到翻转即提前返回；窗口按钮/表格行/文本域等常规目标只多付
+// 一次角色读取（一次 AX IPC，与动作本身同级），观察窗为零。
+
+/// 翻转实测 0.23-0.56s；观察窗 0.8s 留出慢机器/忙前台的余量（0.5s 会漏掉 0.56s 那次实测）。
+let FOCUS_OBSERVE_WINDOW_MS = 800
+let FOCUS_OBSERVE_POLL_US = 25_000
+/// 还回前等目标「在前台连续稳定」这么久再动手。实测（2026-09-02，Notes > New Note）：
+/// 应用的激活序列有**两段**——动作本身激活一次，新窗口出现时（+0.3~0.7s）再激活一次；
+/// 第一次翻转后立刻还回会被第二段覆盖（实测 +0.335s 还回、+0.676s 被抢回）。
+/// 等它抢完、稳定下来再还，一次就粘住。
+let FOCUS_SETTLE_MS = 500
+/// 稳定等待的总上限（自翻转检测起）。一直稳不下来说明应用在与我们拉锯，到点仍还一次
+///（只还一次的承诺不变），并在结果里如实说明。
+let FOCUS_SETTLE_CAP_MS = 1500
+/// 还回验证上限。激活是异步的，验证的是「它不在前台了」，不是「基线在前台」——用户此刻
+/// 自己点了别的应用也算还成功（与托管层 considerRestoringFocus 同一原则）。
+let FOCUS_RESTORE_VERIFY_MS = 600
+/// 还上之后的一次确认观察：它若又抢，停手并上报。
+let FOCUS_REGRAB_WATCH_MS = 300
+/// open 层观察窗：launch 回调返回后应用若要自激活通常立刻发生；更晚的自激活不在此窗内，
+/// 命中时 focusNote 会写明这个边界。
+let FOCUS_OPEN_WINDOW_MS = 600
+/// agent 拉起（activate:false）的应用，启动后这么久之内的自激活都由毫秒级守卫还回。
+/// 启动激活实测在 0.4–1.2s，慢机器、恢复窗口多的应用可能更晚；10s 够宽，且到点自动失效。
+let FOCUS_OPEN_GUARD_S = 10.0
+
+func frontAppName(_ pid: pid_t) -> String {
+  NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)"
+}
+
+/// AX 动作应用后的前台观察。没有可说的就返回 nil——任何字段的出现都对应一次真实观测，
+/// 「安静」本身就是「没抢」的证据。
+///   el     被按的元素（还原守卫要用）
+///   pid    目标应用
+///   before 动作**之前**的前台应用（调用方必须在动作前取——动作后的写入会拖延取点）
+///   role   元素角色，调用方必须在**动作前**读好传入：动作之后应用正忙（开设置窗、建
+///          文档），再对它发 AX IPC 会被阻塞数百毫秒（实测）
+func observePostActionFocus(el: AXUIElement, pid: pid_t, before: NSRunningApplication?, role: String) -> [String: Any]? {
+  // 边界 2：agent 自己要的前台，不算应用自作主张
+  guard !agentAskedForFront(pid) else { return nil }
+  // 挂点范围：只有菜单域目标付观察窗；常规目标零附加延迟
+  guard role == "AXMenuItem" || role == "AXMenuBarItem" else { return nil }
+  // 边界 1：动作前已在前台的应用没有可抢的东西；没有前台可保同样无须看
+  guard let before, before.processIdentifier != pid, !before.isTerminated else { return nil }
+
+  let step = useconds_t(FOCUS_OBSERVE_POLL_US)
+  let t0 = Date()
+
+  // 毫秒级守卫可用时，发现与还回都由它做（3–7ms，见 FrontGuard）；这里只负责把目标纳入
+  // 保护、等一个有界的观察窗，然后把守卫的记录如实带回。两段式激活（Notes：动作一次、
+  // 新窗口再一次）守卫会各还一次，不需要再「等它稳定」——那是给半秒一次的还回准备的。
+  if frontGuard.available {
+    let window = Double(FOCUS_OBSERVE_WINDOW_MS + FOCUS_SETTLE_CAP_MS) / 1000.0
+    frontGuard.protect(pid, seconds: window)
+    let deadline = t0.addingTimeInterval(Double(FOCUS_OBSERVE_WINDOW_MS) / 1000.0)
+    while Date() < deadline {
+      usleep(step)
+      let evs = frontGuard.events(pid: pid, since: t0)
+      if let last = evs.last {
+        // 第二段激活通常在 +0.3~0.7s；再看一小段，把它也记进去
+        usleep(useconds_t(FOCUS_REGRAB_WATCH_MS) * 1000)
+        let all = frontGuard.events(pid: pid, since: t0)
+        let restored = all.allSatisfy { $0.restored }
+        let flipMs = last.at.timeIntervalSince(t0) * 1000
+        return [
+          "tookForeground": true, "focusRestored": restored,
+          "focusNote": String(
+            format: "%.0fms after the action, %@ %@%@", flipMs, frontAppName(pid),
+            all.last!.note, all.count > 1 ? " (\(all.count) grabs, each handled)" : ""),
+        ]
+      }
+    }
+    return nil
+  }
+  let deadline = t0.addingTimeInterval(Double(FOCUS_OBSERVE_WINDOW_MS) / 1000.0)
+  var flipDelayMs = -1
+  while Date() < deadline {
+    usleep(step)
+    if frontPidFast() == pid { flipDelayMs = Int(-t0.timeIntervalSinceNow * 1000); break }
+  }
+  guard flipDelayMs >= 0 else { return nil }  // 窗口内没翻：不加任何字段
+
+  // 等激活序列稳定：目标「连续稳定在前台」FOCUS_SETTLE_MS 才动手。稳定期内它自己退出
+  // 前台（用户点了别的应用、或窗口没能维持）→ 抢夺没有成立，无须还回。
+  // 注意：这段轮询的视图取自 NSWorkspace（frontmostApp），它比 lsappinfo 的 LaunchServices
+  // 前台更早看见激活——两把尺子在应用激活的抖动期会不一致，所以这里以「连续稳定」为准，
+  // 不以单次读数为准。总上限从翻转检测起算（绝对时限），反复抖动不无限顺延。
+  let settleDeadline = t0.addingTimeInterval(
+    Double(FOCUS_OBSERVE_WINDOW_MS + FOCUS_SETTLE_CAP_MS) / 1000.0)
+  var stableSince: Date? = nil
+  var leftOnItsOwn = false
+  while Date() < settleDeadline {
+    usleep(step)
+    if frontPidFast() == pid {
+      if stableSince == nil { stableSince = Date() }
+      if let s = stableSince, -s.timeIntervalSinceNow >= Double(FOCUS_SETTLE_MS) / 1000.0 { break }
+    } else if stableSince != nil {
+      // 曾到手又失去：回到观察态，继续等（可能还有下一段激活）
+      stableSince = nil
+    } else if -t0.timeIntervalSinceNow > Double(FOCUS_SETTLE_MS) / 1000.0 {
+      // 翻转检测后就一直不在前台且已过了本该稳定的时长：它自己退出了，没有抢夺成立
+      leftOnItsOwn = true
+      break
+    }
+  }
+  if leftOnItsOwn {
+    return [
+      "tookForeground": true, "focusRestored": true,
+      "focusNote": String(
+        format: "%@ took the foreground %.0fms after the action but left it on its own "
+          + "before the restore; nothing to give back", frontAppName(pid), Double(flipDelayMs)),
+    ]
+  }
+
+  // 边界 3：用户刚动过键鼠——多半是他自己切的。照实上报，不动手。
+  let sinceInput = secondsSinceUserInput()
+  if sinceInput < 1.2 {
+    return [
+      "tookForeground": true, "focusRestored": false,
+      "focusNote": String(
+        format: "%.0fms after the action, %@ took the foreground; user input %.1fs ago — "
+          + "left it in front (not fighting the user for focus)",
+        Double(flipDelayMs), frontAppName(pid), sinceInput),
+    ]
+  }
+
+  // 边界 4：一次性还回。
+  func giveBackOnce() -> (restored: Bool, note: String) {
+    before.activate(options: [])
+    let vDeadline = Date().addingTimeInterval(Double(FOCUS_RESTORE_VERIFY_MS) / 1000.0)
+    while Date() < vDeadline {
+      usleep(step)
+      if let f = frontmostApp(), f.processIdentifier != pid {
+        // 还上了。再做一次确认观察：它若又抢，停手并上报——拉锯只会让屏幕闪个不停。
+        let rDeadline = Date().addingTimeInterval(Double(FOCUS_REGRAB_WATCH_MS) / 1000.0)
+        while Date() < rDeadline {
+          usleep(step)
+          if frontPidFast() == pid {
+            return (
+              false,
+              "gave foreground back to \(frontAppName(f.processIdentifier)), "
+                + "but it grabbed again — stopping after one restore")
+          }
+        }
+        return (true, "gave foreground back to \(frontAppName(f.processIdentifier))")
+      }
+    }
+    return (
+      false, "restore attempt did not land within \(FOCUS_RESTORE_VERIFY_MS)ms — stopping after one try"
+    )
+  }
+  let r = giveBackOnce()
+  return [
+    "tookForeground": true, "focusRestored": r.restored,
+    "focusNote": String(
+      format: "%.0fms after the action, %@ took the foreground; %@",
+      Double(flipDelayMs), frontAppName(pid), r.note),
+  ]
+}
+
+/// open 层的只读观察：应用在 open 之后自己上了前台，如实报 `tookForeground`，**不还回**。
+/// 还回是动作层的机制——首启动/窗口恢复期把前台抢回来，风险与收益都不成立（实测 open 路径
+/// 清白；这里只是把「应用自己上了前台」这件事如实告诉调用方）。
+func observeOpenForeground(pid: pid_t, before: NSRunningApplication?) -> [String: Any]? {
+  guard !agentAskedForFront(pid) else { return nil }
+  guard before?.processIdentifier != pid else { return nil }
+  let step = useconds_t(FOCUS_OBSERVE_POLL_US)
+  let t0 = Date()
+  let deadline = t0.addingTimeInterval(Double(FOCUS_OPEN_WINDOW_MS) / 1000.0)
+  // 启动期由毫秒级守卫接管（cmdOpen 已把 pid 纳入限时保护）：Electron 应用无视
+  // activates:false，1 秒内必定自激活（实测 Obsidian 0.84–1.15s），原来这里只报不还。
+  // 守卫在这里只报它做了什么；观察窗之后的自激活仍由限时保护兜着。
+  if frontGuard.available {
+    while Date() < deadline {
+      usleep(step)
+      if let last = frontGuard.events(pid: pid, since: t0).last {
+        return [
+          "tookForeground": true, "focusRestored": last.restored,
+          "focusNote": "\(frontAppName(pid)) \(last.note) (launch-time activation; guarded for \(Int(FOCUS_OPEN_GUARD_S))s)",
+        ]
+      }
+    }
+    return nil
+  }
+  while Date() < deadline {
+    usleep(step)
+    if frontPidFast() == pid {
+      return [
+        "tookForeground": true,
+        "focusNote": "\(frontAppName(pid)) was frontmost within \(FOCUS_OPEN_WINDOW_MS)ms of "
+          + "launch; open reports this but does not restore focus",
+      ]
+    }
+  }
+  return nil
+}
+
+/// 观察窗热循环用的前台读取：NSWorkspace 线程安全（类文档明示），请求线程直读、
+/// 不经 main 派发——onMain 每次同步往返 ~10ms，会把 0.8s 的观察窗实付成 1.3s（实测）。
+func frontPidFast() -> pid_t? {
+  NSWorkspace.shared.frontmostApplication?.processIdentifier
 }
 
 // MARK: - takeover overlay + input guard
@@ -4659,6 +5531,13 @@ final class OverlayManager: NSObject {
   /// 托管中的应用把自己弄到了前台。四道关，任何一道不过就不插手——这个功能的
   /// 全部风险都在"管多了"，所以每一道都是"宁可不管"。
   private func considerRestoringFocus(_ lock: AppLock, cameFrom previous: pid_t) {
+    // 0. 毫秒级守卫在管这个 pid：等这条通知走到这里（经 main 派发）它多半已经还回了，
+    //    再还一次就是和守卫抢同一个前台。守卫因边界放行的（用户自己切的、拉锯上限），
+    //    这里同样该放行——两处的边界同源。
+    if frontGuard.available, frontGuard.isProtected(lock.pid) {
+      lock.focusRestored = frontGuard.stats(pid: lock.pid).restores
+      return
+    }
     // 1. 用户已经接管这个应用：那是他在开，前台归他
     guard lock.mode == .agent else { return }
     // 2. 这次激活是 agent 自己要的（微激活、activate、带 activate 的 open）
@@ -4715,6 +5594,7 @@ final class OverlayManager: NSObject {
 
   func unlock(_ pid: pid_t) {
     shared.releaseApp(pid)  // give up custody so another agent can take the app
+    frontGuard.unprotect(pid)
     guard let l = locks.removeValue(forKey: pid) else { return }
     if let obs = l.observer {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
@@ -4733,8 +5613,23 @@ final class OverlayManager: NSObject {
       ]
       // 托管期间这个应用自己抢了几次前台、我们还回去了几次。agent 该看见它：
       // 一个反复把自己顶到前面的应用，多半正在等人回答什么。
-      if l.focusRestored > 0 { d["focusRestored"] = l.focusRestored }
-      if l.focusFightStopped { d["focusFightStopped"] = true }
+      if frontGuard.available {
+        let g = frontGuard.stats(pid: l.pid)
+        if g.restores > 0 { d["focusRestored"] = g.restores }
+        if g.stopped { d["focusFightStopped"] = true }
+        let notes = frontGuard.recentNotes(pid: l.pid)
+        if !notes.isEmpty { d["focusEvents"] = notes }
+        // 还回窗口里扣住了用户几个键、重放了几个、丢了几个（超时/超量）。丢了要看得见。
+        let k = heldKeys.counts(pid: l.pid)
+        if k.held > 0 || k.dropped > 0 {
+          d["heldKeys"] = k.held
+          d["replayedKeys"] = k.replayed
+          d["droppedKeys"] = k.dropped
+        }
+      } else {
+        if l.focusRestored > 0 { d["focusRestored"] = l.focusRestored }
+        if l.focusFightStopped { d["focusFightStopped"] = true }
+      }
       // 用户在被托管的窗口上试过几次操作。这不只是给人看的提示——**agent 也该
       // 知道**：有人在敲你正在开的这个窗口，多半是想自己来，该问一句而不是continue。
       if l.userBlocked > 0 {
@@ -5084,6 +5979,11 @@ final class OverlayManager: NSObject {
     let wantTap = locks.values.contains { $0.blockKeyboard }
     if wantTap && tap == nil { installTap() }
     if !wantTap && tap != nil { removeTap() }
+    // 毫秒级前台守卫跟着托管态走：agent 模式受保护，用户接管期间不保护（前台归他）。
+    // 解除托管在 unlock 里单独 unprotect——那时锁已经不在 locks 里了。
+    for l in locks.values {
+      if l.mode == .agent { frontGuard.protect(l.pid) } else { frontGuard.unprotect(l.pid) }
+    }
   }
 
   // The tap lives on its OWN thread and run loop, never the main one.
@@ -5107,8 +6007,12 @@ final class OverlayManager: NSObject {
   private var tapRunLoop: CFRunLoop?
 
   private func installTap() {
+    // flagsChanged 只为扣住—重放而进 tap：HID 层把单独的修饰键投成 flagsChanged
+    //（原型里 aom-hidkey code 56 到 tap 时 type=12），Shift+A 的 Shift 也是。阻断路径
+    // 对它一律放行，和从前一样——修饰键单独按下不做任何事。
     let mask =
       (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+      | (1 << CGEventType.flagsChanged.rawValue)
     guard
       let t = CGEvent.tapCreate(
         tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
@@ -5221,16 +6125,21 @@ final class OverlayManager: NSObject {
     // whole stall (test/tapstall.mjs fails exactly on that assertion). That is the
     // real hostage case, and it is what these changes actually fixed.
     guard Date().timeIntervalSince(snap.at) < 2.0 else { return false }
+    return !isEscapeHatch(event)
+  }
+
+  /// 永远放行的键：阻断不吞，扣住—重放也不扣。
+  /// Escape always passes: Cmd-Option-Esc is the OS's own Force Quit, and plain
+  /// Escape dismisses a sheet. Removing the emergency exit is how a fence becomes
+  /// a cage — and it would be removed exactly when the user most wants it.
+  func isEscapeHatch(_ event: CGEvent) -> Bool {
     let keycode = event.getIntegerValueField(.keyboardEventKeycode)
-    // Escape always passes: Cmd-Option-Esc is the OS's own Force Quit, and plain
-    // Escape dismisses a sheet. Removing the emergency exit is how a fence becomes
-    // a cage — and it would be removed exactly when the user most wants it.
-    if keycode == 53 { return false }
+    if keycode == 53 { return true }
     if event.flags.contains(.maskCommand) {
       // tab / ` / space — app switcher, window switcher, Spotlight
-      if keycode == 48 || keycode == 50 || keycode == 49 { return false }
+      if keycode == 48 || keycode == 50 || keycode == 49 { return true }
     }
-    return true
+    return false
   }
 }
 
@@ -5265,7 +6174,18 @@ func keyTapCallback(
     overlays.diagBump("disabledByUserInput")
     return Unmanaged.passUnretained(event)
   }
+  // 自己重放的（见 HeldKeys）：带魔数，直接放行——否则会被再扣一次。
+  if event.getIntegerValueField(.eventSourceUserData) == HELD_KEY_MAGIC {
+    overlays.diagBump("replayPassed")
+    return Unmanaged.passUnretained(event)
+  }
   if type == .keyDown { overlays.diagBump("sawKeyDown") }
+  // 守卫正在把应用自抢的前台还回：这几毫秒里的键是给用户自己的应用的，扣住，落地后
+  // 重放。逃生快捷键先于此放行。三种类型都扣（修饰键的 flagsChanged 也是那次输入的一部分）。
+  if !overlays.isEscapeHatch(event) && heldKeys.offer(event) {
+    overlays.diagBump("heldKey")
+    return nil
+  }
   if (type == .keyDown || type == .keyUp) && overlays.shouldSuppressKey(event) {
     if type == .keyDown { overlays.diagBump("swallowedKeyDown") }
     // 吞掉之后也要报账 —— 键盘和鼠标是同一件事的两半，只提示鼠标那半，
@@ -8682,6 +9602,20 @@ func cmdTestTapDiag(_ params: [String: Any]) throws -> [String: Any] {
   return overlays.diagSnapshot().mapValues { $0 as Any }
 }
 
+/// 把毫秒级守卫的还回人为延后 ms，好让「用户在还回窗口里敲键」从外面能构造出来
+/// （真实窗口 3–7ms，aom-hidkey 从另一个进程瞄不进去）。同样只在测试钩子下存在。
+func cmdTestGuardDelay(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  let ms = max(0, min((params["ms"] as? Int) ?? 0, 2_000))
+  frontGuard.testRestoreDelayMs = ms
+  // hold_timeout_ms：扣住上限（0 = 回到默认）。见 HeldKeys.maxHoldS。
+  let hold = max(0, min((params["hold_timeout_ms"] as? Int) ?? 0, 5_000))
+  heldKeys.maxHoldS = hold > 0 ? Double(hold) / 1000.0 : HELD_KEY_MAX_HOLD_S
+  return ["guardRestoreDelayMs": ms, "heldKeyMaxHoldMs": Int(heldKeys.maxHoldS * 1000)]
+}
+
 func cmdTestStallMain(_ params: [String: Any]) throws -> [String: Any] {
   guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
     throw HelperError("test hooks are not enabled")
@@ -8705,6 +9639,7 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "set_label": return try cmdSetLabel(params)
   case "test_stall_main": return try cmdTestStallMain(params)
   case "test_tap_diag": return try cmdTestTapDiag(params)
+  case "test_guard_delay": return try cmdTestGuardDelay(params)
   case "apps": return cmdApps(params)
   case "query": return try cmdQueryUntil(params)
   case "do": return try cmdDo(params)
@@ -8771,6 +9706,8 @@ stdinThread.start()
 let nsApp = NSApplication.shared
 nsApp.setActivationPolicy(.accessory)
 overlays.start()
+// 毫秒级前台守卫常驻：它只对被保护的 pid 动手，其余时间只是每 1ms 读一次前台。
+frontGuard.start()
 // The one fixed place that answers "what is the agent doing on my machine" —
 // see StatusBarController. Installed for the helper's whole life, not just while
 // something is locked: a control you have to already be in a certain state to

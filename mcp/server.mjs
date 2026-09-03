@@ -541,6 +541,15 @@ const TOOLS = [
             " key to whatever is focused — usually identical, but not on apps where the menu" +
             " command means something else. Pass false to inject the keystroke itself.",
         },
+        activate: {
+          type: "boolean",
+          description:
+            "keys only: micro-activate the app for the keystroke and hand focus straight back" +
+            " (~0.4s). Needed ONLY for document-level shortcuts (cmd+s, cmd+w, cmd+p) that a" +
+            " background app validates against its key window and therefore ignores; app-level" +
+            " ones (cmd+n, cmd+q) reach a background app without it. The one deliberate focus" +
+            " steal in this tool — default false.",
+        },
       },
     },
   },
@@ -611,7 +620,17 @@ const TOOLS = [
       " raw:true to write the tell blocks yourself), or language:\"javascript\" for JXA." +
       " The app's own error text comes back verbatim, error number and all." +
       " Permission is Apple Events consent, granted per (this helper → that app) pair by the" +
-      " user, separately from Accessibility." +
+      " user, separately from Accessibility. It is checked BEFORE sending, without prompting:" +
+      " an app the user has not decided on yet would pop the system's Automation panel, which" +
+      " takes the foreground and stays until answered — so run refuses with" +
+      " automation_consent_needed (naming the host to approve in System Settings) unless you" +
+      " pass allow_prompt:true after telling the user. capabilities reports the state as" +
+      " automation: granted | undetermined | denied." +
+      " App Intents: {op:\"shortcuts\"} says whether this app declares intents" +
+      " (Metadata.appintents) and lists the USER's shortcuts read-only — intents cannot be" +
+      " called one by one from outside, only a shortcut the user built can run." +
+      " {op:\"shortcut_run\", name} runs one; it is put to the user every time, by name, like" +
+      " quit. No input arguments are accepted on purpose." +
       DESTRUCTIVE_NOTE,
     inputSchema: {
       type: "object",
@@ -633,6 +652,13 @@ const TOOLS = [
           description:
             "Do not wrap the script in a tell block — for scripts that address several apps" +
             " themselves.",
+        },
+        allow_prompt: {
+          type: "boolean",
+          description:
+            "Let this call raise the system's Automation consent panel if the user has not" +
+            " decided yet. The panel takes the foreground until answered — tell the user first." +
+            " Default false: an undecided app is refused with automation_consent_needed.",
         },
         timeout_ms: {
           type: "number",

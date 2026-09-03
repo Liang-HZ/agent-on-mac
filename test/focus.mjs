@@ -118,7 +118,21 @@ if (!(await waitMachineIdle())) {
 } else {
   const beforeHeld = await front();
   await steal();
-  await sleep(2200);
+  // 毫秒级守卫（frontGuard）可用时，还回实测 3–7ms：fixture 的抢在 +0.5s 左右发生，
+  // 0.9s 后前台必须已经回到用户的应用。通知路径的旧还法要 +0.5s 才落地，这条会红——
+  // 它断言的正是「快到用户察觉不到」，不只是「最终还回来了」。
+  if (health.frontGuard === "available") {
+    await sleep(900);
+    const quick = await front();
+    check(
+      "毫秒级守卫：抢走后 0.9s 内前台已经回到用户的应用",
+      quick === userApp,
+      `${beforeHeld} -> ${quick}（应回到 ${userApp}）`
+    );
+    await sleep(1300);
+  } else {
+    await sleep(2200);
+  }
   const afterHeld = await front();
   check(
     "托管期间，应用抢走的前台被还回来",
