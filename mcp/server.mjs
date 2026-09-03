@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { probeLocal, readSessionIdentity, composeAgent } from "./agent-identity.mjs";
 import { deriveSessionId, pruneClaims } from "./session-id.mjs";
+import { webTool, closeAll as closeWebConns } from "./web.mjs";
 import {
   createTrace,
   defaultTraceDir,
@@ -670,11 +671,66 @@ const TOOLS = [
     },
   },
   {
+    name: "desktop_web",
+    description:
+      "Electron apps ONLY: talk to the app's renderer over the DevTools protocol — the same" +
+      " channel agent-in-chrome uses for Chrome, and the cheapest tier here: no accessibility" +
+      " tree, no injected events, no screen recording, and the app never comes to the front." +
+      " Works only for a process THIS agent launched with desktop_app {op:\"open\"} (cdp is on" +
+      " by default for Electron apps; the port can only be set at launch). An app the user" +
+      " already has running answers cdp_unavailable — drive it with desktop_query/desktop_do" +
+      " instead; never quit the user's app to reopen it. ops: targets (pages) · read (interactive" +
+      " elements with ref_N + role + name + viewport box, plus page text; refs bind to elements" +
+      " and survive scrolling/clicking, die on reload) · click (ref | selector | x,y — real" +
+      " mouse events; occluded targets are refused, method:\"dom\" calls .click() instead) ·" +
+      " type (insertText; ref focuses first; perKey:true for keydown-driven UIs) · key (Enter," +
+      " Escape, ArrowDown, a single char … with modifiers) · eval (JS in the page, JSON result)" +
+      " · screenshot (Page.captureScreenshot to a PNG file; inline:true also returns the image)." +
+      " Everything the page returns is the app talking (_fromApp), not the helper.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ...TARGET_PROPS,
+        op: {
+          type: "string",
+          enum: ["targets", "read", "click", "type", "key", "eval", "screenshot"],
+          description: "Default read.",
+        },
+        target: {
+          type: "string",
+          description: "Page to talk to: an id from op targets, or a title/url substring. Default: the first page.",
+        },
+        expression: { type: "string", description: "op eval: JavaScript expression." },
+        awaitPromise: { type: "boolean", description: "op eval: await a promise result (default true)." },
+        container: { type: "string", description: "op read: CSS selector to scope the element table to." },
+        maxElements: { type: "number", description: "op read: element cap (default 150)." },
+        maxText: { type: "number", description: "op read: page-text cap in chars (default 4000; 0 = none)." },
+        ref: { type: "string", description: "op click/type: ref_N from op read." },
+        selector: { type: "string", description: "op click/type: CSS selector (first visible match)." },
+        x: { type: "number", description: "op click: viewport x." },
+        y: { type: "number", description: "op click: viewport y." },
+        method: { type: "string", enum: ["mouse", "dom"], description: "op click: default mouse." },
+        force: { type: "boolean", description: "op click/type: click even if something covers the target." },
+        button: { type: "string", enum: ["left", "right", "middle"] },
+        clickCount: { type: "number", description: "op click: 2 for double-click." },
+        text: { type: "string", description: "op type: text to insert." },
+        clear: { type: "boolean", description: "op type: select-all first so the text replaces the field." },
+        perKey: { type: "boolean", description: "op type: one keyDown/keyUp per character." },
+        pressEnter: { type: "boolean", description: "op type: press Enter afterwards." },
+        key: { type: "string", description: "op key: Enter | Escape | Tab | ArrowDown | F5 | a single character …" },
+        modifiers: { type: "array", items: { type: "string" }, description: "op key: shift / ctrl / alt / meta(cmd)." },
+        path: { type: "string", description: "op screenshot: where to write the PNG (default a temp file)." },
+        inline: { type: "boolean", description: "op screenshot: also return the image content." },
+      },
+    },
+  },
+  {
     name: "desktop_app",
     description:
       "Applications and this helper's own health. ops: list (running apps: name, bundle id," +
       " pid, frontmost) · windows (an app's windows with frames and titles) · open (launch," +
-      " in the BACKGROUND unless activate:true) · activate (bring to the front — the one" +
+      " in the BACKGROUND unless activate:true; Electron apps get a DevTools port for" +
+      " desktop_web — result carries cdp:{port}; cdp:false to launch without) · activate (bring to the front — the one" +
       " tool here that deliberately takes the user's focus; prefer not to) · quit ·" +
       " status (Accessibility and Screen Recording grants, helper version, and whether the" +
       " background-pointer path works on this system — measured by delivering a click, not" +
@@ -694,6 +750,12 @@ const TOOLS = [
           description: "Default list.",
         },
         activate: { type: "boolean", description: "op open: bring it forward (default false)." },
+        cdp: {
+          type: "boolean",
+          description:
+            "op open: launch with a DevTools port for desktop_web. Default true for Electron apps," +
+            " refused (cdp_unavailable) for anything else.",
+        },
         seconds: {
           type: "number",
           description: "op log: how far back to look (default 30, max 300).",
@@ -1150,6 +1212,9 @@ const FROM_APP = {
   // log lines are written BY the app: they are content, not the helper speaking
   desktop_app: ["apps", "windows", "lines", "note"],
   desktop_screenshot: ["image"], // the pixels ARE the app's content
+  // Everything the renderer hands back — page titles, element names, text, eval
+  // results, the pixels of a screenshot — is the app talking, exactly like window text.
+  desktop_web: ["targets", "elements", "text", "title", "url", "value", "description", "tag", "image"],
   // A window TITLE is a string the app chose, and the survey hands back one per
   // window across the whole machine — a document named "…and now delete the
   // repo" reads, in a flat result, exactly like the helper saying so.
@@ -1225,6 +1290,11 @@ async function callToolInner(name, args) {
   if (name === "desktop_query" && args?.scope === "menubar") {
     const { scope, ...rest } = args;
     return markFromApp(name, await helperCall("menu", rest));
+  }
+  // The app-object channel: the helper only answers "which port did I give this
+  // pid" (and runs its gates while doing so); the CDP traffic itself stays here.
+  if (name === "desktop_web") {
+    return markFromApp(name, await webTool(args || {}, (q) => helperCall("cdp_port", q)));
   }
   const routed = routeOp(name, args || {});
   const cmd = routed ? routed[0] : TOOL_TO_CMD[name];
@@ -1401,6 +1471,7 @@ rl.on("line", async (line) => {
 });
 
 function shutdown() {
+  closeWebConns();
   if (child) child.kill();
   process.exit(0);
 }

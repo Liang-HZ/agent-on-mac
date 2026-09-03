@@ -788,6 +788,8 @@ func appInfo(_ app: NSRunningApplication) -> [String: Any] {
   if let n = app.localizedName { d["name"] = n }
   if let b = app.bundleIdentifier { d["bundleId"] = b }
   if app.isActive { d["frontmost"] = true }
+  // 带调试端口拉起的 Electron 进程：列表里就能看出哪些走得了 desktop_web
+  if let port = cdpPorts[app.processIdentifier] { d["cdpPort"] = port }
   return d
 }
 
@@ -3846,7 +3848,18 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
       noteAgentActivation(existing.processIdentifier)
       existing.activate()
     }
-    return ["app": appInfo(existing), "alreadyRunning": true]
+    var out: [String: Any] = ["app": appInfo(existing), "alreadyRunning": true]
+    // 应用对象通道的答案在这里就给：有端口给端口；是 Chromium 应用却没端口，如实说这条
+    // 通道只对 agent 自己拉起的进程存在，别让调用方到 desktop_web 那里才撞上
+    if let port = cdpPorts[existing.processIdentifier] {
+      out["cdp"] = ["port": port]
+    } else if existing.bundleURL.flatMap(chromiumBundleKind) != nil {
+      out["cdp"] = ["unavailable": "cdp_unavailable: \(existing.localizedName ?? name) is already "
+        + "running without a DevTools port; the port is a launch argument, so CDP only reaches a "
+        + "process this agent launched itself — drive this instance through desktop_query / "
+        + "desktop_do, never quit it to relaunch"]
+    }
+    return out
   }
   let ws = NSWorkspace.shared
   var appURL: URL? = nil
@@ -3874,16 +3887,53 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   // 新拉起来的应用如果被要求上前台，同样是我们要的，不是它自作主张
   var opened: NSRunningApplication?
   var openErr: Error?
-  let sem = DispatchSemaphore(value: 0)
-  ws.openApplication(at: url, configuration: cfg) { app, err in
-    opened = app
-    openErr = err
-    sem.signal()
+  // 应用对象通道：Chromium 内核的应用（Electron / CEF，只看 bundle 结构）默认带调试端口
+  // 拉起（cdp:false 关掉）；别的应用要了 cdp:true 就明说做不到，不要默默按普通方式打开
+  // 让调用方以后才发现接不上。
+  let kind = chromiumBundleKind(url)
+  let wantCdp = (params["cdp"] as? Bool) ?? (kind != nil)
+  if wantCdp && kind == nil {
+    throw HelperError(
+      "cdp_unavailable: \(url.lastPathComponent) is neither an Electron nor a CEF app (no "
+        + "Electron Framework.framework / Chromium Embedded Framework.framework under "
+        + "Contents/Frameworks), so it has no DevTools port to expose; open it without cdp "
+        + "and drive it through desktop_query / desktop_do.")
   }
-  _ = sem.wait(timeout: .now() + 15)
+  var cdp: [String: Any]? = nil
+  var launchedDirect = false
+  if wantCdp {
+    switch try launchWithCdp(url) {
+    case .up(let app, let port, let readyMs):
+      opened = app
+      launchedDirect = true
+      cdp = ["port": port, "readyMs": readyMs]
+    case .noPort(let app, let port, let why):
+      // 进程起来了但端口没开（fuse 关掉了开关、或它自己过滤 argv）：应用照常可用，只是
+      // 走不了这条通道——如实说，别让调用方去 desktop_web 那里才撞上
+      opened = app
+      launchedDirect = true
+      cdp = ["unavailable": "cdp_unavailable: \(why) (port \(port)); the app is running normally "
+        + "and usable through desktop_query / desktop_do, just not through desktop_web"]
+    case .exited(let why):
+      // 二进制不认这些参数、启动即退：退回 LaunchServices 正常打开，把原因带回去
+      cdp = ["unavailable": "cdp_unavailable: \(why); reopened without the debugging flags — "
+        + "usable through desktop_query / desktop_do, not desktop_web"]
+    }
+  }
+  if !launchedDirect {
+    let sem = DispatchSemaphore(value: 0)
+    ws.openApplication(at: url, configuration: cfg) { app, err in
+      opened = app
+      openErr = err
+      sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 15)
+  }
   if let err = openErr { throw HelperError("launch failed: \(err.localizedDescription)") }
   guard let app = opened else { throw HelperError("launch timed out") }
   if cfg.activates { noteAgentActivation(app.processIdentifier) }
+  // 直接 exec 的二进制拿不到 OpenConfiguration.activates；要前台就在它出现后再要
+  if cfg.activates && launchedDirect { app.activate() }
   // The already-running path went through resolveApp and its consent gate; this
   // path just LAUNCHED something the user may never have agreed to let an agent
   // near, so ask now, before reporting success. On 拒绝 the app is left running
@@ -3896,11 +3946,193 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   // 后台拉起的应用，启动期的自激活由毫秒级守卫还回（Electron 必定自激活，原生看应用）
   if !cfg.activates { frontGuard.protect(app.processIdentifier, seconds: FOCUS_OPEN_GUARD_S) }
   noteAction(pid: app.processIdentifier)
-  return ["app": appInfo(app), "alreadyRunning": false]
+  if let port = cdp?["port"] as? Int { cdpPorts[app.processIdentifier] = port }
+  var out: [String: Any] = ["app": appInfo(app), "alreadyRunning": false]
+  if let cdp { out["cdp"] = cdp }
+  if let focus = observeOpenForeground(pid: app.processIdentifier, before: frontBefore) {
+    for (k, v) in focus { out[k] = v }
+  }
+  return out
+}
+
+// MARK: - 应用对象通道（Electron / CDP）
+//
+// 和 agent-in-chrome 同一条路：Electron 应用带 `--remote-debugging-port` 拉起后，MCP server
+// 用 WebSocket 直连渲染进程，读 DOM、点、打字、截图都不经过界面，也就没有前台可抢
+//（docs/NO-FOREGROUND-ROUTES.md 实验二：全程 58 个样本零翻转）。端口只能在**启动时**
+// 指定，所以这条通道只对 agent 自己拉起的进程存在——已在跑的 Electron 应用接不上，
+// `cdp_port` 会如实这么说。pid→端口 记在这里；server 每次动手前都先来问，于是应用
+// 同意闸、接管边界对这条通道同样生效（cmdCdpPort 走 resolveApp）。
+
+/// agent 拉起并带了调试端口的 Electron 进程。进程没了就从表里掉（查询时剪）。
+var cdpPorts: [pid_t: Int] = [:]
+/// 直接 exec 的子进程要留住 Process 对象：释放了它，Foundation 就不再替我们收尸。
+var cdpProcesses: [pid_t: Process] = [:]
+
+/// 只看 bundle 结构，不看名字：分发出去的机器上装了什么我们一概不知道。
+///   Electron → Contents/Frameworks/Electron Framework.framework
+///   CEF      → Contents/Frameworks/Chromium Embedded Framework.framework
+/// 两者都吃 Chromium 的 `--remote-debugging-port`。
+func chromiumBundleKind(_ url: URL) -> String? {
+  let fw = url.appendingPathComponent("Contents/Frameworks")
+  let fm = FileManager.default
+  if fm.fileExists(atPath: fw.appendingPathComponent("Electron Framework.framework").path) { return "electron" }
+  if fm.fileExists(atPath: fw.appendingPathComponent("Chromium Embedded Framework.framework").path) { return "cef" }
+  return nil
+}
+
+/// 向内核要一个空闲的回环端口：bind 到 0 再读回来。关掉到应用真正监听之间有个窗口，
+/// 但本机同时拉起两个 Electron 的概率与这个窗口都很小，撞上了 open 会报 launch 失败。
+func freeLoopbackPort() throws -> Int {
+  let fd = socket(AF_INET, SOCK_STREAM, 0)
+  guard fd >= 0 else { throw HelperError("socket() failed: errno \(errno)") }
+  defer { close(fd) }
+  var addr = sockaddr_in()
+  addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+  addr.sin_family = sa_family_t(AF_INET)
+  addr.sin_port = 0
+  addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+  var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+  let bound = withUnsafePointer(to: &addr) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) }
+  }
+  guard bound == 0 else { throw HelperError("bind() failed: errno \(errno)") }
+  let got = withUnsafeMutablePointer(to: &addr) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) }
+  }
+  guard got == 0 else { throw HelperError("getsockname() failed: errno \(errno)") }
+  return Int(UInt16(bigEndian: addr.sin_port))
+}
+
+/// 回环端口上有没有人在听：没人听时 connect 立刻 ECONNREFUSED，不会阻塞。
+func loopbackPortAccepting(_ port: Int) -> Bool {
+  let fd = socket(AF_INET, SOCK_STREAM, 0)
+  guard fd >= 0 else { return false }
+  defer { close(fd) }
+  var addr = sockaddr_in()
+  addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+  addr.sin_family = sa_family_t(AF_INET)
+  addr.sin_port = UInt16(port).bigEndian
+  addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+  return withUnsafePointer(to: &addr) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+      connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+    }
+  } == 0
+}
+
+/// 应用注册成功之后，最多再等这么久让 DevTools 端口起来；到点没起来就是它不吃这些参数。
+/// 端口通常在窗口出现之前就监听（readyMs 会带回实测值）。
+let CDP_PORT_WAIT_S = 8.0
+
+enum CdpLaunch {
+  case up(NSRunningApplication, Int, Int)  // app, port, 从 exec 到端口可连的毫秒数
+  case noPort(NSRunningApplication, Int, String)  // 进程在、端口没开
+  case exited(String)  // 注册成应用之前就退了
+}
+
+/// 直接 exec `Contents/MacOS/<CFBundleExecutable>`——LaunchServices 的 open 不把参数交给
+/// 应用的 argv（实验二用的就是直接 exec）。仍是后台拉起：不 activate；Electron 启动期的
+/// 自激活由 cmdOpen 交给 FrontGuard 还回。两个 disable-* 参数是截图的保命符：被别的
+/// 窗口盖住时渲染进程会被节流，`Page.captureScreenshot` 一直挂着；带上之后被遮挡也
+/// 119ms 返回（实验二复测两次）。
+func launchWithCdp(_ url: URL) throws -> CdpLaunch {
+  guard let exe = Bundle(url: url)?.executableURL else {
+    throw HelperError("cdp_unavailable: \(url.lastPathComponent) has no CFBundleExecutable")
+  }
+  let port = try freeLoopbackPort()
+  let proc = Process()
+  proc.executableURL = exe
+  proc.arguments = [
+    "--remote-debugging-port=\(port)",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+  ]
+  // 子进程继承 stdout 就会把 Electron 的日志混进 helper 的协议流；全部丢掉
+  proc.standardOutput = FileHandle.nullDevice
+  proc.standardError = FileHandle.nullDevice
+  proc.standardInput = FileHandle.nullDevice
+  do { try proc.run() } catch {
+    throw HelperError("launch failed: \(error.localizedDescription)")
+  }
+  let t0 = Date()
+  let pid = proc.processIdentifier
+  cdpProcesses[pid] = proc
+  // 直接 exec 的进程要等它向系统注册成应用才查得到（NSRunningApplication 为 nil 的那段
+  // 是"还没注册"，不是"没了"——见 processIsGone）
+  var app: NSRunningApplication? = nil
+  let registerDeadline = Date().addingTimeInterval(15)
+  while app == nil && Date() < registerDeadline {
+    app = workspaceApp(pid)
+    if app == nil {
+      if !proc.isRunning {
+        cdpProcesses.removeValue(forKey: pid)
+        return .exited(
+          "\(exe.lastPathComponent) exited with status \(proc.terminationStatus) before registering "
+            + "as an app when launched with --remote-debugging-port (a second instance of an "
+            + "already-running app usually hands off to the first and exits; some binaries reject "
+            + "unknown flags)")
+      }
+      usleep(50_000)
+    }
+  }
+  guard let app else {
+    throw HelperError("launch timed out: \(exe.lastPathComponent) (pid \(pid)) did not register as an app within 15s")
+  }
+  let portDeadline = Date().addingTimeInterval(CDP_PORT_WAIT_S)
+  while Date() < portDeadline {
+    if loopbackPortAccepting(port) {
+      return .up(app, port, Int(Date().timeIntervalSince(t0) * 1000))
+    }
+    if processIsGone(pid) { break }
+    usleep(50_000)
+  }
+  return .noPort(
+    app, port,
+    "\(exe.lastPathComponent) (pid \(pid)) did not open a DevTools port within "
+      + "\(Int(CDP_PORT_WAIT_S))s of launch — it ignores --remote-debugging-port (an Electron "
+      + "fuse, or the app filters its own argv)")
+}
+
+/// server 动手前的查询：这个 pid 有没有我们记下的调试端口。走 resolveApp，所以应用同意闸
+/// 和接管边界对 desktop_web 的每一步都生效；`op` 让菜单栏面板的「它在干什么」一栏跟上。
+func cmdCdpPort(_ params: [String: Any]) throws -> [String: Any] {
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  for (p, _) in cdpPorts where processIsGone(p) {
+    cdpPorts.removeValue(forKey: p)
+    cdpProcesses.removeValue(forKey: p)
+  }
+  guard let port = cdpPorts[pid] else {
+    let name = app.localizedName ?? "pid \(pid)"
+    let chromium = app.bundleURL.flatMap(chromiumBundleKind) != nil
+    throw HelperError(
+      chromium
+        ? "cdp_unavailable: \(name) (pid \(pid)) is running WITHOUT a DevTools port. CDP only works "
+          + "for a process THIS agent launched itself — the port is a launch argument, it cannot be "
+          + "attached to a running app — so this channel covers processes opened with desktop_app "
+          + "{op:\"open\"} (cdp on by default for Electron / CEF apps) whose open reported cdp:{port}, "
+          + "and nothing the user started. Drive this one through desktop_query / desktop_do, or "
+          + "ask the user whether it may be quit and reopened by the agent (never quit it yourself)."
+        : "cdp_unavailable: \(name) (pid \(pid)) is not an Electron / CEF app; desktop_web only "
+          + "speaks to Chromium renderers. Use desktop_query / desktop_do.")
+  }
+  if let op = params["op"] as? String {
+    let verb: String
+    switch op {
+    case "click": verb = "点击"
+    case "type": verb = "输入"
+    case "key": verb = "按键"
+    default: verb = "查看"
+    }
+    lastActionByPid[pid] = (verb, Date())
+  }
+  return ["pid": pid, "port": port, "app": appInfo(app)]
 }
 
 func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
-  let app = try resolveApp(params)
+  // 先拒隐式目标，再解析：解析会过闸，闸会为「退出前台应用」弹一个确认面板——人点了允许、
+  // 命令却因为没点名被拒，那次确认就白问了（原来的顺序正是这样）。
   guard params["pid"] != nil || params["app"] != nil else {
     throw HelperError("refusing to quit the frontmost app implicitly; name it explicitly")
   }
@@ -9651,6 +9883,7 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "key": return try cmdKey(params)
   case "activate": return try cmdActivate(params)
   case "open": return try cmdOpen(params)
+  case "cdp_port": return try cmdCdpPort(params)
   case "quit": return try cmdQuit(params)
   case "windows": return try cmdWindows(params)
   case "overview": return try cmdOverview(params)
