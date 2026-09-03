@@ -186,8 +186,8 @@ BG_ONLY=0
 
 # Suites that never take the foreground. Keep this list honest: if a suite starts
 # activating something, move it out rather than quietly degrading --bg.
-BG_SUITES="smoke installer primitives overview reach seam script bgpointer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent axflake"
-FG_SUITES="e2e takeover tapstall multidisplay focus intercept"
+BG_SUITES="smoke installer primitives overview reach seam script bgpointer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent axflake web stage"
+FG_SUITES="e2e takeover tapstall multidisplay focus intercept keyhold"
 
 if [ "$BG_ONLY" = "1" ]; then
   SUITES="$BG_SUITES"
@@ -264,7 +264,12 @@ for suite in $SUITES; do
         ;;
     esac
   fi
-  n_skipped=$(grep -cE "^SKIP" "$LOGDIR/$suite.log" 2>/dev/null || echo 0)
+  # grep -c prints "0" AND exits 1 when nothing matches, so `|| echo 0` after it
+  # produced "0\n0" and `[ ... -gt 0 ]` complained "integer expression expected"
+  # at the end of every clean run. Only a missing log (exit 2, nothing printed)
+  # needs the fallback.
+  n_skipped=$(grep -cE "^SKIP" "$LOGDIR/$suite.log" 2>/dev/null)
+  n_skipped=${n_skipped:-0}
   if [ "$n_skipped" -gt 0 ]; then
     skipped_total=$((skipped_total + n_skipped))
     skipped_names="$skipped_names $suite:$n_skipped"

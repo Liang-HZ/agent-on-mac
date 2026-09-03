@@ -12,6 +12,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import MachO
 import QuartzCore
 
 // 舞台宿主：同一个二进制以 --stage-host 起一个子进程，只负责持有一块虚拟显示器
@@ -22,6 +23,26 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--stage-host" 
 }
 
 let VERSION = "0.1.0"
+
+/// 这个二进制是什么时候编出来的。scripts/build.sh 把 UTC 时间戳链进 __TEXT,__aom_stamp
+/// 段（-sectcreate），这里从自己的 Mach-O 头里读回来。没有这个段（不是经 build.sh 编的）
+/// 就退回可执行文件的 mtime，并标明是哪一种——两者都不该被当成源码的版本号，它们回答的
+/// 只是「agent 连着的这份运行时多旧」。
+func helperBuildStamp() -> (stamp: String, source: String) {
+  if let hdr = _dyld_get_image_header(0) {
+    var size: UInt = 0
+    let s = hdr.withMemoryRebound(to: mach_header_64.self, capacity: 1) { h -> String? in
+      guard let p = getsectiondata(h, "__TEXT", "__aom_stamp", &size), size > 0 else { return nil }
+      return String(bytes: UnsafeBufferPointer(start: p, count: Int(size)), encoding: .utf8)
+    }
+    if let s, !s.isEmpty { return (s.trimmingCharacters(in: .whitespacesAndNewlines), "link_section") }
+  }
+  let path = _dyld_get_image_name(0).map { String(cString: $0) } ?? CommandLine.arguments[0]
+  if let m = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date {
+    return (ISO8601DateFormatter().string(from: m), "file_mtime")
+  }
+  return ("unknown", "none")
+}
 
 let BROWSER_BUNDLES: Set<String> = [
   "com.google.Chrome", "com.google.Chrome.canary", "com.google.Chrome.beta",
@@ -117,12 +138,92 @@ func axErrName(_ e: AXError) -> String {
 }
 
 func axString(_ el: AXUIElement, _ name: String) -> String? {
-  guard let v = axAttr(el, name) else { return nil }
+  axAttr(el, name).flatMap(axStringValue)
+}
+
+/// 一个已经读回来的属性值按字符串解释。单读（axString）和批读（AXBatch）共用这一处，
+/// 两条路对 SwiftUI 的 NSAttributedString、数字型 AXValue 的判法才不会走形。
+func axStringValue(_ v: CFTypeRef) -> String? {
   if let s = v as? String { return s }
   if let a = v as? NSAttributedString { return a.string }  // SwiftUI apps use these
   if let n = v as? NSNumber { return n.stringValue }
   return nil
 }
+
+/// 一次 IPC 读回一个元素的一批属性。
+///
+/// 读树的成本是**往返次数**，不是属性个数：本机实测（2026-09-03，300 个元素、12 个属性）
+/// 逐个读 Finder 1.86ms/元素、WeCom 4.0ms/元素，改成一次 CopyMultiple 后分别是
+/// 0.34ms、0.61ms；WebStorm（Java 桥）从 1.9ms 降到 0.85–1.1ms。语义与逐个读完全相同：
+/// 应用不支持或答不出的属性在批读里回来的是 kCFNull / AXError 型 AXValue，这里一律折成
+/// nil——正是 axAttr 对同一情况的答案。整批调用本身失败（传输层错误）时退回逐个读，
+/// 只是慢，不会少读。
+struct AXBatch {
+  private var vals: [String: CFTypeRef] = [:]
+  private var fetched = Set<String>()
+
+  init(_ el: AXUIElement, _ names: [String]) { fetch(el, names) }
+
+  /// 再批一组属性并进来（已经取过的不再取）。query 的走查分两档用它：先取判定「是不是
+  /// 节点」要用的那几个，只有真要描述的节点才取其余——Java 桥（WebStorm）的批读成本随属性
+  /// 个数涨（12 个 0.8ms、3 个 0.18ms/元素），而它一次走查里 5000 个元素只有 193 个成节点，
+  /// 全量批读反而比逐个读慢一倍（实测 3.1s → 6.7s）；分档后见 docs/SELF-REVIEW.md。
+  mutating func fetch(_ el: AXUIElement, _ names: [String]) {
+    let names = names.filter { !fetched.contains($0) }
+    guard !names.isEmpty else { return }
+    fetched.formUnion(names)
+    var arr: CFArray?
+    let err = AXUIElementCopyMultipleAttributeValues(
+      el, names as CFArray, AXCopyMultipleAttributeOptions(rawValue: 0), &arr)
+    if err == .success, let a = arr as? [CFTypeRef], a.count == names.count {
+      for (n, v) in zip(names, a) {
+        if CFGetTypeID(v) == CFNullGetTypeID() { continue }
+        if CFGetTypeID(v) == AXValueGetTypeID(), AXValueGetType(v as! AXValue) == .axError { continue }
+        vals[n] = v
+      }
+    } else {
+      for n in names { if let v = axAttr(el, n) { vals[n] = v } }
+    }
+  }
+
+  func raw(_ n: String) -> CFTypeRef? { vals[n] }
+  func string(_ n: String) -> String? { vals[n].flatMap(axStringValue) }
+  func bool(_ n: String) -> Bool? { (vals[n] as? NSNumber)?.boolValue }
+  func elements(_ n: String) -> [AXUIElement] { (vals[n] as? [AXUIElement]) ?? [] }
+  func point(_ n: String) -> CGPoint? {
+    guard let v = vals[n], CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    var pt = CGPoint.zero
+    return AXValueGetValue((v as! AXValue), .cgPoint, &pt) ? pt : nil
+  }
+  func size(_ n: String) -> CGSize? {
+    guard let v = vals[n], CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    var sz = CGSize.zero
+    return AXValueGetValue((v as! AXValue), .cgSize, &sz) ? sz : nil
+  }
+  /// AXPosition + AXSize，与 elementFrame 同一个定义。
+  var frame: CGRect? {
+    guard let p = point(kAXPositionAttribute as String), let s = size(kAXSizeAttribute as String)
+    else { return nil }
+    return CGRect(origin: p, size: s)
+  }
+}
+
+/// 一个节点在一次读树里会用到的全部属性——role / 子树 / 标签 / 状态 / 几何。
+/// query 与 read_window 的每个节点各取一次，代替原来的十几次单读。
+/// 第一档：决定「走不走进去、是不是节点」要用的——role、子树、文本节点的正文、能力判定用的值。
+let NODE_BATCH_TIER1: [String] = [
+  kAXRoleAttribute as String, kAXChildrenAttribute as String,
+  kAXValueAttribute as String, kAXTitleAttribute as String,
+]
+/// 第二档：只有要描述（或命名容器、探接缝）的节点才取——标签其余部分、状态、几何。
+let NODE_BATCH_TIER2: [String] = [
+  kAXSubroleAttribute as String, kAXDescriptionAttribute as String, "AXPlaceholderValue",
+  kAXEnabledAttribute as String, kAXFocusedAttribute as String, kAXSelectedAttribute as String,
+  kAXPositionAttribute as String, kAXSizeAttribute as String,
+]
+// 放在两档之后：main.swift 的顶层全局按出现顺序初始化，写在前面就是读一个还没初始化的数组
+//（实测直接段错误，helper 一条都答不了）。
+let NODE_BATCH_ATTRS: [String] = NODE_BATCH_TIER1 + NODE_BATCH_TIER2
 
 func axBool(_ el: AXUIElement, _ name: String) -> Bool? {
   guard let v = axAttr(el, name) else { return nil }
@@ -134,11 +235,26 @@ func axChildren(_ el: AXUIElement) -> [AXUIElement] {
   return (v as? [AXUIElement]) ?? []
 }
 
+/// A coordinate this helper can do arithmetic on and hand out as an `Int`.
+///
+/// Apps do return the other kind. Measured 2026-09-03 on Weather (Catalyst): ten
+/// AXGroup nodes at depth 9 answer AXPosition with (+inf, -inf) and AXSize with
+/// 0x0. `Int(Double)` traps on a non-finite value — SIGTRAP, and in an -O build
+/// not even a Fatal error line — so one such node killed `read_window` and the
+/// whole helper with it, custody and interception included. Rejected HERE, at
+/// the only two readers of AX geometry, so every consumer (frames in query /
+/// read_window / windows, the hit-test grid, click targets) sees "no frame" and
+/// degrades to the field being absent. The magnitude bound is for the same trap
+/// from the finite side: no display space is 10^7 points across, and a value past
+/// that is not a position either.
+func axCoordUsable(_ v: CGFloat) -> Bool { v.isFinite && abs(v) < 1e7 }
+
 func axPoint(_ el: AXUIElement, _ name: String) -> CGPoint? {
   guard let v = axAttr(el, name) else { return nil }
   var pt = CGPoint.zero
   guard CFGetTypeID(v) == AXValueGetTypeID(),
-    AXValueGetValue((v as! AXValue), .cgPoint, &pt)
+    AXValueGetValue((v as! AXValue), .cgPoint, &pt),
+    axCoordUsable(pt.x), axCoordUsable(pt.y)
   else { return nil }
   return pt
 }
@@ -147,7 +263,8 @@ func axSize(_ el: AXUIElement, _ name: String) -> CGSize? {
   guard let v = axAttr(el, name) else { return nil }
   var sz = CGSize.zero
   guard CFGetTypeID(v) == AXValueGetTypeID(),
-    AXValueGetValue((v as! AXValue), .cgSize, &sz)
+    AXValueGetValue((v as! AXValue), .cgSize, &sz),
+    axCoordUsable(sz.width), axCoordUsable(sz.height)
   else { return nil }
   return sz
 }
@@ -236,13 +353,18 @@ struct NodeCapability {
 /// One AXUIElement, asked what can be done to it. Cost: 1 IPC call for actions,
 /// 1 for the attribute-name list, and at most 2 settable probes — and the last
 /// three are skipped entirely for elements that already advertise an action.
-func capability(_ el: AXUIElement, role: String) -> NodeCapability {
+/// `batch`：调用方已经批读过这个元素时传进来，AXValue 就不再单独读一次；判法不变。
+func capability(_ el: AXUIElement, role: String, batch: AXBatch? = nil) -> NodeCapability {
   var cap = NodeCapability()
   cap.actions = axActions(el).filter { !TRIVIAL_ACTIONS.contains($0) }
+  let valueRead: () -> CFTypeRef? = {
+    if let b = batch { return b.raw(kAXValueAttribute as String) }
+    return axAttr(el, kAXValueAttribute as String)
+  }
   if !cap.actions.isEmpty {
     if cap.actions.allSatisfy({ TEXT_CONTROL_ACTIONS.contains($0) }),
       axSettable(el, kAXValueAttribute as String),
-      axString(el, kAXValueAttribute as String) != nil
+      valueRead().flatMap(axStringValue) != nil
     {
       cap.editable = true
       cap.textLike = true
@@ -260,7 +382,7 @@ func capability(_ el: AXUIElement, role: String) -> NodeCapability {
   // (AXFocused deliberately does NOT qualify: nearly everything accepts focus,
   // so it would put the whole window back in the result.)
   if names.contains(kAXValueAttribute as String), axSettable(el, kAXValueAttribute as String) {
-    let v = axAttr(el, kAXValueAttribute as String)
+    let v = valueRead()
     if v == nil || v is String || v is NSAttributedString || CFGetTypeID(v!) == CFStringGetTypeID() {
       cap.editable = true
       cap.textLike = true
@@ -572,8 +694,17 @@ func pointerPoint(_ el: AXUIElement, ref: String) throws -> CGPoint {
 /// to its window and to a display. Empty intersection => the element is scrolled
 /// out of view or off-screen, and NO coordinate operation on it is meaningful.
 func visibleRect(_ el: AXUIElement) -> CGRect? {
-  guard var r = elementFrame(el), r.width > 0, r.height > 0 else { return nil }
-  if let win = ancestorWindow(el), let wf = elementFrame(win) {
+  guard let f = elementFrame(el) else { return nil }
+  return visibleRect(el, frame: f, windowFrame: nil)
+}
+
+/// 同一条规则，但 frame 已经批读到手、窗口 frame 也可能已知（走树时从 AXWindow 节点带
+/// 下来）：省掉每个节点各自的两次几何读和一趟 AXParent 上溯——那趟上溯是 O(深度) 次
+/// IPC，fields:"frames" 下每个节点都要付一次。
+func visibleRect(_ el: AXUIElement, frame: CGRect, windowFrame: CGRect?) -> CGRect? {
+  guard frame.width > 0, frame.height > 0 else { return nil }
+  var r = frame
+  if let wf = windowFrame ?? ancestorWindow(el).flatMap(elementFrame) {
     r = r.intersection(wf)
     if r.isEmpty { return nil }
   }
@@ -850,7 +981,11 @@ func actionVerb(_ cmd: String) -> String? {
 
 func noteAction(pid: pid_t) {
   guard let verb = actionVerb(currentCommand) else { return }
-  lastActionByPid[pid] = (verb, Date())
+  // lastActionByPid 由主线程读（面板、publish、status）。写也归到主线程，免得这个字典在
+  // stdin 线程和主线程上同时被碰（Swift 字典不是线程安全的）。async 就够：随后任何走
+  // onMain 的 sync 读取都排在这条之后。
+  let at = Date()
+  DispatchQueue.main.async { lastActionByPid[pid] = (verb, at) }
 }
 
 func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
@@ -1908,9 +2043,19 @@ func nodeName(_ el: AXUIElement) -> String? {
   return nil
 }
 
+/// 同一条 title > description > placeholder 规则，读的是已经批到手的值。
+func nodeName(from b: AXBatch) -> String? {
+  for k in [kAXTitleAttribute as String, kAXDescriptionAttribute as String, "AXPlaceholderValue"] {
+    if let s = b.string(k), !s.trimmingCharacters(in: .whitespaces).isEmpty { return s }
+  }
+  return nil
+}
+
+/// `batch` 是这个元素的一次批读（NODE_BATCH_ATTRS），描述只从它取值，不再逐个 IPC；
+/// `windowFrame` 是走树时从最近的 AXWindow 节点带下来的窗口 frame，给 visible 用。
 func describeNode(
   _ el: AXUIElement, pid: pid_t, role: String, cap: NodeCapability, text: [String],
-  opts: QueryOpts
+  opts: QueryOpts, batch b: AXBatch, windowFrame: CGRect? = nil
 ) -> [String: Any] {
   var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role]
   // Registration is under the pid the user ASKED about (the host app), because
@@ -1920,39 +2065,40 @@ func describeNode(
   // process stays visible: ownership and identity are separately queryable.
   let realPid = elementPid(el)
   if realPid != 0, realPid != pid { d["ownerPid"] = Int(realPid) }
-  if let sub = axString(el, kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
+  if let sub = b.string(kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
     d["subrole"] = sub
   }
-  if let n = nodeName(el) { d["name"] = String(n.prefix(opts.maxTextPerNode)) }
+  if let n = nodeName(from: b) { d["name"] = String(n.prefix(opts.maxTextPerNode)) }
   // The accessible DESCRIPTION is what a screen reader would say, and for icon
   // controls it is the only human-readable label there is: Calculator's keys are
   // titled "7" and described "seven". Keeping only the title loses the word people
   // actually search by.
-  if let desc = axString(el, kAXDescriptionAttribute as String), !desc.isEmpty,
+  if let desc = b.string(kAXDescriptionAttribute as String), !desc.isEmpty,
     desc != (d["name"] as? String)
   {
     d["desc"] = String(desc.prefix(opts.maxTextPerNode))
   }
-  if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
+  if let v = b.string(kAXValueAttribute as String), !v.isEmpty {
     d["value"] = String(v.prefix(opts.fields == "compact" ? 120 : 400))
   }
   let folded = text.joined(separator: " | ")
   if !folded.isEmpty, folded != (d["name"] as? String), folded != (d["value"] as? String) {
     d["text"] = String(folded.prefix(opts.maxTextPerNode))
   }
-  if axBool(el, kAXEnabledAttribute as String) == false { d["disabled"] = true }
-  if axBool(el, kAXFocusedAttribute as String) == true { d["focused"] = true }
-  if cap.selectable, axBool(el, kAXSelectedAttribute as String) == true { d["selected"] = true }
+  if b.bool(kAXEnabledAttribute as String) == false { d["disabled"] = true }
+  if b.bool(kAXFocusedAttribute as String) == true { d["focused"] = true }
+  if cap.selectable, b.bool(kAXSelectedAttribute as String) == true { d["selected"] = true }
   if cap.editable { d["editable"] = true }
   let notable = opts.fields == "full" ? cap.actions : cap.actions.filter { !BORING_ACTIONS.contains($0) }
   if !notable.isEmpty { d["actions"] = notable.map { $0.replacingOccurrences(of: "AX", with: "") } }
   if opts.fields != "compact" || opts.visibleOnly {
-    if let f = elementFrame(el) {
+    let f = b.frame
+    if let f {
       d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
     }
     // The honest answer to "can I point at this": not the AX frame, the part of it
     // that survives clipping to the window and to a display.
-    if let v = visibleRect(el) {
+    if let f, let v = visibleRect(el, frame: f, windowFrame: windowFrame) {
       d["visible"] = [Int(v.minX), Int(v.minY), Int(v.width), Int(v.height)]
     } else {
       d["offscreen"] = true
@@ -1975,9 +2121,11 @@ func passesFilter(_ d: [String: Any], role: String, opts: QueryOpts) -> Bool {
 
 /// Returns the text of this subtree that no node inside it claimed.
 @discardableResult
+/// `windowFrame`：最近一个 AXWindow 祖先的 frame，走到窗口节点时取一次、往下传，
+/// 给 fields:"frames" 的 visible 裁剪用；容器作用域的读取没有它，退回逐节点上溯。
 func queryWalk(
   _ el: AXUIElement, pid: pid_t, depth: Int, container: String?, opts: QueryOpts,
-  state: inout QueryState
+  state: inout QueryState, windowFrame: CGRect? = nil
 ) -> [String] {
   if state.truncated { return [] }
   state.visited += 1
@@ -1986,7 +2134,9 @@ func queryWalk(
     return []
   }
   if depth > opts.maxDepth { return [] }
-  guard let role = axString(el, kAXRoleAttribute as String) else { return [] }
+  // 先批第一档：role、子树、正文（见 AXBatch.fetch 上为什么分两档）。
+  var b = AXBatch(el, NODE_BATCH_TIER1)
+  guard let role = b.string(kAXRoleAttribute as String) else { return [] }
   if role == "AXWebArea" && opts.skipWebAreas {
     state.webAreasSkipped += 1
     return []
@@ -1994,7 +2144,7 @@ func queryWalk(
   if role == "AXMenuBar" && !opts.includeMenubar { return [] }
 
   if TEXT_ROLES.contains(role) {
-    if let v = axString(el, kAXValueAttribute as String) ?? axString(el, kAXTitleAttribute as String),
+    if let v = b.string(kAXValueAttribute as String) ?? b.string(kAXTitleAttribute as String),
       !v.trimmingCharacters(in: .whitespaces).isEmpty
     {
       return [v]
@@ -2007,13 +2157,19 @@ func queryWalk(
     let ref = refs.register(el, pid: pid)
     childContainer = ref
     if state.containers[ref] == nil {
+      b.fetch(el, NODE_BATCH_TIER2)
       state.containers[ref] = [
-        "ref": ref, "role": role, "name": nodeName(el) ?? "", "nodes": 0,
+        "ref": ref, "role": role, "name": nodeName(from: b) ?? "", "nodes": 0,
       ]
     }
   }
+  var windowFrame = windowFrame
+  if role == (kAXWindowRole as String) {
+    b.fetch(el, NODE_BATCH_TIER2)
+    if let f = b.frame { windowFrame = f }
+  }
 
-  var children = axChildren(el)
+  var children = b.elements(kAXChildrenAttribute as String)
   // A sizeable container that answers "no children" is the cross-process seam
   // shape (see MARK: cross-process seams). Probe it — every time, uncached: the
   // probe's availability flips on the same app within minutes, so a remembered
@@ -2021,7 +2177,7 @@ func queryWalk(
   // nothing; a cached "yes" silently hands back the menu bar as a result).
   if children.isEmpty, state.seamProbes < opts.maxSeamProbes,
     SEAM_PROBE_ROLES.contains(role), !(role == "AXWebArea" && opts.skipWebAreas),
-    let sf = elementFrame(el), sf.width >= 80, sf.height >= 80
+    let sf = { b.fetch(el, NODE_BATCH_TIER2); return b.frame }(), sf.width >= 80, sf.height >= 80
   {
     state.seamProbes += 1
     let ref = refs.register(el, pid: pid)
@@ -2031,7 +2187,7 @@ func queryWalk(
       childContainer = ref
       var entry =
         state.containers[ref]
-        ?? ["ref": ref, "role": role, "name": nodeName(el) ?? "", "nodes": 0]
+        ?? ["ref": ref, "role": role, "name": nodeName(from: b) ?? "", "nodes": 0]
       // Attached subtrees must say so — a result that pretends the walk found
       // this on its own would hide both the mechanism and its cost from whoever
       // debugs it next.
@@ -2044,7 +2200,7 @@ func queryWalk(
     }
   }
 
-  let cap = capability(el, role: role)
+  let cap = capability(el, role: role, batch: b)
   let isNode = cap.isActionable || !opts.actionableOnly
   // A window, a scroll area or a table is structure: it is addressable (a window
   // can be raised) but it is not the LABEL of everything inside it. Without this
@@ -2061,7 +2217,8 @@ func queryWalk(
   var childText: [String] = []
   for child in children {
     childText += queryWalk(
-      child, pid: pid, depth: depth + 1, container: childContainer, opts: opts, state: &state)
+      child, pid: pid, depth: depth + 1, container: childContainer, opts: opts, state: &state,
+      windowFrame: windowFrame)
   }
   guard isNode else { return childText }
 
@@ -2080,8 +2237,10 @@ func queryWalk(
     }
   }
 
+  b.fetch(el, NODE_BATCH_TIER2)  // 到这里才确定要描述它
   let d = describeNode(
-    el, pid: pid, role: role, cap: cap, text: claimsText ? childText : [], opts: opts)
+    el, pid: pid, role: role, cap: cap, text: claimsText ? childText : [], opts: opts,
+    batch: b, windowFrame: windowFrame)
   if passesFilter(d, role: role, opts: opts) {
     // The budget is also checked HERE, not only on the way in: a node reserved its
     // slot before walking its children, so an entry-only check overshoots by the
@@ -2368,6 +2527,10 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   var roots: [AXUIElement] = []
   var windowTitle: String? = nil
   var scopedTo: String? = nil
+  /// 应用通过 AX 交代过的全部窗口（不只是这次要读的 roots）。unlistedWindowRoots 要拿它
+  /// 判「哪些窗口 AX 没交代」：只拿 roots 去比，默认 scope:"window" 下应用的第二扇文档
+  /// 窗口就会被当成"没交代的"命中进来、并进结果——"默认只读焦点窗口"就不成立了。
+  var axKnownWindows: [AXUIElement] = []
   /// No window could be resolved and the walk is starting from the application
   /// element instead. Whatever comes back from there is "nothing I could find",
   /// which must never be handed over in the same shape as "nothing is there".
@@ -2401,6 +2564,7 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     let checked = allAXWindowsChecked(axApp)
     let all = checked.windows
     windowLookupErr = checked.transportErr
+    axKnownWindows = all
     roots = all.isEmpty ? [axApp] : all
     noWindowRoot = all.isEmpty
     // One window: name it, like the window scope does. `window: null` next to an
@@ -2415,6 +2579,7 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     let checked = allAXWindowsChecked(axApp)
     let all = checked.windows
     windowLookupErr = checked.transportErr
+    axKnownWindows = all
     if let idx = params["window"] as? Int {
       guard idx >= 0 && idx < all.count else {
         throw HelperError("window index \(idx) out of range (\(all.count) windows)")
@@ -2446,7 +2611,7 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
   // read, where the caller named exactly what to look at.
   var attachedWindows: [[String: Any]] = []
   if scope != "menubar", params["container"] == nil {
-    let covered = roots.compactMap { elementFrame($0) }
+    let covered = (axKnownWindows + roots).compactMap { elementFrame($0) }
     for extra in unlistedWindowRoots(pid: pid, covered: covered) {
       roots.append(extra.root)
       attachedWindows.append([
@@ -2472,7 +2637,13 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       == .success
   }
   let cold = isChromiumApp && !warmApps.contains(pid)
-  let attempts = isChromiumApp ? (cold ? 16 : 2) : 1
+  // 重试是给「窗口在屏、树还没填」的冷启动准备的。AX 一扇窗口都没交代、窗口服务器在当前
+  // Space 上也没有它的窗口时（用户停在全屏 Space、应用停在别的桌面），再等也不会有东西
+  // 渲染出来——实测（2026-09-03，Notion，用户在全屏 Claude）这样空等了 16×0.7s=10.6s 才报
+  // no_windows。这种情况一次就够；窗口在屏而树为空的冷启动照旧重试。
+  let nothingOnScreen =
+    noWindowRoot && appWindows(pid, .optionOnScreenOnly).allSatisfy { $0.layer >= CHROME_WINDOW_LAYER }
+  let attempts = (isChromiumApp && !nothingOnScreen) ? (cold ? 16 : 2) : 1
 
   // A selector answers a different question than a read, so it does not go
   // through the read's budget, folding or filters: it resolves, describes what it
@@ -2482,12 +2653,15 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     let matched = try resolveSelector(sel, roots: roots)
     var nodes: [[String: Any]] = []
     for el in matched.prefix(opts.maxNodes) {
-      let role = axString(el, kAXRoleAttribute as String) ?? "?"
-      let cap = capability(el, role: role)
+      let b = AXBatch(el, NODE_BATCH_ATTRS)
+      let role = b.string(kAXRoleAttribute as String) ?? "?"
+      let cap = capability(el, role: role, batch: b)
       var budget = 200
       let text = foldedText(el, budget: &budget)
       nodes.append(
-        describeNode(el, pid: pid, role: role, cap: cap, text: text.isEmpty ? [] : [text], opts: opts))
+        describeNode(
+          el, pid: pid, role: role, cap: cap, text: text.isEmpty ? [] : [text], opts: opts,
+          batch: b))
     }
     var out: [String: Any] = [
       "app": appInfo(app), "nodes": nodes, "selector": sel,
@@ -2622,7 +2796,11 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
           + "(The app answered those attributes; it did not time out, and the screen is not "
           + "locked — both were checked first.) "
           + "Look at it another way: desktop_screenshot plus desktop_pointer coordinates, "
-          + "scope:\"menubar\", or desktop_ax to read the elements directly.\(env)")
+          + "scope:\"menubar\", or desktop_ax to read the elements directly. Document apps "
+          + "that are restoring or syncing (Notes during iCloud sync, measured 2026-09-02) sit "
+          + "like this until a window is made: scope:\"menubar\" usually has a \"File > New …\" "
+          + "item, and desktop_do on it opens one — that action takes the foreground (measured "
+          + "+0.23–0.32s), which the guard hands back; the result says whether it did.\(env)")
     }
     // Nothing in the tree and nothing on screen: the app really has nothing open.
     // That is a legitimate answer — an overlay that was torn down, a document app
@@ -2630,7 +2808,10 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
     noWindowHint =
       "this app has no window at all right now — the window server has none for it either, on "
       + "this Space or any other, so this is an app with nothing open, not a failed read. Open "
-      + "one with desktop_app {op:\"open\"} or wait for one with until:{mode:\"appear\"}."
+      + "one with desktop_app {op:\"open\"} or wait for one with until:{mode:\"appear\"}; an app "
+      + "that is already running and still makes none (document apps restoring or syncing do "
+      + "this) usually has \"File > New …\" under scope:\"menubar\" — desktop_do on that item "
+      + "makes the window."
   }
 
   var out: [String: Any] = [
@@ -3143,17 +3324,46 @@ func cmdAx(_ params: [String: Any]) throws -> [String: Any] {
   }
 }
 
+/// 菜单栏读取。全量一次回 274 项（真机试用，Notes，含大段 disabled 的 Format/Font 子菜单）
+/// 是单次最大的 payload，所以和窗口树同一哲学——**收窄而不是调大预算**，三个口子：
+///   menu         只读标题含这个子串的顶层菜单（"File"、"文件"），大小写不敏感
+///   enabled_only 跳过 disabled 的项（连带它下面的子菜单——父项灰掉子项也按不动）
+///   container    从上一次结果里某个菜单项的 ref 往下钻，只回它的子菜单
+/// 三者可叠加。什么都不给时仍是全量，但超过 80 项会附一句 hint 指回这三条路。
 func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
-  refs.reset()
   let app = try resolveApp(params)
   let pid = app.processIdentifier
+  // container 的 ref 出自上一次读取；必须在 refs.reset() 之前解析，重置后它就不存在了
+  var containerRoot: AXUIElement? = nil
+  var scopedTo: String? = nil
+  if let containerRef = params["container"] as? String {
+    guard let (el, cpid) = try refs.lookup(containerRef) else {
+      throw HelperError(
+        "stale_ref: \(containerRef) was never issued by this helper — read the menu first, then "
+          + "pass a ref from its `items`.")
+    }
+    guard cpid == pid else {
+      throw HelperError("container \(containerRef) belongs to pid \(cpid), not \(pid)")
+    }
+    let role = axString(el, kAXRoleAttribute as String) ?? ""
+    guard role == "AXMenuBarItem" || role == "AXMenuItem" || role == "AXMenu" else {
+      throw HelperError(
+        "container \(containerRef) is \(role.isEmpty ? "not a menu element" : role); scope:\"menubar\" "
+          + "drills into menu items only — pass a ref from a previous menubar read.")
+    }
+    containerRoot = el
+    scopedTo = containerRef
+  }
+  refs.reset()
   let axApp = AXUIElementCreateApplication(pid)
   AXUIElementSetMessagingTimeout(axApp, 2.0)
   guard let mb = axAttr(axApp, kAXMenuBarAttribute as String) else {
     throw HelperError("application has no menu bar")
   }
   let maxElements = (params["max_elements"] as? Int) ?? 600
+  let menuFilter = (params["menu"] as? String)?.lowercased()
+  let enabledOnly = (params["enabled_only"] as? Bool) ?? false
 
   func walkMenu(_ el: AXUIElement, path: [String], out: inout [[String: Any]]) {
     if out.count >= maxElements { return }
@@ -3163,11 +3373,15 @@ func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
         let title = axString(child, kAXTitleAttribute as String) ?? ""
         let sub = axChildren(child)
         if title.isEmpty && sub.isEmpty { continue }
+        // 顶层收窄：只在菜单栏这一层（path 为空）按标题挑；挑中的整棵照常走
+        if path.isEmpty, let mf = menuFilter, !title.lowercased().contains(mf) { continue }
+        let disabled = axBool(child, kAXEnabledAttribute as String) == false
+        if enabledOnly && disabled { continue }
         var d: [String: Any] = [
           "ref": refs.register(child, pid: pid),
           "path": (path + [title]).joined(separator: " > "),
         ]
-        if axBool(child, kAXEnabledAttribute as String) == false { d["disabled"] = true }
+        if disabled { d["disabled"] = true }
         if let mark = axString(child, "AXMenuItemMarkChar"), !mark.isEmpty {
           d["checked"] = true
         }
@@ -3189,8 +3403,24 @@ func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
   }
 
   var items: [[String: Any]] = []
-  walkMenu((mb as! AXUIElement), path: [], out: &items)
-  return ["app": appInfo(app), "items": items]
+  if let root = containerRoot {
+    // 下钻：根本身不再重复列出，路径从它的标题接着写
+    let base = axString(root, kAXTitleAttribute as String).map { [$0] } ?? []
+    walkMenu(root, path: base, out: &items)
+  } else {
+    walkMenu((mb as! AXUIElement), path: [], out: &items)
+  }
+  var out: [String: Any] = ["app": appInfo(app), "items": items]
+  if let scopedTo { out["scopedTo"] = scopedTo }
+  if let mf = params["menu"] as? String { out["menu"] = mf }
+  if enabledOnly { out["enabledOnly"] = true }
+  if items.count >= maxElements { out["truncated"] = true }
+  if items.count > 80, menuFilter == nil, containerRoot == nil, !enabledOnly {
+    out["hint"] =
+      "\(items.count) items — narrow instead of paging: menu:\"File\" for one top-level menu, "
+      + "enabled_only:true to drop greyed-out items, or container:<ref of an item> for its submenu."
+  }
+  return out
 }
 
 func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
@@ -3858,8 +4088,18 @@ func cmdActivate(_ params: [String: Any]) throws -> [String: Any] {
 
 func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   guard let name = params["app"] as? String else { throw HelperError("missing app") }
-  // already running? just report it (activate only on request)
-  if let existing = try? resolveApp(["app": name]) {
+  // already running? just report it (activate only on request).
+  // 只把「没有这个应用在跑」当作没跑；别的错误（用户接管、别家托管、授权被拒）原样抛出。
+  // 原来这里是 try?，把它们一并吞成 nil 后接着走拉起路径：对一个用户已接管的应用
+  // open {activate:true}，LaunchServices 会把它直接抬到前台——等于绕过了「接管期间
+  // activate 一律拒绝」那道闸；被拒的授权也会紧接着再问一遍。
+  var existing: NSRunningApplication? = nil
+  do {
+    existing = try resolveApp(["app": name])
+  } catch let e as HelperError where e.message.hasPrefix("no running application") {
+    existing = nil
+  }
+  if let existing {
     if (params["activate"] as? Bool) == true {
       // same focus steal cmdActivate refuses during a takeover — refuse it here too
       noteAgentActivation(existing.processIdentifier)
@@ -3891,6 +4131,12 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
         appURL = candidate
         break
       }
+    }
+    // 别人的 Mac 上应用不一定装在上面四个目录（Setapp、/Applications 的子文件夹、自定义
+    // 位置）。最后问 LaunchServices 自己的数据库——它认得任何注册过的应用，和 `open -a`
+    // 用的是同一份答案。
+    if appURL == nil, let p = NSWorkspace.shared.fullPath(forApplication: name) {
+      appURL = URL(fileURLWithPath: p)
     }
   }
   guard let url = appURL else {
@@ -4153,6 +4399,7 @@ func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
   guard params["pid"] != nil || params["app"] != nil else {
     throw HelperError("refusing to quit the frontmost app implicitly; name it explicitly")
   }
+  let app = try resolveApp(params)
   // the user took manual control precisely to stop the agent — quitting the app
   // out from under them is the worst thing that could still get through
   let ok = app.terminate()  // graceful terminate only — apps may prompt to save; never force
@@ -4383,7 +4630,8 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   // app has (see topAppWindow). The hit test stays as the fallback for the case the
   // window server cannot speak to: a window that is not on screen at all, which
   // this channel is still allowed to click.
-  let hit = elementAtScreenPoint(point, pid: app.processIdentifier)
+  // 删除类闸门刚在 resolveApp 里对同一个点做过这次命中测试，两秒内直接复用
+  let hit = elementAtScreenPointCached(point, pid: app.processIdentifier)
   var dest = topAppWindow(app.processIdentifier, at: point).map { (id: $0.id, origin: $0.frame.origin) }
   if dest == nil, let el = hit, let win = ancestorWindow(el), let wf = elementFrame(win),
     let wid = axWindowID(win), wf.contains(point)
@@ -4523,7 +4771,9 @@ func responsibleHostName() -> String {
 }
 
 func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
-  let app = try resolveApp(params)
+  // 先解析目标、后过闸：下面的静态拒绝（shell / 合成按键）和 not_scriptable 不该先让用户
+  // 回答一次授权或删除确认——那次回答会白问。闸在检查都通过之后过一次。
+  let app = try resolveAppUnrecorded(params)
   let op = (params["op"] as? String) ?? "run"
   if op == "capabilities" {
     currentCommand = "read"  // 只读应用包里的字典，不是动作：过同意闸，不过托管/删除闸
@@ -4591,11 +4841,10 @@ func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
   }
 
   // A script can do anything the app can do, and the label check that guards
-  // clicks has no control to read here — so the SCRIPT TEXT is what gets checked.
-  // Same gate, same human, different evidence.
-  let lowered = script.lowercased()
-  let destructive = ["quit", "delete", "empty the trash", "empty trash", "remove", "close every"]
-  currentCommand = destructive.contains(where: { lowered.contains($0) }) ? "quit" : "click"
+  // clicks has no control to read here — so the SCRIPT TEXT is what gets checked
+  // (destructiveIntent 的 "script" 分支，面板上写的是命中的那个词)。原来把命中的脚本
+  // 冒充成 "quit" 过闸，确认面板上写的是「退出应用」——一条删邮件的脚本被说成退出。
+  // Same gate, same human, different evidence. currentCommand 由 handle() 设成 "script"。
   noteAction(pid: app.processIdentifier)
   try enforceBoundaries(pid: app.processIdentifier)
 
@@ -4679,8 +4928,16 @@ func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
   DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+  // 两条管道并行读：先把 stdout 读到头再读 stderr，脚本往 stderr 写满 64KB（管道缓冲）
+  // 就会卡住等我们，我们又在等它的 stdout——互相等到看门狗把它杀掉，报成超时。
+  var errData = Data()
+  let errDone = DispatchSemaphore(value: 0)
+  DispatchQueue.global().async {
+    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    errDone.signal()
+  }
   let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-  let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+  errDone.wait()
   proc.waitUntilExit()
   watchdog.cancel()
 
@@ -4830,7 +5087,8 @@ func cmdLog(_ params: [String: Any]) throws -> [String: Any] {
   ]
   let pipe = Pipe()
   proc.standardOutput = pipe
-  proc.standardError = Pipe()
+  // 没人读的 Pipe 写满 64KB 就会让 `log show` 卡住直到看门狗杀它；stderr 这里用不着，直接丢
+  proc.standardError = FileHandle.nullDevice
   try proc.run()
   // `log show` occasionally takes a long time on a busy machine; a wait with no
   // ceiling would hand the whole helper over to it.
@@ -6342,6 +6600,7 @@ final class OverlayManager: NSObject {
     syncOrderTimer()  // same lifecycle: both run only while something is locked
     publishBlockSnapshot()
     shared.persistLocks()  // survive this process being reaped — see persistLocks
+    shared.publish()  // 锁一变就发布，别等 1.6s 的慢拍：面板和别家 agent 读的是这份文件
     statusBar.refreshTitle()  // the badge is the at-a-glance answer; keep it true
     let wantTap = locks.values.contains { $0.blockKeyboard }
     if wantTap && tap == nil { installTap() }
@@ -6649,7 +6908,9 @@ func governingPids(_ pid: pid_t) -> [pid_t] {
   if let resp = responsiblePid(pid), !out.contains(resp) { out.append(resp) }
   if let path = processPath(pid), let range = path.range(of: ".app/") {
     let bundle = String(path[..<range.lowerBound]) + ".app"
-    let owner = NSWorkspace.shared.runningApplications.first {
+    // 走 runningApps()（经主线程）：从 stdin 线程直读 runningApplications 拿到的是进程
+    // 启动时的快照（DESIGN 第 17 条），helper 起来之后启动的宿主永远认不出来。
+    let owner = runningApps().first {
       $0.bundleURL?.path == bundle || $0.bundleURL.map { u in bundle.hasPrefix(u.path) } == true
     }
     if let opid = owner?.processIdentifier, !out.contains(opid) { out.append(opid) }
@@ -6994,10 +7255,10 @@ func elementAtScreenPoint(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
   let app = AXUIElementCreateApplication(pid)
   AXUIElementSetMessagingTimeout(app, 1.0)
   func contains(_ el: AXUIElement) -> Bool {
-    guard let p = axPoint(el, kAXPositionAttribute as String),
-      let z = axSize(el, kAXSizeAttribute as String)
+    // 位置和尺寸一次批读（原来两次往返），每个候选子元素都要问一遍
+    guard let f = AXBatch(el, [kAXPositionAttribute as String, kAXSizeAttribute as String]).frame
     else { return false }
-    return CGRect(origin: p, size: z).contains(point)
+    return f.contains(point)
   }
   /// Deepest element whose frame contains the point; among siblings that both
   /// contain it, one with a usable identity (label or actions) beats a bare
@@ -7032,6 +7293,21 @@ func elementAtScreenPoint(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
   return nil
 }
 
+/// 坐标点击的命中测试结果，缓存两秒。删除类闸门在目标解析时做一次（读控件标签），紧接着
+/// cmdClickAt 又要做一次来定投递窗口——同一个点、同一棵树，走两遍 O(节点) 的 IPC（那个函数
+/// 是逐层按 frame 包含下降的，每个候选子元素一次往返）。闸门与点击之间隔着一次确认面板
+/// （最长 60s）时超过两秒就重算，不拿旧树当新树。只在 stdin 线程上用。
+var lastPointHit: (pid: pid_t, point: CGPoint, el: AXUIElement?, at: Date)? = nil
+
+func elementAtScreenPointCached(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
+  if let c = lastPointHit, c.pid == pid, c.point == point, Date().timeIntervalSince(c.at) < 2 {
+    return c.el
+  }
+  let el = elementAtScreenPoint(point, pid: pid)
+  lastPointHit = (pid, point, el, Date())
+  return el
+}
+
 /// What — if anything — is irreversible about the command in flight. Returns a
 /// short line for the panel plus the label that triggered it, or nil.
 func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label: String)? {
@@ -7060,6 +7336,13 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
   case "click":
     guard let el = element else { return nil }
     return labelledIntent(el)
+  case "script":
+    // 脚本没有控件标签可读，证据是脚本正文。词表是子串匹配（不像控件标签那样前缀锚定）：
+    // 一段脚本里 "delete" 出现在哪都算——这里宁可多问。
+    let src = ((currentParams["script"] as? String) ?? "").lowercased()
+    let terms = ["quit", "delete", "empty the trash", "empty trash", "remove", "close every"]
+    guard let hit = terms.first(where: { src.contains($0) }) else { return nil }
+    return ("运行一段含「\(hit)」的脚本 / run a script that says \"\(hit)\"", hit)
   case "click_at":
     // The coordinate path. Same vocabulary, same matcher, same answer as
     // click(ref) on whatever is actually at that pixel — reusing them is the point,
@@ -7068,7 +7351,7 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
     guard let x = currentParams["x"] as? Double, let y = currentParams["y"] as? Double
     else { return nil }
     let point = CGPoint(x: x, y: y)
-    guard let el = elementAtScreenPoint(point, pid: pid) else {
+    guard let el = elementAtScreenPointCached(point, pid: pid) else {
       // FAIL CLOSED. The click could land, and there is no evidence either way —
       // on precisely the path that exists to be aimed by raw coordinate. Absence
       // of a label is not absence of consequence. The cost is bounded: one
@@ -7626,10 +7909,14 @@ func guardAppConsent(_ pid: pid_t) throws {
 /// Order matters: the takeover and custody checks run first, so an operation that
 /// is going to be refused anyway never puts a question in front of the user.
 func guardDestructiveConfirmed(pid: pid_t, element: AXUIElement?) throws {
+  // allow 模式先判：按坐标点击的意图判定要走一遍应用的树（O(节点) 次 IPC），模式已经是
+  // 「不问直接放行」时那趟白走。deny 与 ask 都要意图文案，照旧算意图。
+  let mode = effectiveDestructiveMode()
+  if mode == .allow { return }
   guard let intent = destructiveIntent(pid: pid, element: element) else { return }
   let app = NSRunningApplication(processIdentifier: pid)
   let who = app?.localizedName ?? app?.bundleIdentifier ?? "pid \(pid)"
-  switch effectiveDestructiveMode() {
+  switch mode {
   case .allow:
     return
   case .deny:
@@ -7808,10 +8095,12 @@ let stateDirURL: URL = agentsDirURL.deletingLastPathComponent()
 
 /// The user's hand-edited text-input policy lives directly in the state dir.
 ///
-/// SECURITY INVARIANT: this file is READ-ONLY to the helper and is never exposed,
-/// read, or written by ANY desktop_* command — a gate the agent can edit through
-/// its own tool surface is not a gate. The only reader is textInputRefused (the
-/// gate itself); the user edits it by hand. Do not add a tool that touches it.
+/// SECURITY INVARIANT: this file is never exposed, read, or written by ANY
+/// desktop_* command — a gate the agent can edit through its own tool surface is
+/// not a gate. Its readers are the three gates themselves (textInputRefused,
+/// configDestructiveMode, configAppConsent) and the overview's consent lookup; its
+/// one writer besides the user's editor is consentGrantForever, reached only by a
+/// human's click on 永久允许. Do not add a tool that touches it.
 func configFileURL() -> URL { stateDirURL.appendingPathComponent("config.json") }
 
 /// Write owner-only. `Data.write(to:)` obeys the umask (0644 on a default macOS
@@ -7847,6 +8136,21 @@ final class SharedState {
 
   private var selfFile: URL {
     agentsDir().appendingPathComponent("\(safeSession).json")
+  }
+
+  /// 面板读空时的取证行（见 menuNeedsUpdate）：自己的注册文件在不在、里面几条、
+  /// 本进程是不是面板宿主、目录里一共几个 json。
+  func forensics() -> String {
+    let fm = FileManager.default
+    let mine = selfFile
+    var entries = "absent"
+    if let data = try? Data(contentsOf: mine),
+      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    {
+      entries = "\(((obj["entries"] as? [[String: Any]]) ?? []).count) entries"
+    }
+    let files = ((try? fm.contentsOfDirectory(atPath: agentsDir().path)) ?? []).filter { $0.hasSuffix(".json") }
+    return "self=\(mine.lastPathComponent):\(entries) isOwner=\(isOwner) jsonFiles=\(files.count) lastPayloadBytes=\(lastPayload.utf8.count)"
   }
   private var inboxFile: URL {
     agentsDir().appendingPathComponent("\(safeSession).cmd")
@@ -8082,6 +8386,12 @@ final class SharedState {
     for row in (obj["locks"] as? [[String: Any]]) ?? [] {
       guard let pidNum = row["pid"] as? Int, let name = row["name"] as? String else { continue }
       let pid = pid_t(pidNum)
+      // identify 会来好几次（server 为拿对话标题重发）。已经持有的锁不再走一遍 lock()：
+      // 那条路会把 mode 先重置成 agent 再改回 user，中间那一瞬快照写成「挡键盘」。
+      if overlays.locks[pid] != nil {
+        restoreReport.append("\(name): already held")
+        continue
+      }
       guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
         restoreReport.append("\(name): process \(pidNum) is gone")
         continue
@@ -8353,7 +8663,12 @@ final class SharedState {
     let me = Int(ProcessInfo.processInfo.processIdentifier)
     // `everything()` already reaps files whose owner process is gone, so this is
     // the live set. We publish before this runs, so we are in it.
-    let livePids = everything().compactMap { $0.identity.helperPid }.filter { $0 > 0 }
+    // 这一趟扫出来的结果顺手喂给徽章的缓存：同一个慢拍里 refreshTitle 紧跟着要读一次，
+    // 缓存到期就再扫一遍目录——一拍两次扫盘没有理由。
+    let all = everything()
+    cache = all
+    cachedAt = Date()
+    let livePids = all.compactMap { $0.identity.helperPid }.filter { $0 > 0 }
     guard let lowest = livePids.min() else {
       // Nobody is published yet (our own first tick). Draw, rather than leaving the
       // machine with no panel at all; the next tick settles it.
@@ -8438,35 +8753,37 @@ final class SharedState {
 let shared = SharedState()
 
 func cmdIdentify(_ params: [String: Any]) -> [String: Any] {
-  identity.agent = (params["agent"] as? String) ?? identity.agent
-  identity.agentVersion = (params["agentVersion"] as? String) ?? ""
-  identity.surface = (params["surface"] as? String) ?? ""
-  identity.workspace = (params["workspace"] as? String) ?? ""
-  identity.conversationTitle = (params["conversationTitle"] as? String) ?? ""
-  identity.session = (params["session"] as? String) ?? ""
-  if let s = params["startedAt"] as? String, let d = ISO8601DateFormatter().date(from: s) {
-    identity.startedAt = d
-  }
-  // Only now do we know which session's belongings are ours to reclaim.
-  onMain {
+  // identity 由主线程读（publish、面板、确认面板的来源行）——写也在主线程上做，不在 stdin
+  // 线程上改一个主线程正在读的结构体。
+  let (agent, session, restored, report): (String, String, Int, [String]) = onMain {
+    identity.agent = (params["agent"] as? String) ?? identity.agent
+    identity.agentVersion = (params["agentVersion"] as? String) ?? ""
+    identity.surface = (params["surface"] as? String) ?? ""
+    identity.workspace = (params["workspace"] as? String) ?? ""
+    identity.conversationTitle = (params["conversationTitle"] as? String) ?? ""
+    identity.session = (params["session"] as? String) ?? ""
+    if let s = params["startedAt"] as? String, let d = ISO8601DateFormatter().date(from: s) {
+      identity.startedAt = d
+    }
+    // Only now do we know which session's belongings are ours to reclaim.
     shared.restoreLocks()
     shared.restoreDestructive()
     shared.publish()
+    return (identity.agent, identity.session, overlays.locks.count, shared.restoreReport)
   }
-  return [
-    "agent": identity.agent, "session": identity.session,
-    "restored": onMain { overlays.locks.count },
-    "restoreReport": onMain { shared.restoreReport },
-  ]
+  return ["agent": agent, "session": session, "restored": restored, "restoreReport": report]
 }
 
 func cmdSetLabel(_ params: [String: Any]) throws -> [String: Any] {
   guard let label = params["label"] as? String, !label.isEmpty else {
     throw HelperError("missing label")
   }
-  identity.label = String(label.prefix(60))
-  onMain { shared.publish() }
-  return ["label": identity.label, "conversation": identity.conversation]
+  let (set, conversation): (String, String) = onMain {
+    identity.label = String(label.prefix(60))
+    shared.publish()
+    return (identity.label, identity.conversation)
+  }
+  return ["label": set, "conversation": conversation]
 }
 
 // MARK: - menu bar panel
@@ -8596,6 +8913,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // Everything every agent on this machine is doing, not just this helper's
     // share — a panel that could only speak for one agent would leave the user
     // exactly as unable to account for their windows as before.
+    // 面板读的是落盘的共享状态，而锁是先进内存、下一个慢拍（1.6s）才发布的；面板恰好在
+    // 这个窗口里重建就会读到「自己 0 条」（OPEN-FLAKES §2，取证行抓到过两次：
+    // `self=…:0 entries isOwner=true locks=1`）。手里有东西就先发布一次再读，读写同在主线程。
+    if !overlays.locks.isEmpty || !agentOpenedPids.isEmpty { shared.publish() }
     let all = shared.everything()
     let total = all.reduce(0) { $0 + $1.entries.count }
 
@@ -8620,6 +8941,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     if pendingRows > 0 { menu.addItem(.separator()) }
 
     if total == 0 {
+      // 面板空态本该只在真没托管时出现。takeover 套件里它偶发在托管着一个应用的时候
+      // 出现（约 1/3，docs/OPEN-FLAKES.md §2），而那一刻缺的正是「本进程有没有把自己
+      // 发布出去、isOwner 是不是真的」这两样。留一行到 stderr（跑测时进套件日志），
+      // 下次红时直接读它，不用再复现。
+      if !overlays.locks.isEmpty || !agentOpenedPids.isEmpty {
+        FileHandle.standardError.write(
+          ("axd: panel read EMPTY while managing something — " + shared.forensics()
+            + " locks=\(overlays.locks.count) opened=\(agentOpenedPids.count)\n").data(using: .utf8)!)
+      }
       menu.addItem(row("没有 agent 在操作任何应用", "agent 开始操作时会出现在这里"))
       return
     }
@@ -9015,44 +9345,51 @@ func cmdLockStatus(_ params: [String: Any]) -> [String: Any] {
   // Apps the agent launched but never locked: the user sees these in the menu bar
   // panel as "not yours", so the agent should be able to see the same list rather
   // than losing track of windows it opened.
-  let lockedPids = onMain { Set(overlays.locks.keys) }
-  let opened = agentOpenedPids
-    .filter { !lockedPids.contains($0) }
-    .compactMap { NSRunningApplication(processIdentifier: $0) }
-    .filter { !$0.isTerminated }
-    .map { app -> [String: Any] in
-      var d = appInfo(app)
-      if let a = lastActionByPid[app.processIdentifier] {
-        d["doing"] = a.verb
-        d["secondsAgo"] = Int(Date().timeIntervalSince(a.at))
+  // agentOpenedPids / lastActionByPid / identity 都是主线程的东西，整段在主线程上读
+  let opened: [[String: Any]] = onMain {
+    let lockedPids = Set(overlays.locks.keys)
+    return agentOpenedPids
+      .filter { !lockedPids.contains($0) }
+      .compactMap { NSRunningApplication(processIdentifier: $0) }
+      .filter { !$0.isTerminated }
+      .map { app -> [String: Any] in
+        var d = appInfo(app)
+        if let a = lastActionByPid[app.processIdentifier] {
+          d["doing"] = a.verb
+          d["secondsAgo"] = Int(Date().timeIntervalSince(a.at))
+        }
+        return d
       }
-      return d
-    }
+  }
   // Who this session is, and what every OTHER agent on the machine is holding.
   // An agent that cannot see the others will happily start driving a window a
   // different conversation is already in the middle of.
-  let others = onMain { shared.everything() }
-    .filter { $0.identity.session != identity.session }
-    .map { g -> [String: Any] in
-      [
-        "agent": g.identity.agent,
-        "origin": g.identity.origin,
-        "conversation": g.identity.conversation,
-        "session": g.identity.session,
-        "apps": g.entries.map { e -> [String: Any] in
-          ["pid": e.pid, "name": e.name, "state": e.state, "doing": e.doing]
-        },
-      ]
-    }
-  return [
-    "locks": onMain { overlays.status() },
-    "openedByAgent": opened,
-    "me": [
+  let (me, others): ([String: Any], [[String: Any]]) = onMain {
+    let others = shared.everything()
+      .filter { $0.identity.session != identity.session }
+      .map { g -> [String: Any] in
+        [
+          "agent": g.identity.agent,
+          "origin": g.identity.origin,
+          "conversation": g.identity.conversation,
+          "session": g.identity.session,
+          "apps": g.entries.map { e -> [String: Any] in
+            ["pid": e.pid, "name": e.name, "state": e.state, "doing": e.doing]
+          },
+        ]
+      }
+    let me: [String: Any] = [
       "agent": identity.agent, "session": identity.session,
       "conversation": identity.conversation, "label": identity.label,
       "origin": identity.origin, "workspace": identity.workspace,
       "conversationTitle": identity.conversationTitle,
-    ],
+    ]
+    return (me, others)
+  }
+  return [
+    "locks": onMain { overlays.status() },
+    "openedByAgent": opened,
+    "me": me,
     "otherAgents": others,
   ]
 }
@@ -9190,8 +9527,11 @@ func windowServerWindows(includeOtherSpaces: Bool) -> [WSWindow] {
 /// Has this app's consent already been answered, WITHOUT asking anybody?
 /// Deliberately not a call into guardAppConsent: that function's job is to put the
 /// question to a person, and the survey's whole contract is that it never does.
-func appConsentAlreadyGranted(_ pid: pid_t) -> Bool {
-  let policy = configAppConsent()
+func appConsentAlreadyGranted(
+  _ pid: pid_t, policy: (mode: String, allow: [String], deny: [String])? = nil
+) -> Bool {
+  // 总览对每个应用问一次；配置文件读一遍就够，调用方可以把读好的传进来
+  let policy = policy ?? configAppConsent()
   if policy.mode == "off" { return true }
   let app = NSRunningApplication(processIdentifier: pid)
   let bid = (app?.bundleIdentifier ?? "").lowercased()
@@ -9264,6 +9604,8 @@ func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
   var apps: [[String: Any]] = []
   var axReadCount = 0
   var consentPending = 0
+  let consentPolicy = configAppConsent()  // 一次总览读一遍配置，不是每个应用读一遍
+  let trusted = AXIsProcessTrusted()
 
   // Every app the window server knows a window for, plus every ordinary app —
   // union, because either list alone lies in a direction that matters: an app can
@@ -9290,7 +9632,7 @@ func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
     var axByID: [CGWindowID: AXUIElement] = [:]
     var axExtra: [AXUIElement] = []
     var focusedID: CGWindowID? = nil
-    let mayRead = AXIsProcessTrusted() && appConsentAlreadyGranted(pid)
+    let mayRead = trusted && appConsentAlreadyGranted(pid, policy: consentPolicy)
     if mayRead && (!wins.isEmpty || includeWindowless || isFront) {
       axReadCount += 1
       let axApp = AXUIElementCreateApplication(pid)
@@ -9416,11 +9758,20 @@ func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
   }
 
   var notes: [String] = []
-  if !AXIsProcessTrusted() {
+  if !trusted {
     notes.append(
       "accessibility is NOT granted, so every window here is the window server's account only: "
         + "no titles from the app, no modal/minimized flags, and nothing can be read or clicked "
         + "until it is granted in System Settings > Privacy & Security > Accessibility.")
+  }
+  // 窗口服务器的标题（kCGWindowName）要屏幕录制授权才给。一台新 Mac 上没这项授权时，
+  // 未授权应用的窗口全是无题的——不说清楚，读起来像总览自己坏了。
+  if !CGPreflightScreenCaptureAccess() {
+    notes.append(
+      "Screen Recording is NOT granted, so the window server returns no window titles: only "
+        + "apps read through accessibility (axRead) carry a title here. Granting it (System Settings "
+        + "> Privacy & Security > Screen Recording, to the host app that launched the MCP server) "
+        + "fills titles in for every app; nothing else in this tool needs that grant.")
   }
   if consentPending > 0 {
     notes.append(
@@ -9502,14 +9853,21 @@ let RW_CHILD_ATTRS: [String] = [
 /// Every child list this element implements, deduplicated, AXChildren order kept
 /// first so the tree still reads in the order the app draws it.
 func childrenUnion(_ el: AXUIElement) -> [AXUIElement] {
+  childrenUnion(from: AXBatch(el, RW_CHILD_ATTRS))
+}
+
+/// 九个子列表属性一次批读（原来是九次往返，其中多数答 attributeUnsupported）。
+func childrenUnion(from b: AXBatch) -> [AXUIElement] {
   var out: [AXUIElement] = []
   var seen = Set<ElementKey>()
   for name in RW_CHILD_ATTRS {
-    guard let v = axAttr(el, name), let kids = v as? [AXUIElement] else { continue }
-    for k in kids where seen.insert(ElementKey(el: k)).inserted { out.append(k) }
+    for k in b.elements(name) where seen.insert(ElementKey(el: k)).inserted { out.append(k) }
   }
   return out
 }
+
+/// read_window 每个节点的一次批读：描述用的那批加九个子列表。
+let RW_BATCH_ATTRS: [String] = NODE_BATCH_ATTRS + RW_CHILD_ATTRS.filter { !NODE_BATCH_ATTRS.contains($0) }
 
 /// Roles that are legitimately opaque leaves versus roles that should have had
 /// something inside them. A big empty AXGroup is the signature of a rendering
@@ -9551,24 +9909,25 @@ struct ReadWindowState {
 /// One node, described for a structural read: what it is, where it is, what can
 /// be done to it, and how to get back to it.
 func rwDescribe(
-  _ el: AXUIElement, pid: pid_t, role: String, path: String, opts: ReadWindowOpts
+  _ el: AXUIElement, pid: pid_t, role: String, path: String, opts: ReadWindowOpts,
+  batch b: AXBatch
 ) -> [String: Any] {
   var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role, "path": path]
-  if let sub = axString(el, kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
+  if let sub = b.string(kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
     d["subrole"] = sub
   }
-  if let n = nodeName(el) { d["name"] = String(n.prefix(opts.full ? 400 : 160)) }
-  if let desc = axString(el, kAXDescriptionAttribute as String), !desc.isEmpty,
+  if let n = nodeName(from: b) { d["name"] = String(n.prefix(opts.full ? 400 : 160)) }
+  if let desc = b.string(kAXDescriptionAttribute as String), !desc.isEmpty,
     desc != (d["name"] as? String)
   {
     d["desc"] = String(desc.prefix(opts.full ? 400 : 160))
   }
-  if let v = axString(el, kAXValueAttribute as String), !v.isEmpty {
+  if let v = b.string(kAXValueAttribute as String), !v.isEmpty {
     d["value"] = String(v.prefix(opts.full ? 400 : 160))
   }
   // Same rule visibleRect applies — clipped to the window, then to a display —
   // but with the window handed in rather than rediscovered per node.
-  if let f = elementFrame(el) {
+  if let f = b.frame {
     d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
     var r = f
     if let wf = opts.windowFrame {
@@ -9580,7 +9939,7 @@ func rwDescribe(
   } else {
     d["offscreen"] = true
   }
-  let cap = capability(el, role: role)
+  let cap = capability(el, role: role, batch: b)
   // Deduplicated: Qt's bridge advertises AXIncrement/AXDecrement twice on every
   // scroll bar (measured on 剪映), and a list that repeats itself reads as two
   // different things an agent could do.
@@ -9590,9 +9949,9 @@ func rwDescribe(
   if !notable.isEmpty { d["actions"] = notable.map { $0.replacingOccurrences(of: "AX", with: "") } }
   if cap.selectable { d["selectable"] = true }
   if cap.editable { d["editable"] = true }
-  if axBool(el, kAXEnabledAttribute as String) == false { d["disabled"] = true }
-  if axBool(el, kAXFocusedAttribute as String) == true { d["focused"] = true }
-  if cap.selectable, axBool(el, kAXSelectedAttribute as String) == true { d["selected"] = true }
+  if b.bool(kAXEnabledAttribute as String) == false { d["disabled"] = true }
+  if b.bool(kAXFocusedAttribute as String) == true { d["focused"] = true }
+  if cap.selectable, b.bool(kAXSelectedAttribute as String) == true { d["selected"] = true }
   return d
 }
 
@@ -9600,7 +9959,9 @@ func rwWalk(
   _ el: AXUIElement, pid: pid_t, depth: Int, path: String, opts: ReadWindowOpts,
   state: inout ReadWindowState
 ) -> [String: Any]? {
-  guard let role = axString(el, kAXRoleAttribute as String) else { return nil }
+  // 一个节点一次批读（描述属性 + 九个子列表），原来是二十来次往返——见 AXBatch。
+  let b = AXBatch(el, RW_BATCH_ATTRS)
+  guard let role = b.string(kAXRoleAttribute as String) else { return nil }
   state.visited += 1
   state.seen.insert(ElementKey(el: el))
   // Checked on EVERY node, not every Nth. A single attribute read can block for
@@ -9615,19 +9976,19 @@ func rwWalk(
     state.truncated = true
     return nil
   }
-  let kids = childrenUnion(el)
+  let kids = childrenUnion(from: b)
   // include_inert:false is the desktop_query lens — actionable things only. It is
   // NOT the default here, and the comment above says why: on a Qt app that lens
   // deletes the entire timeline and then reports the read as complete.
-  if !opts.includeInert, kids.isEmpty, !capability(el, role: role).isActionable { return nil }
-  var d = rwDescribe(el, pid: pid, role: role, path: path, opts: opts)
+  if !opts.includeInert, kids.isEmpty, !capability(el, role: role, batch: b).isActionable { return nil }
+  var d = rwDescribe(el, pid: pid, role: role, path: path, opts: opts, batch: b)
   state.emitted += 1
 
   if kids.isEmpty {
     // A leaf that covers real estate and whose role promises structure is not a
     // leaf — it is a region this API cannot see into. Reported as such, never as
     // "empty": those are different facts and only one of them is knowable here.
-    if RW_SHOULD_HAVE_CHILDREN.contains(role), let f = elementFrame(el),
+    if RW_SHOULD_HAVE_CHILDREN.contains(role), let f = b.frame,
       f.width * f.height >= 40000
     {
       d["opaque"] = true
@@ -9729,8 +10090,9 @@ func rwHitTestSweep(
       if reachedWalked {
         // Inside the window we walked, and the walk never reached it: this is the
         // enumeration gap, caught.
-        let role = axString(e, kAXRoleAttribute as String) ?? "?"
-        var d = rwDescribe(e, pid: pid, role: role, path: "", opts: opts)
+        let eb = AXBatch(e, NODE_BATCH_ATTRS)
+        let role = eb.string(kAXRoleAttribute as String) ?? "?"
+        var d = rwDescribe(e, pid: pid, role: role, path: "", opts: opts, batch: eb)
         d["via"] = "hit_test"
         d["at"] = [Int(x), Int(y)]
         d.removeValue(forKey: "path")
@@ -10051,9 +10413,21 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
 }
 
 func emit(_ obj: [String: Any]) {
-  guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
-  FileHandle.standardOutput.write(data)
-  FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+  if let data = try? JSONSerialization.data(withJSONObject: obj) {
+    FileHandle.standardOutput.write(data)
+    FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+    return
+  }
+  // 结果里混进了 JSON 放不下的值（NaN、非字符串键……）。原来这里静默不答，server 那头要等到
+  // 30–90 秒超时才知道；一句错误比一次无声的等待强。
+  let fallback: [String: Any] = [
+    "id": obj["id"] ?? NSNull(), "ok": false,
+    "error": "helper produced a result JSON cannot encode; this is a helper bug — report the command",
+  ]
+  if let data = try? JSONSerialization.data(withJSONObject: fallback) {
+    FileHandle.standardOutput.write(data)
+    FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+  }
 }
 
 setbuf(stdout, nil)

@@ -10,7 +10,7 @@
 //   native apps, dialogs, menus  -> agent-on-mac (desktop_* tools, AX tree)
 
 import { spawn } from "node:child_process";
-import { readFileSync, existsSync, unlinkSync } from "node:fs";
+import { readFileSync, existsSync, unlinkSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -82,6 +82,10 @@ function ensureHelper() {
     );
   }
   child = spawn(HELPER, [], { stdio: ["pipe", "pipe", "inherit"] });
+  // helper 退出与下一次写入之间有一条缝：写进一条已经关闭的管道会在 stdin 流上发 'error'
+  // （EPIPE），没有监听器就是未捕获异常，把整个 server 带崩。'exit' 处理器随后会把 child
+  // 置空、下一次调用重新拉起，所以这里只要不崩就够了。
+  child.stdin.on("error", () => {});
   helperReader = createInterface({ input: child.stdout });
   helperReader.on("line", (line) => {
     let msg;
@@ -208,7 +212,19 @@ const TOOLS = [
           description:
             "window (default, the focused one) / app (every window — resolved through" +
             " focused+main+AXWindows, so an app whose AXWindows is empty still reads) / menubar" +
-            " (the menu bar, whose items carry Press actions like any other node).",
+            " (the menu bar, whose items carry Press actions like any other node; narrow it with" +
+            " `menu`, `enabled_only` or `container` — a full read is ~250 items).",
+        },
+        menu: {
+          type: "string",
+          description:
+            "scope:\"menubar\" only: read just the top-level menu whose title contains this" +
+            " (\"File\", \"文件\"), case-insensitive.",
+        },
+        enabled_only: {
+          type: "boolean",
+          description:
+            "scope:\"menubar\" only: drop greyed-out items (and their submenus). Default false.",
         },
         window: { description: "Window index (from scope:\"app\") or title substring." },
         container: {
@@ -614,7 +630,7 @@ const TOOLS = [
       " dictionary says what the app HAS, one layer above the interface, and it needs no window" +
       " to be visible and takes no focus." +
       " Ask first: {op:\"capabilities\"} says whether this app has a dictionary at all and where" +
-      " it is — measured on a normal Mac, roughly a quarter of installed apps do (the" +
+      " it is — on the machine this was measured on, roughly a quarter of installed apps did (the" +
       " productivity ones mostly; chat and Electron apps mostly do not). An app without one" +
       " is told to you as not_scriptable, never as an empty result." +
       " AppleScript by default (your script is wrapped in `tell application \"X\"`; pass" +
@@ -963,6 +979,46 @@ const OP_DEFAULTS = { desktop_app: "list", desktop_session: "status", desktop_po
 // 舞台是 desktop_session 下的一组子动作：helper 那边是五条 stage_* 命令。
 const STAGE_ACTIONS = ["create", "move", "release", "status", "pip"];
 
+// Which parameters each op actually reads. A parameter the op does not know is
+// REFUSED, not dropped: desktop_session {label:"…"} without op:"label" used to run
+// the default status op successfully, label unset, nothing said — the agent
+// believed it had named the task (docs/FIELD-TEST.md §4). Same rule as
+// install.mjs's parseFlags for a misspelt flag. `app`/`pid` are accepted by every
+// op (they are the tool-wide target props, harmless where unused).
+const OP_PARAMS = {
+  desktop_app: {
+    list: [], windows: [], open: ["activate"], activate: [], quit: [], status: [],
+    log: ["seconds", "lines"],
+  },
+  desktop_session: {
+    hold: ["keyboard", "reclaim"], release: [], status: [], label: ["label"],
+  },
+  desktop_pointer: {
+    click: ["ref", "selector", "x", "y", "clicks", "button"],
+    drag: [
+      "from_ref", "from_selector", "from_x", "from_y",
+      "to_ref", "to_selector", "to_x", "to_y",
+    ],
+    scroll: ["ref", "selector", "x", "y", "dx", "dy"],
+  },
+};
+function rejectUnknownParams(name, op, params) {
+  const table = OP_PARAMS[name];
+  if (!table || !table[op]) return;
+  const allowed = new Set(["app", "pid", ...table[op]]);
+  const unknown = Object.keys(params).filter((k) => !allowed.has(k));
+  if (!unknown.length) return;
+  const owners = unknown.map((k) => {
+    const ops = Object.keys(table).filter((o) => table[o].includes(k));
+    return ops.length ? `"${k}" belongs to op:"${ops.join('" | "')}"` : `"${k}" is not a parameter of ${name}`;
+  });
+  throw new Error(
+    `${name} op:"${op}" does not take ${unknown.map((k) => `"${k}"`).join(", ")} — ` +
+      `${owners.join("; ")}. Refused rather than ignored: the call would otherwise ` +
+      `succeed without doing what the extra parameter asked for. Nothing was run.`
+  );
+}
+
 /// Rewrites a call on an op-shaped tool into the helper command + params it wants.
 /// Returns [cmd, params] or null when the tool is not op-shaped.
 function routeOp(name, args) {
@@ -985,6 +1041,7 @@ function routeOp(name, args) {
   }
   const params = { ...args };
   delete params.op;
+  rejectUnknownParams(name, op, params);
   // A pointer click with a ref goes through the ref-addressed path so the element
   // is hit-tested and the consent/destructive gates see the control's LABEL —
   // click_at would only have coordinates.
@@ -1139,6 +1196,8 @@ const safeEnd = (step, info) => {
  * 问题的关键证据，也是本项目已知的头号失败模式（见 DESIGN.md 的干扰检测）。
  */
 async function probeContext(args) {
+  // trace 关掉时这一趟 `apps` 往返没有读者：每次工具调用（batch 里每一步）都白付一次
+  if (!TRACE_ON) return null;
   try {
     const { apps } = await helperCall("apps", {});
     const front = apps.find((a) => a.frontmost);
@@ -1348,6 +1407,7 @@ async function callToolInner(name, args) {
   const cmd = routed ? routed[0] : TOOL_TO_CMD[name];
   if (!cmd) throw new Error(`unknown tool ${name}`);
   const data = markFromApp(name, await helperCall(cmd, routed ? routed[1] : args || {}));
+  if (cmd === "health" && data && typeof data === "object") attachRuntimeAge(data);
   if (name === "desktop_screenshot" && data.path) {
     const png = readFileSync(data.path);
     try {
@@ -1361,6 +1421,34 @@ async function callToolInner(name, args) {
     };
   }
   return data;
+}
+
+// How old is the code the agent is actually talking to. Clients run the copy in
+// ~/.agent-on-mac/runtime, which only changes when install is re-run: in the
+// field test the two tools added that day did not exist in the connected client,
+// and nothing said so (docs/FIELD-TEST.md §5). The helper reports its own link-time
+// stamp; this side reports where server.mjs is and when that file was last
+// written (install copies it, so for a runtime copy that is the install time).
+// Two stamps, because the two can disagree — that is information too.
+function attachRuntimeAge(data) {
+  const serverPath = fileURLToPath(import.meta.url);
+  let serverModifiedAt = "unknown";
+  try {
+    serverModifiedAt = statSync(serverPath).mtime.toISOString();
+  } catch {}
+  data.runtime = {
+    serverPath,
+    serverModifiedAt,
+    helperPath: data.helperPath,
+    helperBuiltAt: data.helperBuiltAt,
+    helperBuiltAtSource: data.helperBuiltAtSource,
+    note:
+      "Clients run the runtime copy, not the repository. If the repository is newer than" +
+      " these stamps, re-run scripts/install.mjs (or `agent-on-mac install`) and restart the client.",
+  };
+  delete data.helperPath;
+  delete data.helperBuiltAt;
+  delete data.helperBuiltAtSource;
 }
 
 // ----------------------------------------------------------------- MCP plumbing
