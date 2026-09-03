@@ -639,10 +639,11 @@ const TOOLS = [
         ...TARGET_PROPS,
         op: {
           type: "string",
-          enum: ["run", "capabilities"],
+          enum: ["run", "capabilities", "shortcuts", "shortcut_run"],
           description: "Default run.",
         },
         script: { type: "string", description: "The script source." },
+        name: { type: "string", description: "op shortcut_run: the shortcut's name as listed by op shortcuts." },
         language: {
           type: "string",
           enum: ["applescript", "javascript"],
@@ -737,7 +738,14 @@ const TOOLS = [
       " guessed from symbols) ·" +
       " log (what the app itself wrote to the unified log — the desktop's console:" +
       " use it when an action seemed to land but nothing happened, to tell \"never" +
-      " arrived\" from \"arrived and threw\")." +
+      " arrived\" from \"arrived and threw\") ·" +
+      " stack (which UI toolkit this app is built on — electron / cef / qt / flutter / jvm /" +
+      " catalyst / tauri / native, decided from its bundle and binary, never from its name —" +
+      " and every channel into it with its status and foreground cost: cdp, sdef, App Intents," +
+      " URL scheme, JetBrains REST (probed read-only), AX. Its `routes` are the order to try." +
+      " list and desktop_overview carry a short `stack` + `channels` per app; measured coverage" +
+      " per stack is in docs/STACKS.md: Electron and Tauri expose a shell only through AX," +
+      " Flutter and JVM expose everything but take seconds per read, Qt exposes controls only)." +
       " After open, wait for the UI with desktop_query {until:{mode:\"appear\"}}." +
       DESTRUCTIVE_NOTE,
     inputSchema: {
@@ -746,7 +754,7 @@ const TOOLS = [
         ...TARGET_PROPS,
         op: {
           type: "string",
-          enum: ["list", "windows", "open", "activate", "quit", "status", "log"],
+          enum: ["list", "windows", "open", "activate", "quit", "status", "log", "stack"],
           description: "Default list.",
         },
         activate: { type: "boolean", description: "op open: bring it forward (default false)." },
@@ -946,7 +954,7 @@ const TOOL_TO_CMD = {
 const OP_ROUTES = {
   desktop_app: {
     list: "apps", windows: "windows", open: "open", activate: "activate",
-    quit: "quit", status: "health", log: "log",
+    quit: "quit", status: "health", log: "log", stack: "stack",
   },
   desktop_session: { hold: "lock", release: "unlock", status: "lock_status", label: "set_label" },
   desktop_pointer: { click: "click_at", drag: "drag", scroll: "scroll" },
@@ -1248,9 +1256,9 @@ const FROM_APP = {
   desktop_query: ["nodes", "texts", "window", "containers", "activeSheet", "items", "hint"],
   desktop_ax: ["values", "children", "attributes", "parent", "actions"],
   // the script's OUTPUT is the app talking, exactly like window text
-  desktop_script: ["result", "stderr", "note"],
+  desktop_script: ["result", "stderr", "note", "shortcuts"],
   // log lines are written BY the app: they are content, not the helper speaking
-  desktop_app: ["apps", "windows", "lines", "note"],
+  desktop_app: ["apps", "windows", "lines", "note", "about"],
   desktop_screenshot: ["image"], // the pixels ARE the app's content
   // Everything the renderer hands back — page titles, element names, text, eval
   // results, the pixels of a screenshot — is the app talking, exactly like window text.

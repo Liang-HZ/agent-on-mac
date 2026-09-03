@@ -1123,7 +1123,15 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
 func cmdApps(_ params: [String: Any]) -> [String: Any] {
   let apps = runningApps()
     .filter { $0.activationPolicy == .regular }
-    .map(appInfo)
+    .map { a -> [String: Any] in
+      var d = appInfo(a)
+      // 栈与通道（helper/stack.swift）：只看 bundle 和二进制，不读 AX、不弹面板。
+      if let s = stackSummary(a) {
+        d["stack"] = s.stack
+        d["channels"] = s.channels
+      }
+      return d
+    }
   return ["apps": apps]
 }
 
@@ -4543,7 +4551,7 @@ func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
     return try cmdShortcutRun(params)
   }
   guard op == "run" else {
-    throw HelperError("unknown op \"\(op)\" for script; use run | capabilities")
+    throw HelperError("unknown op \"\(op)\" for script; use run | capabilities | shortcuts | shortcut_run")
   }
   guard let script = params["script"] as? String, !script.isEmpty else {
     throw HelperError("script: missing `script`")
@@ -4696,6 +4704,108 @@ func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
   }
   var out: [String: Any] = ["app": appInfo(app), "result": stdoutText, "language": language]
   if !stderrText.isEmpty { out["stderr"] = stderrText }
+  if let promptNote { out["automationPrompt"] = promptNote }
+  return out
+}
+
+// MARK: - stack: which toolkit, which doors
+//
+// 判定本身在 helper/stack.swift。这里只做两件事：解析目标，和决定用哪条解析——
+// resolveAppUnrecorded 而不是 resolveApp，因为这条命令不碰应用（只读它在磁盘上的
+// bundle，加一次 127.0.0.1 的只读 HTTP），按应用的同意闸是为「读它的界面」设的，
+// 一次静态盘点不该替调用方把那个问题问出去。
+func cmdStack(_ params: [String: Any]) throws -> [String: Any] {
+  let app = try resolveAppUnrecorded(params)
+  return stackDetail(app)
+}
+
+// MARK: - shortcuts: App Intents from the outside
+//
+// App Intents 只有一条对外的门：`shortcuts` 命令行跑一条**用户自己建好的**快捷指令。
+// 单个 intent 不能从外部按名字调（那是 Siri / Shortcuts 应用内部的事），所以这里
+// 能做的是：① 说清这个应用申报了 intents 没有、这台机器有没有 CLI；② 只读列出
+// 现有快捷指令；③ 跑一条——走 shortcut_run，和 quit 一样过确认闸，每次都问。
+// 不提供 --input-path 一类的参数：一条能读任意文件的快捷指令加上任意路径，
+// 就是又一条绕开 shell 审批的路。
+
+/// 一次 `shortcuts` 子进程，带超时。输出是 Shortcuts 的话，不是 helper 的。
+private func runShortcutsCLI(_ args: [String], timeout: Double) throws -> (out: String, err: String, status: Int32, timedOut: Bool) {
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+  proc.arguments = args
+  let outPipe = Pipe(), errPipe = Pipe()
+  proc.standardOutput = outPipe
+  proc.standardError = errPipe
+  proc.standardInput = FileHandle.nullDevice
+  try proc.run()
+  var timedOut = false
+  let watchdog = DispatchWorkItem {
+    if proc.isRunning {
+      timedOut = true
+      proc.terminate()
+    }
+  }
+  DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+  let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+  let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+  proc.waitUntilExit()
+  watchdog.cancel()
+  return (
+    (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+    (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+    proc.terminationStatus, timedOut)
+}
+
+func cmdShortcuts(_ params: [String: Any]) throws -> [String: Any] {
+  let app = try resolveApp(params)
+  var out: [String: Any] = ["app": appInfo(app), "available": false]
+  guard let url = app.bundleURL, detectStack(bundleURL: url).appIntents else {
+    out["note"] =
+      "\(app.localizedName ?? "this app") declares no App Intents (no Contents/Resources/"
+      + "Metadata.appintents), so no Shortcut can address it as an app; a Shortcut may still drive "
+      + "it through AppleScript or the interface, which is not what this channel is for."
+    return out
+  }
+  guard shortcutsCLIAvailable() else {
+    out["note"] = "the app declares App Intents, but /usr/bin/shortcuts is missing on this machine — there is no way to invoke them from outside Shortcuts itself."
+    return out
+  }
+  out["available"] = true
+  let r = try runShortcutsCLI(["list"], timeout: 10)
+  if r.timedOut { throw HelperError("shortcuts_timeout: `shortcuts list` did not answer in 10s") }
+  guard r.status == 0 else {
+    throw HelperError("shortcuts_error: `shortcuts list` exited \(r.status): \(r.err)")
+  }
+  out["shortcuts"] = r.out.split(separator: "\n").map(String.init)
+  out["note"] =
+    "these are the USER's shortcuts, machine-wide — the list does not say which of them touch "
+    + "this app. To run one: desktop_script {op:\"shortcut_run\", name}; the user is asked "
+    + "every time, by name."
+  return out
+}
+
+func cmdShortcutRun(_ params: [String: Any]) throws -> [String: Any] {
+  guard let name = params["name"] as? String, !name.isEmpty else {
+    throw HelperError("shortcut_run: missing `name` (as shown by op shortcuts)")
+  }
+  guard shortcutsCLIAvailable() else {
+    throw HelperError("shortcuts_unavailable: /usr/bin/shortcuts is missing on this machine")
+  }
+  // resolveApp → enforceBoundaries：按应用同意 + 托管/接管边界 + 确认面板
+  // （destructiveIntent 对 shortcut_run 每次都返回 intent，所以每次都问）。
+  let app = try resolveApp(params)
+  let timeout = Double((params["timeout_ms"] as? Int) ?? 30000) / 1000.0
+  let r = try runShortcutsCLI(["run", name], timeout: timeout)
+  if r.timedOut {
+    throw HelperError(
+      "shortcut_timeout: \"\(name)\" was still running after \(Int(timeout * 1000))ms and was "
+        + "stopped — a shortcut that waits for input or shows its own UI looks like this.")
+  }
+  guard r.status == 0 else {
+    throw HelperError("shortcut_error: \"\(name)\" exited \(r.status). Shortcuts said: \(r.err.isEmpty ? "(nothing)" : r.err)")
+  }
+  var out: [String: Any] = ["app": appInfo(app), "shortcut": name, "result": r.out]
+  if !r.err.isEmpty { out["stderr"] = r.err }
   return out
 }
 
@@ -6574,7 +6684,7 @@ func guardNotUserControlled(_ pid: pid_t) throws {
 // become a way around the terminal tier.
 let MUTATING_COMMANDS: Set<String> = [
   "click", "click_at", "set_value", "type", "key", "type_shell", "scroll", "drag",
-  "open", "quit", "activate", "do", "ax",
+  "open", "quit", "activate", "do", "ax", "stage_move", "shortcut_run", "script",
 ]
 
 // MARK: - text-input tier gate
@@ -6928,6 +7038,10 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
   switch currentCommand {
   case "quit":
     return ("退出应用 / quit the app", "")
+  case "shortcut_run":
+    // 一条快捷指令能做它的应用能做的任何事，而这里没有控件标签可读——所以每次
+    // 都问，问的是指令的名字。和 desktop_script 对含 delete 的脚本一个道理。
+    return ("运行快捷指令 / run a Shortcut", (currentParams["name"] as? String) ?? "")
   case "key":
     // ⌘⌫ moves the selection to the trash; ⇧⌘⌫ empties it. Plain delete /
     // backspace / forwarddelete are DELIBERATELY excluded: they fire on every
@@ -9271,6 +9385,10 @@ func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
     if let b = app?.bundleIdentifier { ad["bundleId"] = b }
     if app?.isActive == true { ad["frontmost"] = true }
     if app?.activationPolicy == .accessory { ad["accessory"] = true }
+    if let a = app, let s = stackSummary(a) {
+      ad["stack"] = s.stack
+      ad["channels"] = s.channels
+    }
     if elided > 0 { ad["moreWindows"] = elided }
     if wd.isEmpty && isFront {
       // Named as frontmost with nothing listed. Say which of the two reasons it
@@ -9917,6 +10035,9 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "drag": return try cmdDrag(params)
   case "click_at": return try cmdClickAt(params)
   case "script": return try cmdScript(params)
+  case "stack": return try cmdStack(params)
+  case "shortcuts": return try cmdShortcuts(params)
+  case "shortcut_run": return try cmdShortcutRun(params)
   case "log": return try cmdLog(params)
   case "screenshot": return try cmdScreenshot(params)
   // 舞台：helper/stage.swift
