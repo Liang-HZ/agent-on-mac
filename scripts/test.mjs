@@ -23,6 +23,12 @@ const run = (file, args) =>
 // Windows 侧的套件清单。加新套件就往这里加一行，别在别处再列一遍。
 // bg=true 表示「全程不占用前台」，也就是你正在用电脑时可以跑的那些。
 const WIN_SUITES = [
+  // 安装器套件是**纯逻辑**：它自建临时 HOME，自己把 platform 传进 buildAgents，
+  // 不碰 helper、不碰真实界面，所以两个平台跑的是同一套断言，两边都该跑。
+  // 而它管的正是 Windows 上最容易坏的那几件事（.cmd 的 chcp 与 CRLF、GUI 条目
+  // 形状、路径按分隔符比而不是按 JSON 文本比），只在 mac 上跑等于不跑。
+  // bg=true：全程不占前台。
+  { file: "test/installer.mjs", name: "安装器：注册 / 卸载 / 启动器正文（纯逻辑）", bg: true },
   { file: "test/win-smoke.mjs", name: "协议 / 观察 / 输入 / 闸门 / 托管", bg: false },
   { file: "test/win-protocol.mjs", name: "观察层语义：selector / diff / until / 预算", bg: false },
   // 受控对照那一组：**必须**跑，它是唯一能证明「拦截真的发生过」的套件
@@ -48,7 +54,7 @@ if (process.platform === "darwin") {
     console.log(`\x1b[33m--bg：跳过会占用前台的套件 ${dropped.join(" ")}\x1b[0m`);
   }
   if (!suites.length) {
-    console.log("--bg 下没有可跑的套件（Windows 侧的用例目前都需要短暂占用前台来做受控对照）。");
+    console.log("--bg 下没有可跑的套件：WIN_SUITES 里没有一条标了 bg=true。");
     process.exit(0);
   }
   let failed = 0;

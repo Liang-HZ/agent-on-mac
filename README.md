@@ -321,18 +321,47 @@ git clone https://github.com/Liang-HZ/agent-on-mac && cd agent-on-mac
 ./scripts/build.sh
 ```
 
-注册到 Claude Code：
+然后注册进客户端——**只走安装器这一条路**：
 
 ```bash
-claude mcp add agent-on-mac -s user -- node "$(pwd)/mcp/server.mjs"
+node scripts/install.mjs        # 或 npx agent-on-mac install
 ```
 
-其他 MCP 客户端：命令为 `node <仓库路径>/mcp/server.mjs`，stdio 传输。
+它会探测本机装了哪些客户端并逐个注册（改前自动备份，只写 `agent-on-mac` 这一个键，
+文件其余内容一个字不动）：Claude Code、Claude Desktop、WorkBuddy、ZCode、opencode、
+Kimi CLI、Gemini CLI、Antigravity、Qoder CLI、Qoder IDE、Trae、Codex CLI、DeepSeek Harness，
+以及国内版 Qoder CN CLI / Qoder CN IDE / Trae CN。装完那一屏会写明**注册进了哪几家**、
+以及怎么单独摘掉其中一家。
 
-用 `node scripts/install.mjs`（或 `npx agent-on-mac install`）装的话，客户端跑的是同步到
-`~/.agent-on-mac/runtime/` 的那份副本，不是仓库——**改完源码要重跑 install**，否则已连接的
-客户端一直用旧版而没有任何提示。`desktop_app { op: "status" }` 的 `runtime` 里有 server 和
-helper 各自的时间戳，agent 一问便知自己多旧；`node scripts/install.mjs --check` 会比对仓库与运行时。
+**不要手动 `claude mcp add` 指向仓库里的 `mcp/server.mjs`。** 安装器注册出去的是同步到
+`~/.agent-on-mac/runtime/` 的那份副本，两条路并存的结果是客户端里躺着两个同名 server，
+其中一个还会随着你切分支、移动或删除仓库而失效。这份副本也是为了绕开 TCC：仓库若克隆在
+`~/Documents`、`~/Desktop`、`~/Downloads` 下，GUI 客户端去 exec 里面的脚本会被系统静默挡掉，
+症状只有一句 Connection closed。
+
+因为客户端跑的是那份副本，**改完源码要重跑 install**，否则已连接的客户端一直用旧版而没有
+任何提示。`desktop_app { op: "status" }` 的 `runtime` 里有 server 和 helper 各自的时间戳，
+agent 一问便知自己多旧；`node scripts/install.mjs --check` 会比对仓库与运行时。
+
+安装器认的旗标：
+
+| 旗标 | 作用 |
+| --- | --- |
+| `--yes` / `-y` | 跳过逐个确认，全部注册。agent 代跑 / CI 用这个（无 TTY 时本来就是这个行为） |
+| `--agents=a,b` | 只处理这几个客户端。id 就是 `claude-code`、`antigravity`、`codex` 这些，`--help` 里列全了；拼错会当场报出可选值 |
+| `--no-agents` | 跳过注册，只装运行时 |
+| `--check` | 自检：真的把 server 拉起来握一次手、要一次工具表、比对仓库与运行时，不改任何东西 |
+| `--uninstall` | 卸载，见下 |
+| `--keep-data` | 只跟 `--uninstall` 一起用：连运行时也保留，整个 `~/.agent-on-mac` 原样不动 |
+| `--help` / `-h` | 打印旗标说明就退出，什么都不做 |
+
+`--uninstall` 摘掉各客户端里 `agent-on-mac` 这一个键（改前同样备份），删掉运行时目录与启动器。
+**你用它产生的东西一概不删**：`traces/`、`config.json`、`agents/`、`session-*.json` 会被逐项
+点名保留，要清就自己 `rm -rf ~/.agent-on-mac`。哪一步没收干净（多半是客户端还开着占住了文件）
+会在收尾如实列出来，其余步骤照常跑完。
+
+其他 MCP 客户端手动登记：命令为 `node ~/.agent-on-mac/runtime/mcp/server.mjs`，stdio 传输——
+装完那一屏也会把这段 JSON 打出来。不想固定安装路径的话，command 可以用 `npx -y agent-on-mac serve`。
 
 **授权（按一台全新的 Mac 来说）**。三种 TCC 权限都记在「拉起 MCP server 的宿主应用」
 名下（终端、Claude 桌面版、IDE……），换一个宿主就要再给一次；`desktop_app { op: "status" }`

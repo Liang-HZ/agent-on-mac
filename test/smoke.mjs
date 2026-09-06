@@ -4,6 +4,12 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import {
+  metaSessionRef,
+  antigravityConversationId,
+  readAntigravityWorkspace,
+} from "../mcp/agent-identity.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const server = spawn("node", [join(ROOT, "mcp", "server.mjs")], {
@@ -134,6 +140,50 @@ if (h.axTrusted) {
     okList.result.content[0].text?.slice(0, 120));
 } else {
   console.log("skip read/batch tests — Accessibility not granted");
+}
+
+// ---- session identity reported in params._meta
+//
+// Antigravity reports the conversation it is in on EVERY tools/call frame, and
+// the id it reports is spliced into a file path (its conversation DB) — so the
+// shape gate is a security boundary, not a formatting nicety. Sample values are
+// from a real trace: a UUID conversation_id plus the artifacts_dir built from it.
+{
+  const AG_ID = "cd33cae1-3e75-4d59-baa4-92ca4e29df69";
+  const frame = {
+    "antigravity.google/conversation_id": AG_ID,
+    "antigravity.google/artifacts_dir": `${homedir()}/.gemini/antigravity-ide/brain/${AG_ID}`,
+    progressToken: "ag-1",
+  };
+  const ok = metaSessionRef(frame);
+  check(
+    "Antigravity's _meta is recognised as session identity",
+    ok?.id === AG_ID && ok.from === "_meta.antigravity.google/conversation_id",
+    JSON.stringify(ok)
+  );
+  check(
+    "a path-traversal conversation_id is refused, not used",
+    antigravityConversationId({ "antigravity.google/conversation_id": "../../etc/passwd" }) === null &&
+      metaSessionRef({ "antigravity.google/conversation_id": "../../etc/passwd" }) === null
+  );
+  const both = metaSessionRef({ session_id: "sess_both", "antigravity.google/conversation_id": AG_ID });
+  check(
+    "session_id wins when two clients report in one frame (order fixed, not first-seen)",
+    both?.id === "sess_both" && both.from === "_meta.session_id",
+    JSON.stringify(both)
+  );
+  check(
+    "a frame carrying only progressToken reports no identity",
+    metaSessionRef({ progressToken: "p-1" }) === null && metaSessionRef(null) === null
+  );
+  // The workspace lookup takes the same gate: a refused id must never reach the
+  // filesystem, so it answers null rather than reading a path it was handed.
+  check(
+    "the workspace lookup refuses the same bad id",
+    readAntigravityWorkspace({ "antigravity.google/conversation_id": "../../etc/passwd" }, {
+      clientCommand: "language_server_macos_arm --app_data_dir antigravity-ide",
+    }) === null
+  );
 }
 
 server.kill();

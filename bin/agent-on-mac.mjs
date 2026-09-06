@@ -36,15 +36,18 @@ const USAGE = `agent-on-mac — 让 AI agent 操作你桌面上的任意${IS_WIN
 子命令：
   install     安装：编译 helper、同步运行时到 ~/.agent-on-mac、
               注册到本机检测到的 agent（Claude Code / Claude Desktop / Codex / Trae /
-              Qoder / Kimi / Gemini / ZCode / opencode …）。
-              旗标：--yes 跳过逐个确认；--agents=claude-code,codex 只注册这些；
+              Qoder / Kimi / Gemini / Antigravity / ZCode / opencode …）。
+              旗标：--yes 跳过逐个确认；--agents=claude-code,antigravity 只注册这些
+                    （id 拼错会当场列出全部可选值）；
                     --no-agents 跳过 agent 注册
   check       自检：逐项检查装好没有（含真的把 server 拉起来跑一次），不改任何东西
-  uninstall   卸载：移除安装写入的一切（agent 配置只摘我们自己的键，改前有备份）
-              旗标：--keep-data 保留 ~/.agent-on-mac
+  uninstall   卸载：摘掉各客户端里我们那个键（改前有备份，文件其余内容不动），
+              删掉运行时与启动器。你用它产生的东西（traces/、config.json、agents/、
+              session-*.json）一概保留并逐项点名，不代你删。
+              旗标：--keep-data 连运行时也保留，整个 ~/.agent-on-mac 原样不动
   serve       以 stdio 方式启动 MCP server（agent 配置里可用 "npx -y agent-on-mac serve"
               当命令，不依赖固定安装路径）
-  help        显示本帮助
+  help        显示本帮助（install / check / uninstall 后面加 --help 也是）
   --version   显示版本
 
 ${AFTER_INSTALL}

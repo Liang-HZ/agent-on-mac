@@ -5,7 +5,7 @@
 // 的命名空间冲突、Codex TOML 无解析器整块替换）在这里同样成立，一条都没删。
 //
 // 做法：探测本机真实存在的 agent（Claude Code / Claude Desktop / Codex / Trae /
-// Qoder / Kimi / Gemini / ZCode / opencode …），逐个展示将要改哪个文件、写什么
+// Qoder / Kimi / Gemini / Antigravity / ZCode / opencode …），逐个展示将要改哪个文件、写什么
 // 内容，确认后才动手。绝不凭空给没装的客户端建配置目录。
 //
 // 规矩，一条都不省：
@@ -177,16 +177,32 @@ const previewJson = (entry, section = DEFAULT_SECTION) => {
 
 // ------------------------------------------------- JSON 配置（Desktop / Kimi / ~/.claude.json）
 
+/**
+ * JSON.parse，但 0 字节 / 纯空白的文件按 {} 算。
+ *
+ * Antigravity 首启就会在 ~/.gemini/config/ 建出一个**空的** mcp_config.json
+ * （2026-09-05 本机实测：0 字节 + 同目录一个 .migrated 标记）。照 JSON.parse 的规矩，
+ * 全新装的 Antigravity 会被「不是合法 JSON」挡在写入之外——而空文件对任何客户端
+ * 都不承载配置，按 {} 处理才是对的。
+ */
+function parseJsonOrEmpty(text) {
+  const t = String(text ?? "").trim();
+  return t ? JSON.parse(t) : {};
+}
+
 /** 写入/更新 mcpServers["agent-on-mac"]，其余键原样保留。 */
 function installJsonEntry(name, file, entry, { section = DEFAULT_SECTION } = {}) {
   const existed = fs.existsSync(file);
   let cfg = {};
   if (existed) {
     try {
-      cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+      cfg = parseJsonOrEmpty(fs.readFileSync(file, "utf8"));
     } catch (e) {
       bad(`${name}: ${file} 不是合法 JSON（${e.message}），先修好再来，这次没动它`);
-      return;
+      // false = 明确没写成。不这么报的话 runAgents 会把它算进 installed，
+      // 收尾横幅照样写「已注册进这 N 个客户端」，把这一家也数进去——用户刚看完 ✗
+      // 又被告知装好了，正是这个项目最忌讳的「报告成功、实际什么也没发生」。
+      return false;
     }
   }
   const cur = getIn(cfg, [...section, MCP_NAME]);
@@ -225,7 +241,7 @@ function checkJsonEntry(name, file, expected, { execCheck = false, section = DEF
   if (!fs.existsSync(file)) return bad(`${name}: 未注册（${file} 不存在）`);
   let cfg;
   try {
-    cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    cfg = parseJsonOrEmpty(fs.readFileSync(file, "utf8"));
   } catch (e) {
     return bad(`${name}: ${file} 不是合法 JSON（${e.message}）`);
   }
@@ -253,7 +269,7 @@ function uninstallJsonEntry(name, file, { section = DEFAULT_SECTION } = {}) {
   if (!fs.existsSync(file)) return skip(`${name}: 配置文件不存在，本来就没注册`);
   let cfg;
   try {
-    cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    cfg = parseJsonOrEmpty(fs.readFileSync(file, "utf8"));
   } catch (e) {
     return warn(`${name}: ${file} 不是合法 JSON（${e.message}），没动它`);
   }
@@ -490,7 +506,8 @@ function dshInstallProfile(name, file, mcpLauncher, entry) {
   if (r.error) {
     warn(`${name}: ${file} ${r.error}，没动它。手动加这一段（HMR 会热加载）：`);
     for (const l of dshBlock(mcpLauncher, entry)) console.log(`      ${l}`);
-    return;
+    // 同 installJsonEntry：没写成就说没写成，别让收尾横幅把它数进已注册
+    return false;
   }
   if (r.next === text) {
     ok(`${name}: 已是最新，未改动 ${file}`);
@@ -648,6 +665,14 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
   const opencodeConfig = path.join(home, ".config", "opencode", "opencode.json");
   const kimiConfig = path.join(home, ".kimi", "mcp.json");
   const geminiConfig = path.join(home, ".gemini", "settings.json");
+  // Antigravity（Google 的 agentic IDE；桌面客户端和 agy CLI 共用这一份全局 MCP 配置）。
+  // 路径与形状按官方文档（antigravity.google/docs/mcp/），并经本机 app bundle 里硬编码的
+  // joinPath(home, ".gemini", "config", "mcp_config.json") 旁证（2026-09-05）。条目是标准
+  // mcpServers（command/args），没有 type/enabled 字段——desktopEntry 写出的形状正好合法。
+  // 它自己也会 read-merge-write 这份文件（MCP Store 装卸、工具开关都是），好在
+  // installJsonEntry 只动我们自己的键。旧版 v1.x 用过 ~/.codeium/antigravity/mcp_config.json，
+  // 本项目从未写过那里，不清理。
+  const antigravityConfig = path.join(home, ".gemini", "config", "mcp_config.json");
   // Qoder CLI：官方文档明写用户级 MCP 配置在 ~/.qoder-cn/settings.json（和 Gemini 一样，
   // settings.json 里还住着别的设置，所以只碰 mcpServers 这一个键）。
   // Qoder **IDE** 的配置路径官方没公开、且和 CLI 分家（他们论坛上就有人撞上），
@@ -816,7 +841,9 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
             warn(`Claude Code: claude mcp add 失败（${String(e.stderr || e.message).trim().slice(0, 160)}），退回直接编辑 ${claudeJson}`);
           }
         }
-        installJsonEntry("Claude Code", claudeJson, claudeEntry);
+        // return：installJsonEntry 用 false 表示「拒写」（配置是坏 JSON），
+        // 这个值必须一路传回 runAgents，否则那一家会被算进 installed
+        return installJsonEntry("Claude Code", claudeJson, claudeEntry);
       },
       check() {
         // 用户级注册落在 ~/.claude.json 顶层 mcpServers，直接看文件（比起 claude mcp get 不用等 CLI 启动）
@@ -880,7 +907,8 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
         // 那是 WorkBuddy 的输出文件，它不读）。不摘的话两个文件各躺一条，将来
         // 卸载完那里还剩一条死的，排障的人会被它误导。
         uninstallJsonEntry("WorkBuddy", workbuddyLegacyConfig);
-        installJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry);
+        // 活配置那次写入的成败才是这一家的成败（摘旧条目失败不算「没注册上」）
+        return installJsonEntry("WorkBuddy", workbuddyConfig, workbuddyEntry);
       },
       check() {
         // 那边有我们的条目就是残留（或姊妹项目写的）：提醒一句，别让人对着死条目排障
@@ -940,6 +968,26 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       install: () => installJsonEntry("Gemini CLI", geminiConfig, nodeEntry),
       check: () => checkJsonEntry("Gemini CLI", geminiConfig, nodeEntry),
       uninstall: () => uninstallJsonEntry("Gemini CLI", geminiConfig),
+    },
+    {
+      // GUI 应用（IDE）拿不到终端 PATH → 走 launcher，同 Claude Desktop / Trae。
+      // 探测认 ~/.gemini/config **目录**，不认 ~/.gemini（那是和 Gemini CLI 共用的根，
+      // 认它会把只装了 Gemini CLI 的机器误判成装了 Antigravity）。这个子目录只有
+      // Antigravity 会建：gemini-cli 的全局路径全在它的 Storage 类里写死，逐条都是
+      // `~/.gemini` 的直接子项（settings.json / oauth_creds.json / installation_id /
+      // tmp / commands / skills / policies / agents…），没有一条穿过 `config` 这一段，
+      // 它的 MCP 配置也住在 settings.json 里（2026-09-05 核对 gemini-cli main 分支的
+      // packages/core/src/config/storage.ts）。本机这台两者都在，目录里躺着的正是
+      // Antigravity 的 mcp_config.json + 从 .codeium 迁移过来留下的 .migrated 标记。
+      // 它建空文件的那一步由 parseJsonOrEmpty 兜住，见那段注释。
+      id: "antigravity",
+      name: "Antigravity",
+      detected: fs.existsSync(path.join(home, ".gemini", "config")),
+      target: antigravityConfig,
+      preview: previewJson(desktopEntry),
+      install: () => installJsonEntry("Antigravity", antigravityConfig, desktopEntry),
+      check: () => checkJsonEntry("Antigravity", antigravityConfig, desktopEntry, guiCheck),
+      uninstall: () => uninstallJsonEntry("Antigravity", antigravityConfig),
     },
     {
       id: "qoder-cli",
@@ -1016,8 +1064,13 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
       target: dshProfiles(home).map((p) => p.patchFile).join("、") || path.join(home, ".dsh", "profiles"),
       preview: dshBlock(mcpLauncher, guiEntry()),
       install() {
+        // 一个 profile 写不成就整家算失败：dsh 的每个 profile 都是一份独立的活配置，
+        // 少一份就是「有的会话有 desktop_*，有的没有」——那不该被报成装好了
+        let allOk = true;
         for (const p of dshProfiles(home))
-          dshInstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher, guiEntry());
+          if (dshInstallProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher, guiEntry()) === false)
+            allOk = false;
+        return allOk ? undefined : false;
       },
       check() {
         for (const p of dshProfiles(home)) dshCheckProfile(`DeepSeek Harness (${p.name})`, p.patchFile, mcpLauncher);
@@ -1045,7 +1098,8 @@ export function buildAgents({ home = os.homedir(), platform = process.platform, 
  * mode: "install" | "check" | "uninstall"
  * opts: { serverPath, mcpLauncher, yes, agents（id 数组或 null）, noAgents, home, platform }
  *
- * 返回 { installed, skipped, cancelled }（id 数组 / 布尔）——装完那一屏要能说出
+ * 返回 { installed, skipped, failed, cancelled }（前三个是 id 数组，末一个是布尔）——
+ * 装完那一屏要能说出
  * 「注册了哪几家、怎么单独摘掉」。默认全装的正当性全靠这句话，不能只在日志里一闪而过。
  */
 export async function runAgents(mode, opts = {}) {
@@ -1132,8 +1186,10 @@ export async function runAgents(mode, opts = {}) {
     // 一家写失败不能拖垮整场：崩在中途的结果是「前几家改了、后几家没改」，
     // 而且收尾那段「装了哪几家、怎么摘掉」根本轮不到打印，用户手里只剩一段堆栈。
     try {
-      a.install();
-      installed.push(a.id);
+      // 抛出去的是「写盘炸了」，返回 false 的是「它自己判断这次没写」（配置是坏 JSON，
+      // 我们拒绝覆盖）。两种都不算已注册——收尾横幅按 installed 报数，混进去就是撒谎
+      if (a.install() === false) failedIds.push(a.id);
+      else installed.push(a.id);
     } catch (e) {
       bad(`${a.name}: 写入失败（${e.message}），跳过它继续装别的`);
       failedIds.push(a.id);

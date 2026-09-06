@@ -14,7 +14,7 @@ import { readFileSync, existsSync, unlinkSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { probeLocal, readSessionIdentity, composeAgent } from "./agent-identity.mjs";
+import { probeLocal, readSessionIdentity, composeAgent, metaSessionRef } from "./agent-identity.mjs";
 import { deriveSessionId, pruneClaims } from "./session-id.mjs";
 import { webTool, closeAll as closeWebConns } from "./web.mjs";
 import {
@@ -1434,6 +1434,7 @@ async function traceTool(args = {}) {
 }
 
 async function callTool(name, args, rpcMeta) {
+  noteRpcMeta(rpcMeta);        // which conversation the caller says this call belongs to
   refreshIdentityIfUnnamed();  // the conversation gets its title after it starts
   if (name === "desktop_trace") return traceTool(args || {});
   const step = safeBegin(name, args, rpcMeta);
@@ -1655,6 +1656,36 @@ function toContent(result) {
 let CLIENT_INFO = null;
 let LOCAL_ID = LOCAL_ID_AT_START;
 
+/**
+ * The session identity the caller reports in `params._meta`, last frame seen.
+ *
+ * Why keep it here: `_meta` rides on tools/call only, while identity is also
+ * announced from paths that hold no frame (the handshake warm-up, the refresh
+ * after a call). ZCode reports `session_id`, Trae `chatSessionId`, Antigravity
+ * `antigravity.google/conversation_id` — all three on EVERY frame, so "the last
+ * one seen" is "the conversation running now": switch conversations and the very
+ * next frame carries the new id.
+ *
+ * Which key counts as identity — and which of them wins when a frame carries
+ * two — is `metaSessionRef`'s call, in agent-identity.mjs next to the shape gate
+ * it shares with the Antigravity workspace lookup. A frame with only
+ * `progressToken` / `claudecode/toolUseId` carries none: letting it overwrite
+ * LAST_META would drop the identity of the conversation actually running.
+ */
+let LAST_META = null;
+let lastMetaKey = null;
+function noteRpcMeta(m) {
+  const ref = metaSessionRef(m);
+  if (!ref) return;
+  LAST_META = m;
+  const key = `${ref.from}=${ref.id}`;
+  if (key === lastMetaKey) return;
+  lastMetaKey = key;
+  // A different conversation on the same server process: its title and workspace
+  // have to be read afresh, so give the announcer its budget back.
+  identityRefreshes = 0;
+}
+
 function announceIdentity() {
   try {
     LOCAL_ID = LOCAL_ID || probeLocal();
@@ -1663,7 +1694,7 @@ function announceIdentity() {
   }
   let agent = null;
   try {
-    const ident = readSessionIdentity(LOCAL_ID);
+    const ident = readSessionIdentity(LOCAL_ID, { meta: LAST_META });
     // the session log knows which project the CONVERSATION is about, which beats
     // the cwd we happened to be spawned in
     const view =

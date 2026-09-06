@@ -1263,6 +1263,219 @@ export function readDshSession(local, { env = process.env, home = osMod.homedir(
 }
 
 /**
+ * Antigravity 的会话归属与工作目录。取证链（2026-09-05 真机核实，
+ * Antigravity IDE 的 language_server_macos_arm 拉起我们）：
+ *
+ *   - **协议级归属是有的**：tools/call 的 params._meta 每帧都带（trace 实样）：
+ *       {"antigravity.google/conversation_id":"cd33cae1-…",
+ *        "antigravity.google/artifacts_dir":"…/.gemini/antigravity-ide/brain/cd33cae1-…",
+ *        "progressToken":"…"}
+ *     conversation_id 一段对话一个（UUID），跟 ZCode 的 session_id、Trae 的
+ *     chatSessionId 同类；sid 的派生在 server.mjs 的 sidFor/noteRpcMeta。
+ *
+ *   - **工作区**不在 _meta 里，spawn cwd 也是 /（language server 的管道 cwd，跟
+ *     ZCode 桌面端给 / 一个道理）。它写在**会话自己的库**里：
+ *     `<~/.gemini/<数据目录名>/conversations/<conversation_id>.db` 的
+ *     trajectory_metadata_blob（protobuf）里，紧跟在 conversation_id 那个字段后面
+ *     的就是工作区 URI 字段——精确的字节形状和取法见下面 agUriByLength 那段。
+ *     两段真机会话形状一致；没有工作区的会话（不开文件夹打开）没有这个字段。
+ *     锚定 conversation_id 顺带躲开了库文件里提示词文本中的 file:// 干扰
+ *     （实测那个干扰真的存在）。库是 WAL 的，sqlite3 -readonly 连不上（readonly
+ *     连接建不出 -shm），所以这里**不做 sqlite**：对主库和 -wal 各做一次原始
+ *     字节扫描——那个字段在会话创建时就落盘、此后永不变化，结果按会话 id 记住。
+ *
+ *   - **会话标题：本地没有证据**。会话库只存执行轨迹，brain/<id>/.system_generated/
+ *     logs/transcript.jsonl 没有标题事件，state.vscdb 里只有按会话 id 命名的通知键
+ *     ——标题只活在 UI/云端。按文件头那条底线：返回 null，不猜。
+ */
+
+/** 会话 id 进路径与提取流程前的锚（安全边界，勿放宽）：只放行 UUID 形状，`..`、`/`、
+ * 引号一概进不来——id 来自 MCP 调用方给的 _meta，是外部输入 */
+const AG_CONV_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Antigravity 的数据目录。language server 的 argv 里自报 `--app_data_dir antigravity-ide`
+ * （实测）——跟 --user-data-dir 同一证据等级：运行中的那个实例亲口说的，天然覆盖
+ * 数据目录改名/挪家。没报（ps 不可用等）就退到真机见过的那个名字，反正读不到就
+ * 返回 null，不会瞎认。
+ */
+export function antigravityDataDir(clientCommand, { home = osMod.homedir() } = {}) {
+  const m = /--app_data_dir[ =]([\w.-]+)/.exec(String(clientCommand || ""));
+  // `[\w.-]+` 里 `.` 和 `-` 都在，所以 `--app_data_dir ..`（乃至 `--app_data_dir .`）
+  // 会被原样 join 进去，跳出 ~/.gemini 到家目录本身——ps 里那行字面上归客户端进程，
+  // 不是我们能担保的输入。名字里带 `..` 一律不认，退回真机见过的那个名字：
+  // 失败方向是「读不到就返回 null」，比「按一个被拐走的目录去认工作区」轻得多
+  const name = m && m[1] !== "." && !m[1].includes("..") ? m[1] : "antigravity-ide";
+  return path.join(home, ".gemini", name);
+}
+
+/**
+ * 会话库扫描结果按会话 id 记住：组合键在会话创建时就落盘，之后永不变化。
+ * 没扫到也留 30 秒重试窗——首个工具调用可能跑在库落盘前面（同 subagentDirMemo
+ * 的道理：把「还没有」记成永久，此后就真的再也认不出了）。
+ */
+const agWsMemo = new Map();
+const AG_WS_MISS_MS = 30_000;
+/** 会话库整份读进内存，超过这个大小就当读不到（长对话的库只会越写越大） */
+const AG_DB_MAX = 256 << 20;
+
+/**
+ * _meta 里的 Antigravity 会话 id；不是它家的帧、或形状对不上返回 null。
+ *
+ * server.mjs 的 sidFor 也要这一条（会话 id 会被拼进扩展侧全局 sessions Map 的键），
+ * 所以形状判据只此一处：两边各写一份正则，将来只改一边就是「一边收、一边不收」。
+ */
+export function antigravityConversationId(meta) {
+  // 去空白再判：sid 那一路和这一路必须对同一个值给同一个答案，否则会出现
+  // 「sid 按会话派生了、工作区却认不出」这种只差一个空格的分裂
+  const id = meta && typeof meta === "object" ? String(meta["antigravity.google/conversation_id"] || "").trim() : "";
+  return AG_CONV_RE.test(id) ? id : null;
+}
+
+/**
+ * 这一帧的会话身份是谁报的、报的是什么。没有一段能用的就返回 null。
+ *
+ * 三家都在**每一帧**带自己的键（ZCode `session_id`、Trae `chatSessionId`、
+ * Antigravity `antigravity.google/conversation_id`），所以判据只看键在不在，
+ * 不猜、不按先后。顺序是固定的：一帧里同时出现两家（中间件把上游的 _meta
+ * 原样透传下来时真的会），按这里的顺序定，不看谁先写进对象——键序是调用方的
+ * 自由，拿它当判据等于让显示结果随对方的序列化实现变。
+ *
+ * 形状校验只在 Antigravity 这一段做（`antigravityConversationId` 那把锁）：
+ * 它的 id 会被拼进会话库的文件路径，`..`、`/`、引号一概进不来。校验不过就当
+ * 这一帧没报身份——回落，不硬拼。
+ *
+ * 只有 `progressToken` / `claudecode/toolUseId` 的帧不算身份：前者是进度通道，
+ * 后者同一段对话里每次调用都不一样。把它们当身份会把正在跑的那段对话顶掉。
+ */
+export function metaSessionRef(meta) {
+  const m = meta && typeof meta === "object" && !Array.isArray(meta) ? meta : {};
+  const str = (v) => (typeof v === "string" ? v.trim() : "");
+  const zc = str(m.session_id);
+  if (zc) return { id: zc, from: "_meta.session_id" };
+  const tr = str(m.chatSessionId);
+  if (tr) return { id: tr, from: "_meta.chatSessionId" };
+  const ag = antigravityConversationId(m);
+  if (ag) return { id: ag, from: "_meta.antigravity.google/conversation_id" };
+  return null;
+}
+
+/**
+ * 会话库里那段字节到底是什么形状（2026-09-05 在本机三个真库上逐字节核对）：
+ *
+ *   … 32 24 <36 字节 conversation_id> 3a 3a "file:///Users/…/onework-demo-self" 7a a8 03 …
+ *     ↑     ↑len=36                   ↑     ↑len=58                            ↑     ↑len=424
+ *     tag6,LEN                        tag7,LEN                                 tag15,LEN
+ *
+ * 也就是说**根本没有 `<id>::file://<uri>` 这把「组合键」**——那两个冒号是 protobuf 的
+ * 框架字节撞出来的 ASCII：0x3a 既是「字段 7、长度前缀型」的 tag，又正好是长度 58，
+ * 而 58 恰好是本机那条 `file://…` 的字节数。换一个长度的工作区，第二个「冒号」就变成
+ * 别的字节——所以「把 `<id>::file://<uri>` 当一把组合键去搜」那种读法在本机之外一次
+ * 都匹配不上，别再照那个模型改回来。同理，URI 后面那个多出来的 'z' 也不是垃圾：
+ * 0x7a = 下一个字段（15，长度前缀型）的 tag，后面跟着 varint 424。
+ *
+ * 所以正路是**按长度前缀精确取**：id 之后紧跟 tag + varint 长度，取那么多字节就是完整
+ * 的 URI，不猜字符集、不做存在性裁剪，尾巴上跟多少字节都不影响。
+ *
+ * id 在库里出现几十次（实测 40+），绝大多数后面跟的是别的字段（field 26 / field 21），
+ * 认哪一处靠「取出来的字符串以 file:// 开头」这一条——不是靠位置，也不是靠先后。
+ */
+
+/** 读一个 protobuf varint（tag 和长度都用它）。超过 5 字节或读到头就算坏，返回 null */
+function readVarint(buf, i) {
+  let value = 0;
+  for (let n = 0; n < 5; n++, i++) {
+    if (i >= buf.length) return null;
+    const b = buf[i];
+    // 用乘法不用 <<：移到 28 位以上时位运算会翻成负数，而坏数据本来就能给出大值
+    value += (b & 0x7f) * 2 ** (7 * n);
+    if (b < 0x80) return { value, next: i + 1 };
+  }
+  return null;
+}
+
+/** URI 上限：挡住把半份库当成一条路径读回来 */
+const AG_URI_MAX = 4096;
+
+/**
+ * id 的每一处出现都试一次，取紧跟其后的那个长度前缀字符串字段。
+ * 取到的是**精确字节**，所以没有任何裁剪和字符集猜测。拿不到返回 null。
+ */
+function agUriByLength(buf, idBuf) {
+  const idLen = idBuf.length;
+  for (let at = buf.indexOf(idBuf); at >= 0; at = buf.indexOf(idBuf, at + 1)) {
+    // id 自己也得是个长度前缀字符串（长度正好是 id 的字节数），否则多半啃在提示词
+    // 文本里。判错的方向是「跳过这一处，接着找下一处」，不会认错
+    if (at < 1 || buf[at - 1] !== idLen) continue;
+    const tag = readVarint(buf, at + idLen);
+    if (!tag || (tag.value & 7) !== 2) continue; // 紧跟的不是长度前缀型字段
+    const len = readVarint(buf, tag.next);
+    if (!len) continue;
+    // 够放下 file:// 加至少一个字符、不越界、不超上限
+    if (len.value < 8 || len.value > AG_URI_MAX || len.next + len.value > buf.length) continue;
+    const val = buf.toString("utf8", len.next, len.next + len.value);
+    if (!val.startsWith("file://")) continue;
+    return val.slice("file://".length);
+  }
+  return null;
+}
+
+/**
+ * URI 里的路径归一：百分号解码 + Windows 盘符。
+ * 解码抛了就用原文——坏转义不该把整条路吞掉。
+ */
+function agUriToPath(raw) {
+  let p;
+  try {
+    p = decodeURIComponent(raw);
+  } catch {
+    p = raw;
+  }
+  // Windows 的 file URI 是 `file:///C:/…`（VS 系还会把冒号写成 %3A），解码后都多出
+  // 一个前导 `/`。两种写法在这里归一：`/C:/x` → `C:/x`
+  return p.replace(/^\/([A-Za-z]:)/, "$1");
+}
+
+/**
+ * 这段 Antigravity 会话开在哪个目录。拿不到（不是它家的帧 / 库读不了 / 没开文件夹 /
+ * 形状不是上面那样）返回 null——**认不出就不显示，绝不猜**。
+ */
+export function readAntigravityWorkspace(meta, local, { fs = fsMod, home = osMod.homedir() } = {}) {
+  const id = antigravityConversationId(meta);
+  if (!id) return null;
+  const hit = agWsMemo.get(id);
+  if (hit && (hit.dir || Date.now() - hit.at < AG_WS_MISS_MS)) return hit.dir;
+  let dir = null;
+  const db = path.join(antigravityDataDir(local?.clientCommand, { home }), "conversations", `${id}.db`);
+  const idBuf = Buffer.from(id);
+  for (const file of [db, `${db}-wal`]) {
+    let buf;
+    try {
+      // 先问大小再决定读不读：会话库是**长对话越写越大**的那种（本机实测已有 11MB
+      // 的），整份读进内存只为找一个字段，上限必须挡在 readFileSync 前面——挡在后面
+      // 等于该被跳过的那份已经完整占过一次内存了
+      if (fs.statSync(file).size > AG_DB_MAX) continue;
+      buf = fs.readFileSync(file);
+    } catch {
+      continue;
+    }
+    if (!buf.length || buf.length > AG_DB_MAX) continue;
+    const uri = agUriByLength(buf, idBuf);
+    if (uri === null) continue;
+    const p = agUriToPath(uri);
+    // **必须绝对路径**。非绝对的只可能是形状不对（或跨平台的盘符路径落在 posix 上），
+    // 放它过去 readWorkspace 就会按**我们自己的 cwd** 解析——把别人家的仓库冠到这个
+    // 会话头上，正是文件头说的那种「显示错了比不显示更坏」
+    if (!path.isAbsolute(p)) continue;
+    dir = p;
+    break;
+  }
+  if (agWsMemo.size >= TITLE_MEMO_MAX) agWsMemo.clear();
+  agWsMemo.set(id, { dir, at: Date.now() });
+  return dir;
+}
+
+/**
  * 现在这一刻的会话标题。
  *
  * 顺序是**先协议级、后本机取证**，这一条不能反：`params._meta` 里带过来的会话 id
@@ -1308,7 +1521,11 @@ export function readSessionIdentity(local, { fs = fsMod, home = osMod.homedir(),
   const ds = readDshSession(local, { env, home, fs });
   const title = readSessionTitle(local, { fs, home, env, exec, alive, meta, dsh: ds });
   // tmp 不传就别造一个传下去——理由同 probeLocal 里那句：显式 tmp 是对排除表的完全覆盖
-  const ws = ds?.cwd ? readWorkspace(ds.cwd, tmp !== undefined ? { fs, home, tmp } : { fs, home }) : null;
+  // Antigravity 的会话级工作区在它自己的会话库里（会话 id 每帧随 _meta 来），同 dsh
+  // 的会话 cwd 一类：都是「这段对话开在哪个项目」，比 spawn 时的 cwd 硬
+  const agDir = readAntigravityWorkspace(meta, local, { fs, home });
+  const wsDir = ds?.cwd || agDir;
+  const ws = wsDir ? readWorkspace(wsDir, tmp !== undefined ? { fs, home, tmp } : { fs, home }) : null;
   return { title, workspace: ws?.name || null, workspaceKind: ws?.kind || null };
 }
 
