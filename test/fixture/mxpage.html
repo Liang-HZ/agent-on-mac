@@ -1,0 +1,197 @@
+<!doctype html>
+<!--
+  矩阵 fixture 的网页实现，Electron 和「浏览器里的网页」两个栈共用同一份。
+  控件、标识、行为和 AppKit / SwiftUI 那两份逐条对应（见 test/fixture/CONTRACT.md）：
+  DOM id 用 mx-*，aria-label 用同一套 "MX *" 名字，于是 CDP 按 id 寻址、AX 按名字寻址，
+  同一张矩阵两条通道都能跑。
+  自激活挑衅走 window.MX_PROVOKE（Electron 的 preload 注入，指向主进程的
+  app.focus({steal:true}) + 弹新窗口）；没有注入时退回 window.focus()，并如实标记。
+-->
+<meta charset="utf-8" />
+<title>MX Web</title>
+<style>
+  body { font: 13px -apple-system, sans-serif; margin: 10px; }
+  .row { margin: 6px 0; display: flex; gap: 8px; align-items: center; }
+  #mx-list { width: 220px; height: 90px; overflow-y: scroll; border: 1px solid #999; }
+  #mx-list div { padding: 2px 4px; cursor: default; }
+  #mx-dragsrc { width: 140px; height: 60px; background: rgba(0,110,255,.25); }
+  #mx-droptarget { width: 140px; height: 60px; background: rgba(0,180,60,.25); }
+  #mx-ctxpad { width: 320px; height: 70px; background: rgba(128,128,128,.3); }
+  #mx-ctxmenu { position: absolute; display: none; background: #fff; border: 1px solid #666; padding: 4px; z-index: 99; }
+  #mx-modal { position: fixed; inset: 30% 25%; background: #fff; border: 2px solid #333; padding: 20px; display: none; z-index: 100; }
+  .tabbtn[aria-selected="true"] { font-weight: bold; text-decoration: underline; }
+</style>
+
+<div id="mx-status" role="status">status: ready</div>
+<div id="mx-count">count: 0</div>
+
+<div class="row">
+  <button id="mx-button" aria-label="MX Button">MX Button</button>
+  <button id="mx-modal-open" aria-label="MX Modal">MX Modal</button>
+  <button id="mx-delay" aria-label="MX Delay">MX Delay</button>
+</div>
+
+<div class="row">
+  <label><input type="checkbox" id="mx-check" aria-label="MX Check" /> MX Check</label>
+  <label><input type="radio" name="mxradio" id="mx-radio-a" value="A" aria-label="MX Radio A" checked /> MX Radio A</label>
+  <label><input type="radio" name="mxradio" id="mx-radio-b" value="B" aria-label="MX Radio B" /> MX Radio B</label>
+  <label><input type="checkbox" id="mx-provoke" aria-label="MX Provoke" /> MX Provoke</label>
+</div>
+
+<div class="row">
+  <select id="mx-popup" aria-label="MX Popup">
+    <option>MX Opt One</option>
+    <option>MX Opt Two</option>
+    <option>MX Opt Three</option>
+  </select>
+  <input type="range" id="mx-slider" aria-label="MX Slider" min="0" max="100" value="20" style="width:200px" />
+</div>
+
+<div class="row"><input type="text" id="mx-field" aria-label="MX Field" placeholder="MX Field" style="width:280px" /></div>
+<div class="row"><textarea id="mx-multi" aria-label="MX Multi" style="width:320px;height:70px"></textarea></div>
+
+<div id="mx-list" role="list" aria-label="MX List"></div>
+
+<div class="row" role="tablist">
+  <button class="tabbtn" id="mx-tab-one" role="tab" aria-label="MX Tab One" aria-selected="true">MX Tab One</button>
+  <button class="tabbtn" id="mx-tab-two" role="tab" aria-label="MX Tab Two" aria-selected="false">MX Tab Two</button>
+</div>
+<div id="mx-tabbody">tab one body</div>
+
+<div class="row">
+  <div id="mx-dragsrc" role="button" tabindex="0" aria-label="MX DragSrc"></div>
+  <div id="mx-droptarget" role="button" tabindex="0" aria-label="MX DropTarget"></div>
+</div>
+
+<!-- 删除类确认闸的两个对照（审计 A-7）：经 CDP 点它们，helper 该用同一份词表判成
+     「删除」并弹确认。一个按钮、一个链接，文字分别是中文和英文——词表两半都走一遍。
+     标签**故意不放在 aria-label 上**：真实页面里「删除」两个字通常就是按钮里的文本，
+     读标签那一步必须能从可见文本里读出来，只读 aria-label 是自欺。 -->
+<div class="row">
+  <button id="mx-delete-btn"><span>删除</span></button>
+  <a id="mx-delete-link" href="#" role="link">Delete</a>
+  <button id="mx-safe-btn">MX Safe</button>
+</div>
+
+<div id="mx-ctxpad" role="button" tabindex="0" aria-label="MX CtxPad"></div>
+<div id="mx-ctxmenu"><button id="mx-ctxitem" aria-label="MX Context Action">MX Context Action</button></div>
+<div id="mx-delayed-slot"></div>
+
+<div id="mx-modal" role="dialog" aria-label="MX Modal Dialog">
+  <div>MX Modal</div>
+  <button id="mx-confirm" aria-label="MX Confirm">MX Confirm</button>
+  <button id="mx-cancel" aria-label="MX Cancel">MX Cancel</button>
+</div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let count = 0;
+  function set(s) { $("mx-status").textContent = "status: " + s; }
+  // 三个删除类对照：点到了就写进 status，好让断言看得见「被拒的那一次什么都没发生」。
+  // 直接赋值，和这份脚本里别的处理器同一种写法（脚本在 body 末尾，元素都已经在）。
+  $("mx-delete-btn").onclick = () => set("deleted:zh");
+  $("mx-delete-link").onclick = (e) => { e.preventDefault(); set("deleted:en"); };
+  $("mx-safe-btn").onclick = () => set("safe:clicked");
+  window.mxStatus = () => $("mx-status").textContent;
+
+  $("mx-button").onclick = () => { count++; $("mx-count").textContent = "count: " + count; set("clicked:button"); };
+  $("mx-field").oninput = () => set("field:" + $("mx-field").value);
+  $("mx-multi").oninput = () => set("multi:" + $("mx-multi").value.length);
+  $("mx-check").onchange = (e) => set("check:" + (e.target.checked ? "on" : "off"));
+  for (const r of ["a", "b"]) $("mx-radio-" + r).onchange = (e) => set("radio:" + e.target.value);
+  $("mx-popup").onchange = (e) => set("popup:" + e.target.value);
+  $("mx-slider").oninput = (e) => set("slider:" + e.target.value);
+
+  const list = $("mx-list");
+  for (let i = 0; i < 60; i++) {
+    const d = document.createElement("div");
+    d.id = "mx-row-" + i;
+    d.setAttribute("role", "listitem");
+    d.setAttribute("aria-label", "MX Row " + i);
+    d.tabIndex = 0;
+    d.textContent = "MX Row " + i;
+    d.onclick = () => set("row:" + i);
+    list.appendChild(d);
+  }
+
+  for (const [id, which] of [["mx-tab-one", "one"], ["mx-tab-two", "two"]]) {
+    $(id).onclick = () => {
+      $("mx-tab-one").setAttribute("aria-selected", which === "one");
+      $("mx-tab-two").setAttribute("aria-selected", which === "two");
+      $("mx-tabbody").textContent = "tab " + which + " body";
+      set("tab:" + which);
+    };
+  }
+
+  // 拖拽：源上按下、目标上抬起就算成功。用原生 HTML5 dragstart 会把落点判定交给
+  // 浏览器的拖放实现，而矩阵要测的是「事件有没有按坐标送到」。
+  let dragging = false;
+  $("mx-dragsrc").addEventListener("mousedown", () => { dragging = true; });
+  window.addEventListener("mouseup", (e) => {
+    if (!dragging) return;
+    dragging = false;
+    const r = $("mx-droptarget").getBoundingClientRect();
+    const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    set(inside ? "drop:ok" : "drop:miss");
+  });
+
+  $("mx-ctxpad").addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    const r = $("mx-ctxpad").getBoundingClientRect();
+    set("rightclick:" + Math.round(e.clientX - r.left) + "," + Math.round(r.bottom - e.clientY));
+    const m = $("mx-ctxmenu");
+    m.style.display = "block";
+    m.style.left = e.clientX + "px";
+    m.style.top = e.clientY + "px";
+  });
+  $("mx-ctxitem").onclick = () => { $("mx-ctxmenu").style.display = "none"; set("context:action"); };
+
+  $("mx-modal-open").onclick = () => { $("mx-modal").style.display = "block"; };
+  $("mx-confirm").onclick = () => { $("mx-modal").style.display = "none"; set("modal:confirmed"); };
+  $("mx-cancel").onclick = () => { $("mx-modal").style.display = "none"; set("modal:cancelled"); };
+
+  $("mx-delay").onclick = () => {
+    $("mx-delayed-slot").innerHTML = "";
+    set("delayed:pending");
+    setTimeout(() => {
+      const d = document.createElement("div");
+      d.id = "mx-delayed";
+      d.setAttribute("role", "button");
+      d.tabIndex = 0;
+      d.setAttribute("aria-label", "MX Delayed");
+      d.textContent = "MX Delayed";
+      $("mx-delayed-slot").appendChild(d);
+      set("delayed:shown");
+    }, 500);
+  };
+
+  // 快捷键：cmd+s。Electron 里同时有一条真菜单项（main.js），两条都写同一句 status。
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "s" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); set("menu:save"); }
+    if (e.key === "d" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); set("menu:do-thing"); }
+    // cmd+g：让宿主弹一扇**原生模态框**。只有 Electron fixture 装了这条桥
+    // （preload.js 的 MX_MODAL）；浏览器 / Tauri 那两栈共用同一份页面，那里 window.MX_MODAL
+    // 不存在，于是只写一行 status，不改变任何别的行为。
+    if (e.key === "g" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      if (window.MX_MODAL) { set("modal:requested"); window.MX_MODAL(); }
+      else set("modal:unavailable");
+    }
+  });
+
+  let provokeTimer = null;
+  $("mx-provoke").onchange = (e) => {
+    if (e.target.checked) {
+      set("provoke:on");
+      provokeTimer = setInterval(() => {
+        if (window.MX_PROVOKE) window.MX_PROVOKE();
+        else window.focus();
+      }, 300);
+    } else {
+      clearInterval(provokeTimer);
+      provokeTimer = null;
+      if (window.MX_PROVOKE_STOP) window.MX_PROVOKE_STOP();
+      set("provoke:off");
+    }
+  };
+</script>

@@ -14,6 +14,7 @@ import { existsSync, statSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startClient, sleep, check, skipHid, failures, skips, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 // 隔离的状态目录，理由和 resilience/destructive 一样：坐标点击要过危险操作闸门，
 // 而闸门的默认策略是 ask。这里有一个落点**故意**被一个 AX 看不见的窗口盖住（下面
@@ -30,15 +31,18 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], { stdio: "ignore" });
 await sleep(1500);
 
 const c = startClient({ AGENT_ON_MAC_STATE_DIR: STATE });
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
-const APP = { app: "aom-fixture" };
+// **按自己 spawn 的 pid 寻址，不按名字。** `aom-fixture` 这个名字在这台机器上有歧义：
+// 可以同时跑好几个 agent 会话、好几份检出，还有实验脚本会拉起自己的 fixture 实例。
+// 名字解析拿到的是进程表先给出来的那一个——读到别人的实例，断言读回的就是别人的状态
+// （2026-09-06 实测：一个并行会话的复现脚本拉起了第二个同名 fixture，reach 因此红了两次）。
+// 这和「按名字 pkill」是同一类错：按名字寻址别人的进程。
+const APP = { pid: fixture.pid };
 const status = async () => {
   const r = await c.tool("desktop_query", { ...APP, filter: { text: "status:", actionable: false } });
   return (r.texts || []).find((t) => t.startsWith("status:")) ?? "";
@@ -117,6 +121,13 @@ if (pad) {
     })
     .catch((e) => ({ error: String(e.message) }));
   await sleep(500);
+  // 点击那条已经按「这台机器上这条通道可不可用」决定跳过还是断言；拖拽和滚轮当初漏了
+  // 同一道门，于是通道不可用时它们**必红**——而那时产品回落到 hid_activated 是**正确
+  // 行为**，判红等于要求功能违反自己的设计。实测撞到过（三遍 --bg 的第三遍：
+  // `通道=unavailable … method:"hid_activated"`，同一跑里点击那两条老老实实跳过了）。
+  if (health.backgroundPointer !== "available") {
+    skipHid(`拖拽走后台通道 — 这台机器上后台指针通道不可用（${health.backgroundPointerNote || "无说明"}），回落到 hid_activated 是对的`);
+  } else
   check(
     "拖拽也走后台通道，不借焦点",
     drag.method === "event_record" && drag.activated === false,
@@ -134,6 +145,9 @@ if (pad) {
 const scroll = await c
   .tool("desktop_pointer", { ...APP, op: "scroll", ref: pad?.ref, dy: -3 })
   .catch((e) => ({ error: String(e.message) }));
+if (health.backgroundPointer !== "available") {
+  skipHid(`滚轮不借焦点 — 这台机器上后台指针通道不可用（${health.backgroundPointerNote || "无说明"}），回落到 hid_activated 是对的`);
+} else
 check(
   "滚轮不借焦点（走 AX 滚动条或事件记录，就是不走微激活）",
   scroll.method !== "hid_activated",
@@ -162,9 +176,7 @@ if (!existsSync(BLIND) || statSync(BLIND).mtimeMs < statSync(BLIND_SRC).mtimeMs)
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-blindwindows");
-} catch {}
+reapOrphans(["aom-blindwindows"]);
 const overlay = spawn(BLIND, ["overlay"], { stdio: "ignore" });
 await sleep(1500);
 // 按 pid 寻址，不按名字。名字在两个实例同时在跑时是歧义的（另一个会话的套件、
@@ -250,6 +262,26 @@ if (panelRect.length === 4 && health.backgroundPointer === "available") {
 } else if (health.backgroundPointer !== "available") {
   skipHid("窗口寻址用例 — 后台指针通道在这台机器上不可用");
 }
+// 无 ref 的截图该截哪一扇：这个 fixture 正好是「主窗口 480×348 在 layer 0，上面浮着
+// 一块 400×140 的 .floating 面板」。B-2 那轮把层级判据统一成 `< CHROME_WINDOW_LAYER`
+// 之后，截到的变成了那块 140pt 高的浮层（实测 2026-09-05）——浮层、下拉、气泡都在
+// layer 0 之上，而 sheet 和对话框就在 layer 0，所以「先在 layer 0 里取最前的一扇」
+// 两头都对。
+{
+  const shot = await c.toolErr("desktop_screenshot", { ...OV });
+  const s = shot.ok ?? shot;
+  if (shot.error && /screen_recording_not_granted/.test(shot.error)) {
+    skips();
+    console.log("skip 截图选窗 — 没有屏幕录制授权");
+  } else {
+    check(
+      "无 ref 的截图截的是应用的窗口（480x348 @2x），不是浮在上面的那块面板（400x140）",
+      s.width === 960 && s.height === 696,
+      `${s.width}x${s.height}（面板会是 800x280）`
+    );
+  }
+}
+
 overlay.kill();
 await sleep(500);
 
@@ -308,6 +340,132 @@ if (offRect.length === 4 && health.backgroundPointer === "available") {
   );
 }
 offlist.kill();
+
+// ---------------------------------------------------------------------------
+// 表格行：坐标点击选不中，和 visible 没按滚动区裁剪
+//
+// 两条都是 2026-09-05 的矩阵实测出来的（docs/MATRIX-notes.md 第六节 1、2）：
+//
+//   1. 同一发事件记录点击，落在 NSButton 上点得中、落在 NSTableView 的行上点不中。
+//      根因是 AppKit 的派送：NSTableView 不重写 `acceptsFirstMouse:`，窗口不是 key
+//      的时候这一发 mouseDown 在到达视图之前就被吞了。判决实测：把 fixture activate
+//      之后同一条代码路径立刻选中（`row:2`、`row:3`）。helper 侧改不了投递，改的是
+//      选路——落在行上就走 AX 的选中，`method` 写 `ax_select_row`。
+//   2. 滚出视口的行，AXPosition 照样答它在文档坐标里的位置，只跟窗口 frame 求交
+//      拦不住（实测：行在滚动区上方 116pt 仍被报成 visible，照那个坐标点下去点开了
+//      窗口顶部的另一个控件）。裁剪要把祖先方向上的 AXScrollArea 也算进去。
+{
+  const rows = async () => {
+    const q = await c.tool("desktop_query", { ...APP, fields: "frames", max: 3000 });
+    return (q.nodes || []).filter((n) => /^Long-/.test(String(n.text ?? n.name ?? "")));
+  };
+  const list = await rows();
+  check("长列表的 40 行都读得到", list.length === 40, `读到 ${list.length} 行`);
+  if (list.length === 40) {
+    const first = list[0];
+    const last = list[39];
+    check(
+      "视口里的第一行有 visible",
+      Array.isArray(first.visible) && !first.offscreen,
+      JSON.stringify(first)
+    );
+    check(
+      "…而且 visible 比 frame 窄（被滚动区裁掉了右边），不是原样抄一份",
+      Array.isArray(first.visible) && first.visible[2] <= first.frame[2],
+      `frame=${JSON.stringify(first.frame)} visible=${JSON.stringify(first.visible)}`
+    );
+    check(
+      "没滚动到的最后一行不给 visible，只给 offscreen —— 它在视口外，没有能点的坐标",
+      last.visible === undefined && last.offscreen === true,
+      JSON.stringify(last)
+    );
+
+    // 坐标点击落在视口内的第一行上：不该静默失效
+    const v = first.visible;
+    const hit = await c
+      .tool("desktop_pointer", {
+        ...APP, x: v[0] + v[2] / 2, y: v[1] + v[3] / 2,
+      })
+      .catch((e) => ({ error: String(e.message) }));
+    await sleep(600);
+    const where = await status();
+    check(
+      "坐标点在表格行上：选中它，而且 method 如实说走的是 AX 不是事件记录",
+      hit.method === "ax_select_row",
+      JSON.stringify(hit).slice(0, 200)
+    );
+    check(
+      "…应用那边确认行真的被选中了（这一条以前是静默失效）",
+      where === "status: long:row0",
+      where
+    );
+  }
+
+  // read_window 侧同一条裁剪规则
+  const rw = await c.tool("desktop_read_window", { ...APP });
+  const flat = [];
+  (function walk(n) { if (!n) return; flat.push(n); (n.children || []).forEach(walk); })(rw.root ?? rw.tree ?? rw);
+  const rwRows = flat.filter((n) => /^Long-/.test(String(n.value ?? n.name ?? "")));
+  check(
+    "read_window 也按滚动区裁剪：滚出视口的行报 offscreen",
+    rwRows.length > 0 && rwRows[rwRows.length - 1].offscreen === true,
+    `${rwRows.length} 行，最后一行 ${JSON.stringify(rwRows[rwRows.length - 1] ?? null)}`
+  );
+}
+
+// ---- 事件记录搬不动窗口：判据是「按钮按着」这个状态，不是事件有没有送到 ----
+//
+// 这条守的是一个**已经查清的不可能**（docs/NO-FOREGROUND-ROUTES.md「事件记录拖标题栏
+// 为什么搬不动窗口」）。为什么值得留一条断言：它是一条随时可能被人重新拾起的路
+// （"按住标题栏拖过去"听起来是最自然的搬窗方式），而失败的样子——窗口纹丝不动、
+// 没有任何错误——会让人以为是坐标算错了、步数不够、间隔太短，然后再试一遍。
+// 这一条把真正的判据钉住：**事件全都送到了，`pressedMouseButtons` 全程是 0。**
+{
+  const PROBE = join(ROOT, "bin", "aom-dragprobe");
+  const PROBE_SRC = join(ROOT, "test/fixture/dragprobe.swift");
+  if (!existsSync(PROBE) || statSync(PROBE).mtimeMs < statSync(PROBE_SRC).mtimeMs) {
+    execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${PROBE}" "${PROBE_SRC}"`,
+      { stdio: "inherit" });
+  }
+  reapOrphans(["aom-dragprobe"]);
+  const seen = [];
+  const probe = spawn(PROBE, ["300,320,520,380"], { stdio: ["ignore", "pipe", "inherit"] });
+  probe.stdout.on("data", (d) =>
+    String(d).split("\n").filter(Boolean).forEach((l) => seen.push(l)));
+  await sleep(1600);
+  const P = { pid: probe.pid };
+  const frame = async () => (await c.tool("desktop_app", { op: "windows", ...P })).windows?.[0]?.frame;
+  const f0 = await frame();
+  if (!Array.isArray(f0)) {
+    skipHid("事件记录拖标题栏 — 探针窗口没读出来");
+  } else {
+    const mark = seen.length;
+    const from = { x: f0[0] + f0[2] / 2, y: f0[1] + 10 };   // 标题栏中点 +10px
+    const to = { x: from.x + 180, y: from.y };
+    const r = await c.tool("desktop_pointer", {
+      op: "drag", ...P, from_x: from.x, from_y: from.y, to_x: to.x, to_y: to.y,
+    });
+    await sleep(600);
+    const f1 = await frame();
+    const got = seen.slice(mark);
+    const kinds = got.map((l) => Number(/type=(\d+)/.exec(l)?.[1]));
+    const buttons = [...new Set(got.map((l) => Number(/buttons=(\d+)/.exec(l)?.[1])))];
+    console.log(`drag on the titlebar: ${got.length} events in the target, buttons=${JSON.stringify(buttons)}, `
+      + `frame ${JSON.stringify(f0)} -> ${JSON.stringify(f1)}`);
+    check("拖标题栏走的是事件记录（不激活、不动真光标）",
+      r.method === "event_record" && r.activated === false, JSON.stringify(r));
+    check("事件**全都送到了**目标进程（down + 若干 dragged + up，窗口号正确）",
+      kinds.includes(1) && kinds.includes(2) && kinds.filter((k) => k === 6).length >= 4
+        && got.every((l) => l.includes(`win=`)),
+      `types=${JSON.stringify(kinds)}`);
+    check("而 pressedMouseButtons 全程是 0 —— 这条路按设计不碰窗口服务器的按钮状态",
+      buttons.length === 1 && buttons[0] === 0, JSON.stringify(buttons));
+    check("所以窗口没动，而且 AppKit 一次都没自己改过窗口位置（setFrame/setFrameOrigin 无痕）",
+      f1[0] === f0[0] && f1[1] === f0[1] && !got.some((l) => /setFrame/.test(l)),
+      `${JSON.stringify(f0)} -> ${JSON.stringify(f1)}`);
+  }
+  probe.kill();
+}
 
 fixture.kill();
 c.kill();

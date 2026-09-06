@@ -27,6 +27,7 @@ import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, sleep, check, failures, skips, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 const FIXTURE_SRC = join(ROOT, "test/fixture/FixtureApp.swift");
@@ -35,9 +36,7 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], { stdio: "ignore", detached: false });
 await sleep(1500);
 
@@ -96,7 +95,7 @@ check(
 
 // The frame must be the SAME window, not a plausible rectangle: cross-check
 // against the app's own accessibility answer.
-const axWins = await c.tool("desktop_app", { op: "windows", app: "aom-fixture" });
+const axWins = await c.tool("desktop_app", { op: "windows", pid: fixture.pid });
 const axWin = (axWins.windows || []).find((w) => w.title === "AOM Fixture");
 check(
   "overview's frame agrees with the app's own AX frame",
@@ -186,7 +185,7 @@ if (denied.error && /app_consent_declined/.test(denied.error)) {
 denyC.kill();
 
 // ── desktop_read_window ──────────────────────────────────────────────────────
-const rw = await c.tool("desktop_read_window", { app: "aom-fixture" });
+const rw = await c.tool("desktop_read_window", { pid: fixture.pid });
 
 check(
   "read_window names the window it read",
@@ -254,7 +253,7 @@ check(
   inertLabels.length > 0,
   `${inertLabels.length} inert text nodes`
 );
-const lean = await c.tool("desktop_read_window", { app: "aom-fixture", include_inert: false });
+const lean = await c.tool("desktop_read_window", { pid: fixture.pid, include_inert: false });
 const leanCount = (function count(n) {
   return n ? 1 + (n.children || []).reduce((a, k) => a + count(k), 0) : 0;
 })(lean.tree);
@@ -267,7 +266,7 @@ check(
 // ── path: the address that survives a helper restart ─────────────────────────
 const deep = flat.find((n) => (n.path || "").split(".").filter(Boolean).length >= 2 && n.name);
 if (deep) {
-  const scoped = await c.tool("desktop_read_window", { app: "aom-fixture", path: deep.path });
+  const scoped = await c.tool("desktop_read_window", { pid: fixture.pid, path: deep.path });
   check(
     "a path re-reads exactly that subtree",
     scoped.tree?.ref === deep.ref && scoped.scopedToPath === deep.path,
@@ -276,7 +275,7 @@ if (deep) {
 } else {
   check("a path re-reads exactly that subtree", false, "no nested named node to test with");
 }
-const badPath = await c.toolErr("desktop_read_window", { app: "aom-fixture", path: "0.999" });
+const badPath = await c.toolErr("desktop_read_window", { pid: fixture.pid, path: "0.999" });
 check(
   "a path that no longer resolves is an error that says what to do",
   /path_no_match/.test(badPath.error || "") && /ref or a selector/.test(badPath.error || ""),
@@ -284,7 +283,7 @@ check(
 );
 
 // ── truncation is stated, not hidden ─────────────────────────────────────────
-const tiny = await c.tool("desktop_read_window", { app: "aom-fixture", max_nodes: 6 });
+const tiny = await c.tool("desktop_read_window", { pid: fixture.pid, max_nodes: 6 });
 check(
   "a budgeted read reports truncated / complete:false",
   tiny.stats?.truncated === true && tiny.stats?.complete === false,
@@ -301,7 +300,7 @@ const hasMore = (function find(n) {
 check("…and says how many children it never opened", hasMore, JSON.stringify(tiny.tree).slice(0, 200));
 
 // ── error shapes ─────────────────────────────────────────────────────────────
-const noWin = await c.toolErr("desktop_read_window", { app: "aom-fixture", window: "no-such-window" });
+const noWin = await c.toolErr("desktop_read_window", { pid: fixture.pid, window: "no-such-window" });
 check(
   "an unmatched window title lists what IS there",
   /no window with title containing/.test(noWin.error || "") && /AOM Fixture/.test(noWin.error || ""),
@@ -317,13 +316,13 @@ check(
 );
 
 // ── the budget that a node count cannot express ─────────────────────────────
-const timed = await c.tool("desktop_read_window", { app: "aom-fixture", timeout_ms: 30000 });
+const timed = await c.tool("desktop_read_window", { pid: fixture.pid, timeout_ms: 30000 });
 check(
   "every read says whether it ran out of wall clock, not just out of nodes",
   timed.stats?.timedOut === false && timed.stats?.complete === true,
   JSON.stringify(timed.stats)
 );
-const starved = await c.tool("desktop_read_window", { app: "aom-fixture", timeout_ms: 1 });
+const starved = await c.tool("desktop_read_window", { pid: fixture.pid, timeout_ms: 1 });
 check(
   "a read given no time says timedOut and does not pretend to be complete",
   starved.stats?.timedOut === true && starved.stats?.complete === false,
@@ -332,7 +331,10 @@ check(
 check(
   "…and whatever it did manage to read says how much it never opened",
   starved.tree === undefined || Number.isInteger(starved.tree.more),
-  JSON.stringify(starved.tree).slice(0, 140)
+  // detail 是**先求值**再传进去的：树真的一个节点都没读出来时（timeout_ms:1 下常有），
+  // JSON.stringify(undefined) 是 undefined，.slice 当场抛异常——断言本身没错，整个套件
+  // 却在这里崩掉，后面的用例一条都不跑。
+  JSON.stringify(starved.tree ?? null).slice(0, 140)
 );
 check(
   "…and says the missing part is UNKNOWN, not absent",
@@ -351,7 +353,7 @@ const sheetBtn = named("Open Sheet");
 if (sheetBtn) {
   await c.tool("desktop_do", { ref: sheetBtn.ref });
   await sleep(700);
-  const withSheet = await c.tool("desktop_read_window", { app: "aom-fixture" });
+  const withSheet = await c.tool("desktop_read_window", { pid: fixture.pid });
   const sheetFlat = [];
   (function walk(n) {
     if (!n) return;
@@ -369,7 +371,7 @@ if (sheetBtn) {
   if (close) {
     await c.tool("desktop_do", { ref: close.ref });
     await sleep(800);
-    const after = await c.tool("desktop_read_window", { app: "aom-fixture" });
+    const after = await c.tool("desktop_read_window", { pid: fixture.pid });
     const stillSheet = (function find(n) {
       return n ? n.role === "AXSheet" || (n.children || []).some(find) : false;
     })(after.tree);

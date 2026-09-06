@@ -1,0 +1,201 @@
+{
+  "rows": [
+    {
+      "name": "read_window (list view) #0",
+      "ms": 120,
+      "nodes": 181,
+      "actionable": 41,
+      "pct": 23,
+      "truncated": false
+    },
+    {
+      "name": "read_window (list view) #1",
+      "ms": 105,
+      "nodes": 181,
+      "actionable": 41,
+      "pct": 23,
+      "truncated": false
+    },
+    {
+      "name": "read_window (list view) #2",
+      "ms": 101,
+      "nodes": 181,
+      "actionable": 41,
+      "pct": 23,
+      "truncated": false
+    },
+    {
+      "name": "query all (compact)",
+      "ms": 93,
+      "nodes": 63,
+      "truncated": false
+    },
+    {
+      "name": "query role=AXButton,AXCell",
+      "ms": 63,
+      "nodes": 32
+    },
+    {
+      "name": "query actionable only",
+      "ms": 64,
+      "nodes": 63
+    },
+    {
+      "name": "query text=WeCom Team",
+      "ms": 64,
+      "nodes": 1,
+      "first": "AXRow"
+    },
+    {
+      "name": "click via AX (desktop_do)",
+      "ms": 13,
+      "ok": true,
+      "detail": "{\"method\":\"ax_select\",\"ok\":true,\"applied\":[{\"set\":\"AXSelected\"}]}"
+    },
+    {
+      "name": "click via background pointer (coordinates)",
+      "ms": 114,
+      "ok": true,
+      "detail": "{\"clicked\":[317,185],\"activated\":false,\"window\":79367,\"method\":\"event_record\",\"clicks\":1}"
+    },
+    {
+      "name": "read_window (conversation open) — the heavy case",
+      "ms": 104,
+      "nodes": 181,
+      "actionable": 41,
+      "pct": 23,
+      "truncated": false,
+      "roles": "{\"AXWindow\":1,\"AXSplitGroup\":4,\"AXButton\":25,\"AXImage\":36,\"AXScrollArea\":3,\"AXTable\":3,\"AXRow\":22,\"AXCell\":22,\"AXStaticText\":42,\"AXColumn\":3,\"AXScrollBar\":4,\"AXSplitter\":2,\"AXTextField\":1,\"AXGroup\":10,\"AXTextArea\":2,\"AXValueIndicator\":1}"
+    },
+    {
+      "name": "read_window again (warm)",
+      "ms": 101,
+      "nodes": 181,
+      "actionable": 41,
+      "pct": 23
+    },
+    {
+      "name": "query actionable only (conversation open)",
+      "ms": 60,
+      "nodes": 63
+    },
+    {
+      "name": "query role=AXTextArea/AXTextField",
+      "ms": 65,
+      "nodes": 3,
+      "list": "[[\"AXTextField\",null,null],[\"AXTextArea\",null,null],[\"AXTextArea\",null,null]]"
+    },
+    {
+      "name": "focus the search field (AX)",
+      "ms": 65,
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "type into the search field (per-pid event record, never Enter)",
+      "ms": 154,
+      "ok": true,
+      "detail": "{\"ok\":true,\"steps\":[{\"typed\":8}]}"
+    },
+    {
+      "name": "read the search field back — did the text LAND?",
+      "ms": 70,
+      "value": "aomprobe",
+      "landed": true
+    },
+    {
+      "name": "set_value on the same field (AX write, the other text route)",
+      "ms": 14,
+      "ok": true,
+      "detail": "{\"set\":\"AXValue\",\"ok\":true}"
+    },
+    {
+      "name": "read it back after the AX write",
+      "ms": 67,
+      "value": "aom-set-value"
+    },
+    {
+      "name": "clear the search field (cmd+a then delete, per-pid)",
+      "ms": 70,
+      "selectAll": "ok",
+      "del": "ok"
+    },
+    {
+      "name": "verify it is empty again",
+      "ms": 66,
+      "value": "",
+      "empty": true
+    },
+    {
+      "name": "switch conversation with a background-pointer click, then check the title changed",
+      "ms": 1835,
+      "clicked": true,
+      "row": "Industry News | 同事们在看《运营商搞员工55岁内退？这是好事啊！",
+      "beforeMatches": 1,
+      "nodesAfter": 21,
+      "actionableAfter": 12
+    },
+    {
+      "name": "key escape (per-pid)",
+      "ms": 42,
+      "ok": true,
+      "detail": "{\"ok\":true,\"steps\":[{\"pressed\":\"escape\"}]}"
+    },
+    {
+      "name": "drag (background pointer, on the splitter)",
+      "ms": 145,
+      "ok": true,
+      "detail": "{\"from\":[442,500],\"to\":[452,500],\"activated\":false,\"method\":\"event_record\",\"window\":79367}"
+    },
+    {
+      "name": "drag back",
+      "ms": 144,
+      "ok": true
+    },
+    {
+      "name": "menu bar of a background app (desktop_query scope:menubar)",
+      "ms": 61,
+      "ok": true,
+      "detail": "{\"nodes\":[{\"ref\":\"ref_203\",\"path\":\"Apple\"},{\"path\":\"Apple > About This Mac\",\"ref\":\"ref_204\"},{\"ref\":\"ref_205\",\"path\":\"Apple > System Information\"},{\"path\":\"Apple > System Settings…, 3 updates\",\"ref\":\"ref_206\"},{\"ref\":\"ref_207\",\"path\":\"Apple > App Store…, 4 updates\"},{\"ref\":\"ref_208\",\"path\":\"Apple > "
+    },
+    {
+      "name": "window screenshot",
+      "ms": 122,
+      "ok": true,
+      "bytes": null,
+      "detail": ""
+    },
+    {
+      "name": "stage move",
+      "ms": 549,
+      "detail": "[{\"leftFullScreen\":false,\"method\":\"ax\",\"from\":[0,25,1920,989],\"window\":79367,\"to\":[-1920,25,1920,989],\"ms\":259,\"title\":\"WeCom\"},{\"ms\":254,\"from\":[480,200,960,640],\"leftFullScreen\":false,\"to\":[-1896,49,960,640],\"title\":\"\",\"method\":\"ax\",\"window\":83887}]"
+    },
+    {
+      "name": "read_window while staged",
+      "ms": 109,
+      "nodes": 181
+    },
+    {
+      "name": "stage move back",
+      "ms": 529,
+      "detail": "{\"movedBack\":[{\"window\":79367,\"method\":\"ax\",\"to\":[0,25,1920,989]},{\"method\":\"ax\",\"to\":[480,200,960,640],\"window\":83887}]}"
+    },
+    {
+      "name": "window frame restored",
+      "value": true,
+      "before": [
+        0,
+        25,
+        1920,
+        989
+      ],
+      "after": [
+        0,
+        25,
+        1920,
+        989
+      ]
+    }
+  ],
+  "sampler": "0.00s front=WeCom\n"
+}

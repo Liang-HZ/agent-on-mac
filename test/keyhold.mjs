@@ -4,7 +4,7 @@
 // 应用的，按「当时谁在前台」路由就落进被托管的应用，或被托管 tap 吞掉——两种都是丢。
 // HeldKeys 把它们扣住，落地后重放。这套断言钉的是：
 //   · 守卫会还回的那种翻转：键被扣住，落地后**全部**重放（heldKeys == replayedKeys）
-//   · 还回超过上限还没落地：丢弃并计数，不攥着用户的键
+//   · 一个窗口里塞超过条数上限：只扣上限那么多，多的丢弃并计数，不攥着也不越界
 //   · 重放带自家魔数，tap 见到直接放行（replayPassed），不会再扣一次
 //
 // 真实窗口只有几毫秒，从另一个进程瞄不进去，所以走测试钩子 test_guard_delay 把还回
@@ -18,7 +18,7 @@ import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
-  sleep, check, skipHid, failures, skips, ROOT, postUserEvent, waitMachineIdle,
+  sleep, check, skipHid, failures, skips, ROOT, postUserEvent, postInertShifts, waitMachineIdle,
 } from "./lib/client.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
@@ -30,9 +30,19 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
 }
 
 // ---- a direct line to one helper of our own (test hooks live below the MCP surface) ----
+// 闸门（FrontGate，见 helper/frontgate.swift）在这一套里**必须关掉**，理由和
+// test/focus.mjs 完全一样：这套的每一轮都靠 `fixture.kill(SIGUSR1)` 让**应用自己**
+// 抢前台，再看守卫还回的那几毫秒里用户的键去了哪。而闸门的全部作用就是让那次自抢
+// 压根不成立——闸门立着时 fixture 永远上不了前台，于是「没有可扣的键」，整套变成
+// 一串静默跳过。实测（2026-09-05 全量第一遍）：两轮都是
+// `扣住—重放 — 前置条件没成立（fixture 没上前台）` / `三次都没造出还回窗口`。
+// 闸门本身另有验收（test/frontgate.mjs），这条缝的「确实关掉了」也在那里验（第七节）。
 const helper = spawn(join(ROOT, "bin", "axd"), [], {
   stdio: ["pipe", "pipe", "inherit"],
-  env: { ...process.env, AGENT_ON_MAC_TEST_HOOKS: "1", AGENT_ON_MAC_TEST_CONSENT: "session" },
+  env: {
+    ...process.env, AGENT_ON_MAC_TEST_HOOKS: "1", AGENT_ON_MAC_TEST_CONSENT: "session",
+    AGENT_ON_MAC_TEST_FRONT_GATE: "off",
+  },
 });
 let nextId = 1;
 const waiting = new Map();
@@ -91,7 +101,7 @@ fixture = spawn(FIXTURE, [], {
 });
 let locked = false;
 for (let i = 0; i < 60 && !locked; i++) {
-  const r = await call("lock", { app: "aom-fixture", keyboard: true });
+  const r = await call("lock", { pid: fixture.pid, keyboard: true });
   locked = r.ok === true;
   if (!locked) await sleep(30);
 }
@@ -109,7 +119,7 @@ if ((await frontName()) === "aom-fixture") {
 
 /// 一轮：把还回延后 delayMs，让 fixture 自己 activate，在窗口里以用户路径注入一个
 /// 单独的 Shift（无副作用），然后看账。返回 status 与 tap 计数的差值。
-async function round(delayMs, holdTimeoutMs = 0) {
+async function round(delayMs, holdTimeoutMs = 0, post = "code 56") {
   await call("test_guard_delay", { ms: delayMs, hold_timeout_ms: holdTimeoutMs });
   const before = await tapDiag();
   const t0 = Date.now();
@@ -123,7 +133,7 @@ async function round(delayMs, holdTimeoutMs = 0) {
   }
   if (front !== "aom-fixture") return { noFlip: true, front: await frontName() };
   // --expect-front：投递那一刻 fixture 必须在前台，否则这个键会敲进别人的窗口
-  const posted = postUserEvent("code 56", "aom-fixture");
+  const posted = postUserEvent(post, "aom-fixture");
   await sleep(delayMs + 700);
   const after = await tapDiag();
   const delta = {};
@@ -140,7 +150,6 @@ if (!(await waitMachineIdle())) {
 }
 
 // ─────────────────────────────────── 1. 还回落地：扣住的键全部重放
-let roundOneReplayed = 0;
 {
   const r = await round(150);
   if (r.noFlip || !r.posted) {
@@ -160,38 +169,89 @@ let roundOneReplayed = 0;
     // 之后 1.2s 内，守卫按边界三放行是**对的**（事件里写明 hardware input … left it）。
     // 所以这条接受两种结果：前台已回到用户的应用，或事件里如实写着为什么没还。
     const leftForUser = (s.focusEvents || []).some((n) => /hardware input .* left it/.test(n));
-    roundOneReplayed = s.replayedKeys;
     check("还回之后前台不在被托管的应用上，或事件如实写明是因用户输入而放行",
       r.frontAfter !== "aom-fixture" || leftForUser, `${r.frontAfter} events=${JSON.stringify(s.focusEvents)}`);
   }
 }
 
-// ─────────────────────────────────── 2. 超过上限还没落地：丢弃并计数，不攥着
-// 验的是「不无限期攥着键」。不能真把还回拖到 500ms 以上：那会切走全屏用户的 Space，
-// 切换过程里有事件把 HID 时钟归零，之后的翻转守卫按边界三放行，这轮就验不到了（合并后
-// 跑 FG 套件两次都栽在这里）。所以用钩子把扣住上限调到 50ms、还回照旧延后 150ms：
-// 落地时已经超过上限，键该被丢弃计数。
+// ─────────────────────────────────── 2. 条数上限：塞满就丢弃计数，不无限期攥着
+//
+// 原来这一轮验的是**时间**上限（把扣住上限调到 50ms、还回延后 150ms，落地时已超时），
+// 而它在这台机器上会**必然** SKIP：用户停在全屏 Space、fixture 走两段式激活时，那一轮
+// 的翻转守卫按边界三（人在动就不抢）放行，于是根本没有可扣的键。跳过是诚实的，但这条
+// 断言因此可能长期没被验过。
+//
+// 改成对**条数上限**直接取样：一个还回窗口里一口气塞 cap+2 个键，看产品到底扣住几个。
+//   · cap 从 helper 只读答（test_heldkeys），不写死在这里——上限改了断言跟着改
+//   · tap 看见的（delta.heldKey）应该是全部 cap+2 个：offer() 对超额的也返回 true，
+//     因为此刻前台是被托管的应用，放过去就落进它
+//   · 产品扣住的（status.heldKeys）应该恰好 cap 个，其余进 droppedKeys
+// 一次投完靠 `aom-hidkey burst`（一个进程投 n 个 Shift，间隔 1ms）——每发起一个进程要
+// 50–80ms，逐发投连窗口都进不去。
+//
+// 翻转仍然要真的发生（beginRestore 只在守卫决定还回的那一刻发布，没有只读的替代品），
+// 但边界三放行不再等于放弃：最多试三次，三次都撞上才 SKIP。
 await sleep(1500);
-if (!(await waitMachineIdle())) {
-  skipHid("扣住上限 — 机器上有人在动");
+const caps = (await call("test_heldkeys")).data || {};
+const cap = caps.cap || 64;
+check("扣住上限是可读的（不必从测试里猜）", typeof caps.cap === "number" && caps.queued === 0,
+  JSON.stringify(caps));
+// **不再依赖一次真实的前台翻转。** 写钩子 `test_hold_keys{pid,ms}` 直接把 HeldKeys 置成
+// 扣住态若干毫秒（只在 AGENT_ON_MAC_TEST_HOOKS=1 下存在，MCP 面上没有这个名字，
+// 见 helper 的 HeldKeys.testBeginHold）。上限是这个类**自己的**主张，不该靠另一层的
+// 偶发状态才验得到——原来那条路要守卫真的决定还回，而用户停在全屏 Space 时守卫按
+// 边界三放行，那一轮就没有可扣的键，只能跳过；三次重试也只是把撞运气重复三遍。
+//
+// 扣住态下 tap 对每一个键都 `return nil`（吞掉），所以这一串 Shift **到不了任何应用**，
+// 也就不需要前台护栏——`postInertShifts` 在参数上把「只投 Shift」挡死，理由见那里。
+// 窗口要**装得下整条时间线**：一次进程启动（50–80ms）+ cap+2 个键（约 70ms）+ 取样。
+// 400ms 不够——实测钩子的定时器先到点 `abandon`，取样读到 `queued=0 droppedTotal=66`，
+// 报出来像「产品没扣住」，其实是仪器晚了一拍。
+// 上限 2s（钩子自己钳的），这里取 1200ms。
+const HOLD_MS = 1200;
+const held0 = (await call("test_hold_keys", { pid: fixture.pid, ms: HOLD_MS })).data || {};
+check("写钩子把扣住队列置成了扣住态（holdingPid 就是 fixture）",
+  held0.holdingPid === fixture.pid && held0.queued === 0 && held0.testHoldMs === HOLD_MS,
+  JSON.stringify(held0));
+const before2 = await tapDiag();
+// 基线**当场量**，不从上一轮的变量推。
+//
+// 原来这里用的是 `roundOneReplayed`（第一轮断言块里赋的值）。第一轮一旦跳过，那个变量
+// 停在 0，而产品的 `heldKeys` 计数器里可能已经有第一轮扣住的那一个——差值于是多算 1，
+// 上限断言读出 `held=65 cap=64` 并报红（实测：2026-09-06 全量第一遍就是这么红的）。
+// 「这一轮扣住了几个」的唯一诚实判据是**这一轮开始前后各读一次**。
+const heldBefore = (await lockStatus()).heldKeys || 0;
+postInertShifts(`burst ${cap + 2}`);
+// 取样要在钩子的窗口**还开着**的时候做：`queued` 是「此刻手里攥着几个」，窗口一关就清零。
+await sleep(120);
+const mid = (await call("test_heldkeys")).data || {};
+const after2 = await tapDiag();
+const d2 = {};
+for (const k of new Set([...Object.keys(before2), ...Object.keys(after2)]))
+  d2[k] = (after2[k] || 0) - (before2[k] || 0);
+const s2 = await lockStatus();
+const heldThisRound = s2.heldKeys - heldBefore;
+const droppedThisRound = s2.droppedKeys || 0;
+console.log(`cap round: cap=${cap} tap delta=${JSON.stringify(d2)} snapshot=${JSON.stringify(mid)}`);
+// 「整串落在扣住窗口里」仍然是前提，但现在窗口是我们自己开的 900ms，不是守卫给的
+// 250ms，所以它不再靠运气。真没落进去（机器极忙）就说清楚，不冒充产品的错。
+if ((d2.heldKey || 0) < cap + 2) {
+  skipHid(`扣住条数上限 — 整串没落在扣住窗口里（塞 ${cap + 2} 个，tap 只看见 ${d2.heldKey || 0} 个）`);
 } else {
-  const r = await round(150, 50);
-  if (r.noFlip || !r.posted) {
-    skipHid(`扣住上限 — 前置条件没成立（${r.noFlip ? "fixture 没上前台" : "用户路径注入被拒"}）`);
-  } else {
-    const s = r.status;
-    const leftForUser = (s.focusEvents || []).slice(-1).some((n) => /hardware input .* left it/.test(n));
-    if ((r.delta.heldKey || 0) === 0 && leftForUser) {
-      skipHid("扣住上限 — 这轮的翻转守卫按边界三放行了（fixture 两段式激活撞上刚注入的用户按键），没有可扣的键");
-    } else {
-    check("超过扣住上限才落地：这轮的键被丢弃计数而不是迟到重放",
-      (s.droppedKeys || 0) >= 1 && s.replayedKeys === roundOneReplayed,
-      `held=${s.heldKeys} replayed=${s.replayedKeys} dropped=${s.droppedKeys}`);
-    check("丢弃的没有被重放（replayPassed 这轮为 0）", (r.delta.replayPassed || 0) === 0, JSON.stringify(r.delta));
-    }
-  }
+  check(`tap 把这一串全看见了（塞了 ${cap + 2} 个）`, (d2.heldKey || 0) >= cap + 2, JSON.stringify(d2));
+  check(`扣住的正好是上限 ${cap} 个，多出来的丢弃计数（不无限期攥着，也不越界）`,
+    heldThisRound === cap && droppedThisRound >= 2,
+    `held(本轮)=${heldThisRound} dropped=${droppedThisRound} cap=${cap} status=${JSON.stringify(s2)}`);
+  check("扣住期间队列长度就是上限（直接对 HeldKeys 取样，不看副作用）",
+    mid.queued === cap, JSON.stringify(mid));
 }
+// 钩子到点自己松手（abandon → 丢弃，不重放）。这一条守的是「钩子不会把用户的键盘
+// 扣住不放」——它自己有上限，而且上限到了队列必须空。
+await sleep(HOLD_MS + 200);
+const after = (await call("test_heldkeys")).data || {};
+check("窗口结束后队列清空、也不再扣（钩子自己松手，没有键被留在手里）",
+  after.queued === 0 && after.holdingPid === null, JSON.stringify(after));
 
 await call("test_guard_delay", { ms: 0 });
-await call("unlock", { app: "aom-fixture" });
+await call("unlock", { pid: fixture.pid });
 finish();

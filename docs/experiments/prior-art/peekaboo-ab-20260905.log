@@ -1,0 +1,18 @@
+--- control  (前台采样 6s，第 2 秒处动作)
+0.00s front=Claude
+samples=58 done, final front=Claude
+--- capture  (前台采样 6s，第 2 秒处动作)
+0.00s front=Claude
+2.19s front=TextEdit
+samples=58 done, final front=TextEdit
+--- control  (前台采样 6s，第 2 秒处动作)
+0.00s front=Claude
+samples=58 done, final front=Claude
+--- capture  (前台采样 6s，第 2 秒处动作)
+0.00s front=Claude
+2.18s front=TextEdit
+samples=58 done, final front=TextEdit
+
+# 判读：control 2/2 零翻转，capture 2/2 在动作后 ~0.19s 翻到 TextEdit 且不还回。
+# 结论：Peekaboo 2.0.3 的 `image --app` 会把目标应用置前。
+# （3.x/4.x 才有 see/click/type，但本机跑不起来：built for macOS 15.0）

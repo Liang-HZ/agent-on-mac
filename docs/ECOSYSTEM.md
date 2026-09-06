@@ -84,9 +84,16 @@ browser_wait_for 上传完成          ← 回 agent-in-chrome
 实测在后台 TextEdit 完成打字+保存全程，用户焦点未动）、跨应用流程（从网页取数 →
 填进原生应用）。
 
-## 待办（需要动 agent-in-chrome 仓库，另开任务）
+## 落在 agent-in-chrome 那一侧的两条（本仓库改不了）
+
+这两条都要改**另一个仓库**（`agent-in-chrome`）的代码，不属于 agent-on-mac 的交付面；
+记在这里是为了让接手的人知道对面缺什么，不是本仓库的未完成事项。
 
 - agent-in-chrome 遇到 CDP 够不到的原生弹窗时（`browser_upload_file` 失败路径、
   `browser_click` 后页面无响应且 Chrome 有 sheet），错误信息里提示
   「若装有 agent-on-mac，可用 desktop_query 处理原生弹窗」——镜像我们的 handoff 字段。
-- 两边共用一份浏览器 bundle id 白名单（现在各维护一份）。
+- 共用一份浏览器 bundle id 白名单。**本仓库这一份是唯一的一份**（实测 2026-09-06：在
+  `agent-in-chrome` 检出里 `grep -rn "com.google.Chrome"` 去掉 `node_modules` 与 `.git`
+  之后**零命中**——那边根本没有 bundle id 表，它按 CDP 端点认浏览器）。所以「各维护一份」
+  这个前提当时就不成立，本仓库的 `BROWSER_BUNDLES`（12 个 bundle id，`helper/main.swift`）
+  不需要为对齐做任何事。

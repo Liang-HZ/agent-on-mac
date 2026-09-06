@@ -24,6 +24,7 @@ import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, check, failures, sleep, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 function ensureBuilt(binName, srcRel) {
   const bin = join(ROOT, "bin", binName);
@@ -50,7 +51,7 @@ console.log(`second display: global rect (${gx},${gy}) ${gw}x${gh}`);
 
 // Put the window well inside the secondary display. destructive mode → 820x640.
 const originX = cx + 120, originY = cy + 120;
-try { execSync("pkill -x aom-fixture"); } catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   env: {
@@ -68,7 +69,10 @@ await c.rpc("initialize", {
   capabilities: {},
   clientInfo: { name: "claude-code", title: "Claude Code", version: "2.1" },
 });
-const APP = { app: "aom-fixture" };
+// 按**自己 spawn 的 pid** 寻址，不按名字：`aom-fixture` 在这台机器上有歧义（几个 agent
+// 会话、几份检出、实验脚本各有一个实例），名字解析拿到的是进程表先给出来的那一个。
+// 和「按名字 pkill」「按名字寻址 axd」是同一类错，见 test/fixture/README.md 的命名规矩。
+const APP = { pid: fixture.pid };
 const inside = ([x, y, w, h]) =>
   x >= gx && y >= gy && x + w <= gx + gw && y + h <= gy + gh;
 

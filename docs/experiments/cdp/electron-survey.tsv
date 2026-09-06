@@ -1,0 +1,28 @@
+25 Chromium-kernel app(s) found; 15 running app records
+AdsPower Global	electron	port=55610	ready=644ms	read=0el/53ms	click=true/223ms	shot=17716B/487ms	selfAct=0	space=0	
+Antigravity IDE	user-running	already_running	stack=electron
+Apipost	electron	port=55635	ready=546ms	read=6el/72ms	click=true/285ms	shot=69431B/501ms	selfAct=0	space=0	
+Bruno	electron	port=55763	ready=1685ms	read=20el/20ms	click=true/42ms	shot=173980B/224ms	selfAct=0	space=0	
+Cherry Studio	electron	port=55830	ready=1870ms	read=20el/21ms	click=true/36ms	shot=386560B/175ms	selfAct=0	space=0	
+Claude	user-running	already_running	stack=electron
+Discord	electron	port=55897	ready=1598ms	read=0el/19ms	click=true/71ms	shot=24708B/161ms	selfAct=0	space=0	
+draw.io	electron	port=55923	ready=624ms	read=5el/415ms	click=true/130ms	shot=185731B/150ms	selfAct=0	space=0	
+Figma	electron	port=-	ready=-ms	read=-el/-ms	click=-/-ms	shot=-B/-ms	selfAct=0	space=0	cdp_unavailable: Figma.app (pid 30045) did not open a DevTools port within 8s of launch — it ignores --remote-debugging-port (an Electron fuse, or the app filters its own argv) (port 55951); the app is running normally and usable through desktop_query / desktop_do, just not through desktop_web
+flomo	electron	port=-	ready=-ms	read=-el/-ms	click=-/-ms	shot=-B/-ms	selfAct=0	space=0	cdp_unavailable: flomo.app (pid 30183) did not open a DevTools port within 8s of launch — it ignores --remote-debugging-port (an Electron fuse, or the app filters its own argv) (port 56164); the app is running normally and usable through desktop_query / desktop_do, just not through desktop_web
+GitHub Desktop	electron	port=56451	ready=2744ms	read=6el/175ms	click=true/577ms	shot=117181B/109ms	selfAct=0	space=0	
+Notion	user-running	already_running	stack=electron
+Obsidian	user-running	port 53390 (launch)	stack=electron
+Pencil	electron	port=56496	ready=901ms	read=-el/-ms	click=-/-ms	shot=-B/-ms	selfAct=0	space=0	
+Postman	electron	port=56708	ready=1283ms	read=16el/20ms	click=true/56ms	shot=52505B/281ms	selfAct=0	space=0	
+Qoder	electron	port=56804	ready=703ms	read=20el/305ms	click=true/310ms	shot=145250B/271ms	selfAct=0	space=0	
+Qoder CN	electron	port=57164	ready=3668ms	read=20el/149ms	click=true/150ms	shot=173743B/402ms	selfAct=0	space=0	
+Termius	electron	port=57270	ready=739ms	read=20el/22ms	click=true/65ms	shot=117795B/402ms	selfAct=0	space=0	
+Trae	OPEN FAILED	launch timed out: LaunchServices did not report Trae.app running within 15s
+Trae CN	OPEN FAILED	launch timed out: LaunchServices did not report Trae CN.app running within 15s
+VideoFusion-macOS	cef	port=-	ready=-ms	read=-el/-ms	click=-/-ms	shot=-B/-ms	selfAct=0	space=0	cdp_unavailable: VideoFusion-macOS.app was already running (pid 2997); LaunchServices hands the request to the existing instance, so --remote-debugging-port never reaches its argv; the existing instance is running and usable through desktop_query / desktop_do, not desktop_web
+Visual Studio Code	user-running	cdp_unavailable: Visual Studio Code.app was already running (pid 53522); LaunchServices hands the request to the existing instance, so --remote-debugging-port never reaches its argv; the existing instance is running and usable through desktop_query / desktop_do, not desktop_web	stack=no running application matching "Visual Studio Code"; use `a
+WorkBuddy	electron	port=57724	ready=2169ms	read=20el/48ms	click=true/126ms	shot=200920B/297ms	selfAct=0	space=0	
+ZCode	user-running	already_running	stack=electron
+企业微信	user-running	cdp_unavailable: 企业微信.app was already running (pid 612); LaunchServices hands the request to the existing instance, so --remote-debugging-port never reaches its argv; the existing instance is running and usable through desktop_query / desktop_do, not desktop_web	stack=no running application matching "企业微信"; use `apps` to list
+
+wrote /Users/simplelife/OpenSource/agent-on-mac/docs/experiments/cdp/electron-survey.json

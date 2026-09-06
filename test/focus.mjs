@@ -17,6 +17,7 @@ import {
   startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, waitMachineIdle,
   frontmostName,
 } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 const FIXTURE_SRC = join(ROOT, "test/fixture/FixtureApp.swift");
@@ -36,9 +37,7 @@ const realFront = (() => {
   }
 })();
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture", "aom-fixture-b", "aom-fixture-c"]);
 // 前台相关的断言必须让 fixture 真的能上前台：accessory 策略下它永远拿不到前台，
 // 于是"点击落到遮罩上""按键被吞"这些全都测不到（takeover 用的是同一个开关）。
 //
@@ -57,9 +56,35 @@ const fixture = spawn(FIXTURE, [], {
 });
 await sleep(1500);
 
-const c = startClient();
+// 闸门（FrontGate，见 helper/frontgate.swift）在这一套里**必须关掉**。它立着的时候
+// fixture 的 "Steal Front" 压根抢不成前台，于是这整套「守卫还得回来吗、多快、什么时候
+// 停手」的断言变成「什么都没发生」——一个绿得没验证任何东西的套件比红更危险。
+// 闸门自己的验收在 test/frontgate.mjs；这里测的是它下面那一层。
+//
+// **缝关掉之后，下面每一条断言的语义仍然成立吗**（2026-09-05 逐条核对过）：
+//   1 「没托管时不插手」        —— 没托管就没有 gatePids，闸门本来就不会立；缝只是把
+//                                「本来也不该有」变成「肯定没有」。语义不变。
+//   2 「托管期间抢走的前台被还回来」—— 只有缝关着才**测得到**：闸门立着时 fixture 的
+//                                Steal Front 压根抢不成，这条会变成「什么都没发生」。
+//   3 「agent 自己要的 activate 不撤销」—— 产品里这条走 `agentAskedForFront`，闸门那边
+//                                同样按它放行（`loop()` 里 `want.filter { !agentAskedForFront }`），
+//                                两条路的判据是同一个。缝开关都成立。
+//   4 「用户刚敲过键盘就不较劲」 —— 守卫边界 3 与闸门边界 3 读的是同一只
+//                                `.hidSystemState` 时钟；缝关掉只是少了闸门那一层。语义不变。
+//   5 「打不过就停手」          —— 同 2，只有缝关着才有「抢到」可停。
+//   6 「解除托管之后不管」      —— 同 1。
+// 结论：六条在缝下语义全部成立，其中 2 / 5 是**只有**缝下才测得到的。
+//
+// 缝本身（「关掉之后闸门确实没立」）由 test/frontgate.mjs 的第七节验——那一条要读
+// `LSPermittedFrontASNs` 才算数，而它不占前台，放在这里反而要为它多占一次前台。
+const c = startClient({ AGENT_ON_MAC_TEST_FRONT_GATE: "off" });
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
-const APP = { app: "aom-fixture" };
+// **按自己 spawn 的 pid 寻址，不按名字。** `aom-fixture` 这个名字在这台机器上有歧义：
+// 可以同时跑好几个 agent 会话、好几份检出，还有实验脚本会拉起自己的 fixture 实例。
+// 名字解析拿到的是进程表先给出来的那一个——读到别人的实例，断言读回的就是别人的状态
+// （2026-09-06 实测：一个并行会话的复现脚本拉起了第二个同名 fixture，reach 因此红了两次）。
+// 这和「按名字 pkill」是同一类错：按名字寻址别人的进程。
+const APP = { pid: fixture.pid };
 const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
   console.log("SKIP: Accessibility not granted");

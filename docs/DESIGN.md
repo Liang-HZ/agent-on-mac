@@ -20,8 +20,10 @@ agent-in-chrome 仓库 `docs/internal/对比-cua-driver.md`）为蓝本：
 
 1. **读取范围反转**。cua-driver 的 `get_window_state` 读 Chrome 返回 61,809 字符，
    其中 99.7% 是 macOS 菜单栏（638/639 个元素），网页内容为零。我们默认只走
-   **前台应用的焦点窗口**，菜单栏彻底移出 `read`，独立成 `menu` 命令（扁平
-   `File > Export as PDF…` 路径表，要用才调）。同一目标实测：**10,627 字符，
+   **前台应用的焦点窗口**，菜单栏彻底移出默认读取（helper 里是独立的 `menu` 命令，
+   MCP 面上是 `desktop_query {scope:"menubar"}`——扁平的 `File > Export as PDF…`
+   路径表，要用才调；结果和其它 scope 一样放在 `nodes` 里，`items` 是留一个版本的
+   旧字段别名）。同一目标实测：**10,627 字符，
    75 个全部可操作的元素**（约 1/6 的 token，信息量从零到全）。
 2. **浏览器不硬啃，移交**。网页内容本来就不在 macOS AX 树里。`read` 遇到浏览器
    （bundle id 白名单）会跳过 AXWebArea 子树并返回 `handoff` 字段，指向
@@ -31,8 +33,10 @@ agent-in-chrome 仓库 `docs/internal/对比-cua-driver.md`）为蓝本：
    零焦点变化、坐标无关），拿不到才退回投递给目标 pid 的 CGEvent 点击。
    `set_value` 直接写 AXValue，长文本免打字。
 4. **可审计性**。cua-driver 是 47MB 的 Rust 二进制；我们是一个 Swift 源文件
-   （现约 9.4k 行，本地 `swiftc -O` 编译出约 1.1MB 的 `bin/axd`）+ 一个约 1.4k 行的
-   零依赖 Node MCP server，外加身份 / trace 两个从姊妹项目整份移植的模块。仍然能通读，
+   （`helper/main.swift` 现约 10.5k 行，另有 `stack.swift` 0.4k、`stage.swift` 0.9k；
+   本地 `swiftc -O` 编译出约 1.4MB 的 `bin/axd`）+ 一个约 1.7k 行的零依赖 Node MCP server
+   （`mcp/server.mjs`，CDP 通道另有 `web.mjs` 约 0.5k），外加身份 / trace 两个从姊妹项目
+   整份移植的模块。仍然能通读，
    只是不再是一顿饭的事。无遥测。
 
 ## 架构
@@ -114,8 +118,11 @@ macOS 上的任意原生应用
    现代桌面应用（最初版本就是这么错的）。
    **但跨进程嵌入的 webview 目前走不进去**：接缝那个元素的 `AXChildren` 恒为 0，
    而 `AXParent` 是通的——自顶向下的遍历方向本来就是断的，于是看起来像"这个应用
-   什么都不发布"。命中测试能绕过去（实测整棵树都在，801 个节点）。这条**尚未实现**，
-   方案、代价和六处实现陷阱见 [CROSS-PROCESS-SEAM.md](CROSS-PROCESS-SEAM.md)。
+   什么都不发布"。命中测试能绕过去（实测整棵树都在，801 个节点）。这条**已实现**：
+   零扰动那半（命中测试进接缝）`desktop_query` 每次都做，进不去时给 `seamsBlocked`；
+   搬窗那半是 `desktop_query {reach:"move_window"}`，opt-in、人在用电脑时拒绝。
+   方案、代价和六处实现陷阱见 [CROSS-PROCESS-SEAM.md](CROSS-PROCESS-SEAM.md)，断言在
+   `test/seam.mjs` / `test/reach.mjs`。
 10. **`CGEventPostToPid` 的鼠标事件是死路**（键盘没事）。事件能到达应用
     （NSEvent 监视器可见），但 windowNumber 恒为 0，AppKit 无法路由到窗口，
     前台后台都一样；私有字段 51 能填上窗口号但坐标通道随之错乱。所以坐标类
@@ -205,12 +212,12 @@ macOS 上的任意原生应用
 四条对策，都有 `test/efficiency.mjs` 的断言守着：
 
 1. **默认精简，细节 opt-in**。`frame` 和 `Press/ShowMenu/ScrollToVisible` 这类
-   人人都有的动作从默认输出里去掉（`verbose:true` 要回来，坐标操作前才需要），
+   人人都有的动作从默认输出里去掉（`fields:"frames"` 要回来，坐标操作前才需要；`fields:"full"` 连长文本和全部动作一起要），
    静态文本默认封顶 40 条并报告丢了多少。实测 3,532 → **1,301 tokens**。
 2. **`roles` 过滤**：知道自己要找什么时按角色读，实测降到 **211 tokens（-94%）**。
 3. **`diff:true`**：只回报比上次读多了/少了什么。界面没变时 **66 tokens**，
    「刚才那下点中了没有」从此是廉价问题。
-4. **`batch` 支持步骤间取值**：参数写成 `"$0.elements[0].ref"` 就会被替换成第 0 步
+4. **`batch` 支持步骤间取值**：参数写成 `"$0.nodes[0].ref"`（`desktop_query` 返回的键是 `nodes`）就会被替换成第 0 步
    结果里的那个值，于是 find→click→type→key 是**一次调用**。
    这条直接把往返次数压掉一个数量级。
 
@@ -274,7 +281,7 @@ macOS 上的任意原生应用
   （除人的点击和 env 测试缝外没有写入路径，agent 无法自己放行自己）。
   `deny` 名单不弹窗直接拒（不骚扰是设置的意义）；`mode:"off"` 整体关闭。
   `desktop_app{op:"open"}` 拉起新应用同样要问；确认面板复用删除类那套（不抢焦点、无默认
-  按钮、60 秒超时＝拒绝），只是多出第四个按钮——删除类刻意**没有**永久档：
+  按钮、25 秒超时＝拒绝），只是多出第四个按钮——删除类刻意**没有**永久档：
   「永远删不问」是配置文件级的决定，不该是倒计时下点出来的按钮
 - **不抢焦点是默认，抢焦点是显式动作**：所有读写默认后台完成；`activate`
   单独存在且描述里写明"极少需要"。
@@ -462,10 +469,33 @@ system-wide 的最上层元素——于是检查时刻盖在那个点上的**任
 的**，因为「本会话允许」按「对话 × 应用」授权，一次就把整个应用在这段对话里放行。
 换个方向选（读不到就放行）就等于把"绕过"重新做成一个功能：找一个没标签的像素点下去。
 
-**`desktop_pointer` 的拖拽仍然是个缺口，这里写下来。** 把文件拖进废纸篓是不可逆的，而落点
-通常没有标签可读；套同一条"读不到就问"的规则，几乎每一次正常拖放（列表重排、拖进
-画布）都会弹窗，那就回到了"天天弹窗 → 被关掉"的死路。要补它需要一条对"放下"这个
-动作本身成立的规则，而上面这条不是。**不声称覆盖了它。**
+**`desktop_pointer` 的拖拽在闸内，但规则和点击那条**不同**（2026-09-05 补上）。** 把文件
+拖进废纸篓是不可逆的，可落点通常没有标签可读；套同一条"读不到就问"的规则，几乎每一次
+正常拖放（列表重排、拖进画布）都会弹窗，那就回到了"天天弹窗 → 被关掉"的死路。所以放下
+这一档**只在词表命中时弹，绝不 fail-closed**：
+
+- 判据是**落点**不是起点——同一个文件拖进另一个文件夹是移动，拖进废纸篓才是删除；
+- 落点读四处：落点元素本身、它 **≤2 层祖先**的 title / description / roleDescription
+  （AX 里废纸篓那类落区常常是个没标题的容器，标题在外面那层上）、以及**落点那扇窗口的
+  标题**；任一命中就走同一块确认面板；
+- 落点可能不在被驱动的那个应用里（Dock 的废纸篓、另一个应用的窗口），所以命中测试走
+  system-wide 的 `AXUIElementCopyElementAtPosition`；
+- 词表比点击那一档多几个**只在落点上才安全**的词（`trash` / `废纸篓` / `垃圾桶` /
+  `回收站`）：「废纸篓」作为控件标签太松（Finder 侧栏里点它是打开文件夹），但**放到它
+  上面**这个动作本身就是删除；
+- 起点是文件 / 邮件那类行、落点落在另一个应用窗口里，算「移动」不算删除——这条不是额外
+  的放行开关（规则本来就只在命中词表时弹），它是说明这种跨应用拖放**不该**被补一条
+  fail-closed 的例外。
+
+**仍然漏的**：自己画的、没给无障碍标签的垃圾桶图标；标题与内容无关的删除面板。
+标签匹配是尽力而为，这一档也不例外。断言在 `test/destructive.mjs` 末段
+（拖到普通落区不弹 / 拖到「删除」落区弹且 deny 之下没有放下 / 答「允许一次」之后真的放下）。
+
+**`desktop_web` 的点击也在同一道闸里**（同日补上）。CDP 通道没有 AX 元素，标签在 DOM 上：
+`mcp/web.mjs` 在点击之前读目标的可见文本 / aria-label / title / value（按钮、链接、菜单项
+那几类角色，往上最多两层找动作型祖先），随 `cdp_port` 一起送给 helper，helper 用**同一份
+词表、同一道闸**判。代价是 click 这一个动词要走两段过闸（先按只读拿端口读标签，再带标签
+过写操作那一档），多一次 helper 往返。断言在 `test/web.mjs`。
 
 **匹配规则是前缀锚定，不是子串包含**。标签**等于**词表里的词，或**以它开头**且
 后面接的是词边界（CJK 没有词边界，前缀即可）。于是 `Delete`、`Delete Note`、
@@ -487,7 +517,7 @@ keyEquivalent 都不带**（没有默认按钮，⏎ 和 ⎋ 都不作数），�
 在那里回答——常驻可见的锚点本来就是为这种情况准备的；这一条甚至会**盖过**「面板
 只由一个 helper 画」的规则，弹窗是谁的、谁就得亮起来。
 
-**60 秒无人回应＝拒绝**。没人在，不等于同意。而超时和明确拒绝的**错误文案必须能
+**25 秒无人回应＝拒绝**。没人在，不等于同意。而超时和明确拒绝的**错误文案必须能
 分辨**：超时要说"这是超时不是拒绝，用户让你继续的话再调一次会重新弹一个"；明确
 拒绝要说"是人做的决定，不要自己重试，也不要换条路达到同样效果"。**在人说了"不"
 之后再问一遍就是纠缠**，而纠缠正是训练用户闭眼点掉弹窗的过程。
@@ -517,16 +547,27 @@ keyEquivalent 都不带**（没有默认按钮，⏎ 和 ⎋ 都不作数），�
 以前是**哑的**，而这里的沉默和 bug 无法区分：人点了「本会话允许」，这一次生效了，
 下一次又问。用 `printf … | axd` 这种一次性调用，每次都是新进程新空 sid，于是**每次
 都问**。这个坑真的踩过，查了几个小时。所以 `grantDestructive` 在发现 sid 为空时记一
-笔，`desktop_health` 多出一个 `consentNotPersisted` 字段说清原因和怎么办，同时往
+笔，`desktop_app {op:"status"}`（helper 侧的 `health`）多出一个 `consentNotPersisted`
+字段说清原因和怎么办，同时往
 stderr 写一行（每进程一次，不刷屏）。**闸门逻辑一个字没动**——只是不再沉默。
 字段只在真的发生过时才出现：health 是被高频读的，常驻一句"一切正常"只会训练人略过它。
 （检测点必须在 `grantDestructive` 而不是 `persistDestructive`：后者还要求
 `destructiveRestoreAttempted`，而设置它的 `restoreDestructive` 同样在空 sid 上直接
 返回——放在那儿会整个漏掉这个情形。）
 
-**MCP 侧的超时也得跟着改**。`HELPER_TIMEOUT_MS` 是 30s，比 60s 的确认短——调用会
-在用户还没来得及回答时就被杀掉，agent 收到"超时"，重试又叠一个面板。所以会弹窗的
-三个命令（click / key / quit）单独给 90s 预算，让 **helper 自己的 60s 拒绝先发生**。
+**这个数为什么是 25 而不是 60**：它必须小于**调用方**的 `tools/call` 超时。矩阵实测
+（2026-09-05）按坐标点一个无标签的 AXRow 触发了确认闸，60 秒没人应答，而 MCP 客户端
+40 秒就断了——agent 拿到的是 `rpc timeout on tools/call`，既看不出发生过什么，也没法
+告诉用户「去点那块面板」。25s（helper）+ 10s（server 余量）整条路在 40s 以内，超时于是
+变成一条说得清的结构化回答：`confirm_timeout`，正文里写明「用户没应答，可以怎么办」。
+
+**MCP 侧的超时也得跟着改**。`HELPER_TIMEOUT_MS` 是 30s，和 25s 的确认同量级——调用会
+在用户还没来得及回答时就被杀掉，agent 收到"超时"，重试又叠一个面板。所以预算的默认值
+**反过来**：按应用同意闸上线之后，任何解析目标的命令（读也算）都可能弹面板，于是
+`mcp/server.mjs` 里只有 `NEVER_PROMPTS`（`health` / `apps` / `lock_status` / `set_label` /
+`trace` / `overview`）保持 30s，其余一律拿 `CONFIRM_TIMEOUT_MS`（helper 自己的 25s 再加
+10s），`wait_for` / `wait_stable` 另加它们自己的轮询预算。让 **helper 自己的 25s 拒绝先发生**
+这个目的没变，变的是「哪些命令算会弹窗」——答案从三个变成了几乎全部。
 `test/destructive.mjs` 最后一条用例专门盯这个：把截止时间压到 33s（比旧的 30s 长），
 **不用任何测试钩子**，画真面板、等真到期，断言回来的是 helper 的
 `destructive_timeout` 而不是 `helper timeout after 30000ms`，顺带断言前台应用没变。
@@ -539,7 +580,7 @@ env 闸——`AGENT_ON_MAC_TEST_CONFIRM=deny|once|session|timeout`，同样**不
 根本没问）。
 
 **一个连带后果，值得记下来**：`quit` 一旦算不可逆操作，那些拿 `desktop_app{op:"quit"}` 做
-收尾清理的套件（e2e / resilience / takeover）在无人值守下会挂满 60 秒。修法不是给
+收尾清理的套件（e2e / resilience / takeover）在无人值守下会挂满整个确认时限。修法不是给
 它们开后门，而是给它们**隔离的 state dir + 机器主人本来就该有的那份配置**
 （`{"destructive":{"mode":"allow"}}`）——顺带也把开发机上真实的 `~/.agent-on-mac`
 （配置和已落盘的会话授权）从测试结论里摘了出去。踩到过的具体样子：一次跑测时，
@@ -729,19 +770,21 @@ helper 退出时清掉自己的文件（`atexit` + 信号），否则它的窗�
   自己的状态：trace 副本、托管与授权的会话文件、跨 agent 的共享注册（目录 0700、
   文件 0600），以及截图的临时文件（server 读走即删）。
 
-## 工具面（14 个原语，按代价分层）
+## 工具面（15 个原语，按代价分层）
 
 | 层 | 工具 | 通道 | 代价 |
 |---|---|---|---|
 | 观察 | `overview` | 窗口服务器 + NSWorkspace | 无，且永不弹授权面板 |
 | | `read_window` / `query` | AX 读 | 无 |
 | | `screenshot` | `screencapture` | 另一套权限（屏幕录制） |
-| AX 动作 | `do` | AX 写 | 无 |
+| AX 动作 | `do` | AX 写 | 无——不抢焦点、不动鼠标；但**应用可能因为这个动作自己抢前台**（建窗口、弹窗、干脆自己 activate），前台守卫毫秒级还回（矩阵实测 2–3ms，单格最多 30 次翻转全部还回） |
 | | `input` | CGEvent → 目标 pid | 无（`keys` 带 `activate:true` 时显式微激活） |
 | 逃生舱 | `ax` | 原始 AX | 无 |
 | 应用接口 | `script` | Apple Events（osascript 子进程） | Automation 授权，首次会弹 TCC 面板 |
-| 物理 | `pointer` | 事件记录直投窗口队列；不成立才 HID + 微激活 | 前者无；后者要窗口可见、借 0.5 秒焦点、可被人打断（`method` 写明走的哪条） |
-| 生命周期 | `app` | LaunchServices | 只有 activate 抢前台 |
+| | `web` | CDP 直连渲染进程（Electron / CEF，只对 agent 自己拉起的） | 无：不读 AX、不投事件、不走屏幕录制，没有前台可抢（矩阵：19 条主行全部零前台翻转、零光标移动）。两条已知边界：应用自己弹新窗口会把 target 抢走且失败信息里不提；Cmd/Ctrl 组合键不发 |
+| 物理 | `pointer` | 事件记录直投窗口队列；不成立才 HID + 微激活 | 前者无；后者要窗口可见、借 0.5 秒焦点、可被人打断（`method` 写明走的哪条）。**注意**：HID 那一档的代价是**声明**不是实测——2026-09-05 的 173 格矩阵里一格都没有回落到 HID，所以那些数字来自设计而不是测量 |
+| 生命周期 | `app` | LaunchServices | 除 activate 外无 |
+| **前台化（单独一档）** | `app {op:"activate"}`、`input {activate:true}` | AppKit 激活 API | **必抢**，而且是唯一会把用户从全屏 Space 里甩出去的一步。它不该藏在生命周期那行的备注里：别的每一档都以「不抢」为前提，只有这一档反过来 |
 | 治理 | `session` / `trace` / `batch` | — | 无 |
 | 例外 | `type_shell` | CGEvent → 终端 | 宿主按工具名单独授权 |
 
@@ -890,6 +933,53 @@ batch 里对两步之前读到的东西下手。失效也分两种，不混为�
 第三道改读硬件输入（agent 自己打字不算），第四道看爆发（10 秒 5 次）；通知路径
 在守卫保护着这个 pid 时不再动手，`status` 里的 `focusRestored` / `focusEvents`
 也来自守卫。`desktop_app {op:"status"}` 的 `frontGuard` 说明当前走的是哪条。
+
+### 2026-09-05：从「抢了再还」变成三层
+
+「从外部预防不了」这句话在 2026-09-05 被推翻了一半（实验八～十四，
+`docs/NO-FOREGROUND-ROUTES.md`）。推翻它的不是新的「禁止某进程激活」的接口——那一类
+仍然全部无效——而是两条**本来就在系统里的**规则：
+
+1. 经 LaunchServices 后台拉起（`activates:false`）的应用**没有激活权**：`NSApp.activate`
+   12 秒 24/24 被 WindowServer 拒。所以「原生应用干净、Electron 必抢」那条旧结论要再拆
+   一层——干净的不是「原生」，是**走 AppKit 激活 API 的应用**；Electron 抢得掉是因为它
+   走的是 Carbon 遗留的 `SetFrontProcess`。产品里唯一绕过这条规则的地方（CDP 分支直接
+   exec 二进制）已经改回 LS。
+2. `LSPermittedFrontASNs`：LaunchServices 的会话级白名单，WindowServer 每次
+   SetFrontProcess 都查。写它不要 entitlement。实现是 `helper/frontgate.swift` 的
+   `FrontGate`。
+
+于是同一件事有了三层，**顺序是设计的一部分**：① 拉起时就没有激活权（免费、常态）→
+② 闸门按秒开合，把 Electron 那条 Carbon 路也堵上 → ③ 守卫毫秒级还回，兜住前两层
+让路的时刻。三层共用同一批被保护的 pid、同一批边界，**不是三套状态**：
+`FrontGate` 每 100ms 问一次 `FrontGuard.gatePids()`。
+
+闸门的两条设计约束是它的会话级性质逼出来的，都写进了代码而不是文档：
+
+- **不能常开。** 名单立着的时候，用户 Cmd-Tab / 点窗口过去走的也是被闸的那条路
+  （实测：第三方带 `causedByUser` 的 `SLPSSetFrontProcessWithOptions` 一样被拒）。
+  所以边界 3（硬件输入 1.2s 内）对闸门不是「不还回」而是「立刻整张撤掉」。
+- **不能只靠 helper 自己收尾。** 名单残留 = 用户切不动应用，且没有任何界面提示。
+  三道兜底互不依赖：启动无条件清 / atexit + 信号 / 名单由 `axd --front-gate-host`
+  子进程持有并轮询 `getppid()==1`（沿用舞台宿主那套）。再加一条心跳（宿主 2 秒收不到
+  engage 就自撤），因为 `getppid` 那道对「父进程还活着但卡死了」无效。
+
+`FrontGuard` 因此**不能撤**：闸门开着的那些时刻（用户在动、agent 自己要前台、
+`open` 的启动窗口结束之后、闸门符号在某个 macOS 上缺失）全靠它。
+
+闸门有两种形状，因为「挡谁」这个问题在 `open` 的那几百毫秒里没有答案：
+
+- **按 pid 挡**（托管中、动作观察窗）：名单 = 所有应用 − 被保护的 pid。
+- **冻结**（`open` 的启动窗口期）：名单 = **发出拉起请求那一刻**在跑的应用，之后不补。
+  即将出生的进程天生在名单外。快照必须由 helper 现场取——让宿主下一拍自己取，
+  新进程往往已经注册进 `runningApplications`、自己进了名单（实测 Obsidian / draw.io
+  因此各抢到一次）。冻结连用户新开的应用也挡，所以它有硬上限，宿主自己会解除。
+
+宿主进程的写法上有一条教训，值得写在设计里而不是只留在注释里：**它的状态只能有一个线程碰**。
+第一版让读 stdin 的线程和主循环共享几个 `Set<pid_t>`（NSLock 保护，漏了两处），跑十几秒
+必崩——`EXC_BREAKPOINT`/`EXC_BAD_ACCESS`，没有任何错误信息。用户侧的现象是「闸门偶尔失效」，
+和「这个应用抢得比较狠」长得一模一样。现在线程之间只传不可变的整行字符串。
+同理，宿主是**怎么**没的（干净退出 / 被信号打死）必须报进 status：这一层的失效本来是无声的。
 
 ## 从 agent-in-chrome 搬过来的教训
 
@@ -1101,9 +1191,10 @@ frame 是**全部内容**的尺寸（实测 WeCom 会话列表 250×6312），�
 - 后台计算器端到端：`open`（后台拉起）→ until:appear → query "seven" → do（AXPress）
   → input "+35" → keys return → query 显示 **42** ✅
 - 后台 `cmd+n` 菜单项路径开出新窗口（应用级命令后台可达的证明）✅
-- `menu` Finder 252 项 / TextEdit 快捷键表（`shortcut` 字段）✅
+- 菜单栏（`desktop_query {scope:"menubar"}`）Finder 252 项 / TextEdit 快捷键表（`shortcut` 字段）✅
 - Screen Recording 未授权时 `screenshot` 干净降级 ✅
-- 测试体系十三层、264 项断言，`npm test` 一键全跑（`scripts/test.sh` 负责套件间
+- 测试体系当时十三层、264 项断言（现在 `scripts/test.sh` 跑 34 个套件：27 个后台安全 +
+  7 个必须占前台，见该脚本的 `BG_SUITES` / `FG_SUITES`），`npm test` 一键全跑（`scripts/test.sh` 负责套件间
   清理——共用真实应用，上一轮的残留窗口足以让下一轮失败），全绿 ✅：
   - `test/takeover.mjs`（57 项，**测试二进制按 mtime 重建**——只在「文件不存在」
     时编译会悄悄留下旧 fixture：实测因此让一批断言自己跳过，套件照样报绿）：

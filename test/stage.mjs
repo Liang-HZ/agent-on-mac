@@ -8,9 +8,10 @@
 //
 // 定向跑：node test/stage.mjs。不并进 npm test（另有三个 worktree 在并行跑套件）。
 import { execSync, spawn } from "node:child_process";
-import { existsSync, statSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, statSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, check, failures, skipHid, skips, sleep, ROOT } from "./lib/client.mjs";
+import { startClient, check, failures, skipHid, skips, sleep, machineIdle, userIdleSeconds, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 function ensureBuilt(binName, srcRel) {
   const bin = join(ROOT, "bin", binName);
@@ -23,18 +24,37 @@ function ensureBuilt(binName, srcRel) {
   return bin;
 }
 // 同源码、不同路径：fixture 按可执行文件名寻址（app: "aom-fixture-stage"），和别的
-// 套件的 aom-fixture 互不相撞，pkill 也只杀自己这一个。
+// 套件的 aom-fixture 互不相撞；收残留也只收自己这一个名字，而且只收没人认领的孤儿。
 const FIXTURE = ensureBuilt("aom-fixture-stage", "test/fixture/FixtureApp.swift");
 const SCREENS = ensureBuilt("aom-screens", "test/fixture/screens.swift");
 const displayCount = () => JSON.parse(execSync(`"${SCREENS}"`).toString()).length;
 const inside = ([x, y, w, h], [bx, by, bw, bh]) =>
   x >= bx - 4 && y >= by - 4 && x < bx + bw && y < by + bh;
 
-try { execSync("pkill -x aom-fixture-stage"); } catch {}
-const fixture = spawn(FIXTURE, [], { stdio: "ignore" });
+// 截图落盘的地方，以及「读某一个像素」。PNG 在 node 里没法直接解，先用 sips 转成
+// 32bpp 的 BMP（无压缩、头部固定），再按偏移取。比 PNG 字节数可靠得多——一张纯黑的
+// 1920×1080 只要有菜单栏那几个字就能压到 90KB，字节数分不开「盖住了」和「没盖住」。
+const dir = join(ROOT, "bin", "stage-test-out");
+mkdirSync(dir, { recursive: true });
+const pixelAt = (pngPath, px, py) => {
+  const bmp = join(dir, "px.bmp");
+  execSync(`sips -s format bmp "${pngPath}" --out "${bmp}"`, { stdio: "ignore" });
+  const b = readFileSync(bmp);
+  const off = b.readUInt32LE(10), w = b.readInt32LE(18), h = b.readInt32LE(22);
+  const bpp = b.readUInt16LE(28) / 8;
+  const row = h < 0 ? py : -h - 1 - py;  // 负高度 = 自上而下
+  const i = off + (row * w + px) * bpp;
+  return { b: b[i], g: b[i + 1], r: b[i + 2] };
+};
+
+reapOrphans(["aom-fixture-stage"]);
+// AOM_FIXTURE_FULLSCREEN：第 6c 段要一扇能进原生全屏的窗口（默认样式进不去，
+// AXFullScreen 答 settable:false）。别的套件不带这个变量，样式照旧。
+const fixture = spawn(FIXTURE, [], { stdio: "ignore", env: { ...process.env, AOM_FIXTURE_FULLSCREEN: "1" } });
 await sleep(1500);
 
-const c = startClient({ AGENT_ON_MAC_TEST_CONFIRM: "deny" });
+// TEST_HOOKS：第 5b 段的 A/B 要 `capture:"cgdisplay"` 这个只在钩子下听的参数。
+const c = startClient({ AGENT_ON_MAC_TEST_CONFIRM: "deny", AGENT_ON_MAC_TEST_HOOKS: "1" });
 await c.rpc("initialize", {
   protocolVersion: "2024-11-05",
   capabilities: {},
@@ -85,6 +105,21 @@ check("create: a display appeared (CGGetActiveDisplayList +1)", created.created 
 check("create: NSScreen also counts one more display", displayCount() === displaysBefore + 1, `${displayCount()}`);
 check("create: bounds are the requested 1920x1080", Array.isArray(created.bounds) && created.bounds[2] === 1920 && created.bounds[3] === 1080, JSON.stringify(created.bounds));
 const screens = JSON.parse(execSync(`"${SCREENS}"`).toString());
+// 返回体里的 bounds 必须就是系统里那块显示器的尺寸，而不是我们请求的数字的回声。
+// 这一条是踩出来的（2026-09-05）：`create` 请求 1920×1080，拿回来的一直是
+// [-1600,0,1600,900]，而且 `CGDisplayPixelsWide` 也真的是 1600 —— 不是 HiDPI 缩放，
+// 帧缓冲就是那么大。根因是 WindowServer 把「这块显示器上次多大」按显示器身份
+// （vendor/product/serial → UUID）记在 /Library/Preferences/com.apple.windowserver.displays.plist
+// 里，下次同一身份出现就照记忆恢复，压过我们提供的那一个模式；那条记忆是舞台实验
+// （20260905-stagehost.m，1600×900、同一个 serial=1）留下的。修在 helper/stage.swift：
+// serialNum 按请求的几何算。上面那条断言只在「回声正确」时绿，这一条才管「系统里
+// 真的是这么大」——两条一起才盯得住这类失手。
+const stageScreen = screens.find(
+  (s) => s.global[0] === created.bounds[0] && s.global[1] === created.bounds[1]);
+check("create: 返回的 bounds 就是系统里那块显示器的实际尺寸（不是请求值的回声）",
+  !!stageScreen && stageScreen.global[2] === created.bounds[2]
+    && stageScreen.global[3] === created.bounds[3],
+  `returned=${JSON.stringify(created.bounds)} actual=${JSON.stringify(stageScreen?.global)}`);
 const overlaps = screens.some((s) => {
   if (s.global[0] === created.bounds[0] && s.global[1] === created.bounds[1]) return false;
   const [x, y, w, h] = s.global, [bx, by, bw, bh] = created.bounds;
@@ -148,12 +183,108 @@ if (first) {
     check("desktop_screenshot {stage:true} returns the whole stage display", !shot.result.isError && !!img && meta.width >= 1920, text.slice(0, 200));
     if (img) {
       const png = Buffer.from(img.data, "base64");
-      const dir = join(ROOT, "bin", "stage-test-out");
-      mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "stage.png"), png);
       check("stage screenshot is not a blank display (PNG > 20KB)", png.length > 20_000, `${png.length} bytes, saved to bin/stage-test-out/stage.png`);
+
+      // ---- 5b. 按授权名单排除：舞台上放一扇**非授权**应用的窗口，截图里不许有它 ----
+      // 舞台是一块真的显示器，任何进程都能往上面开窗（aom-cover 就是干这个的）。
+      // 「按窗口抓天然不含别家」这条对**这一条路**不成立，所以这里必须真的排除。
+      // A/B 在同一时刻同一块显示器上做：SCK 排除 vs 强制走 CGDisplayCreateImage。
+      const COVER = ensureBuilt("aom-cover", "test/fixture/cover.swift");
+      const coverProc = spawn(COVER, [`${bounds[0]},${bounds[1]},${bounds[2]},${bounds[3]}`], { stdio: "ignore" });
+      await sleep(1500);
+      const coverPid = coverProc.pid;
+      const grab = async (extra) => {
+        const r = await c.rpc("tools/call", { name: "desktop_screenshot", arguments: { ...APP, stage: true, ...extra } });
+        const meta = JSON.parse(r.result.content.find((x) => x.type === "text").text);
+        meta.png = Buffer.from(r.result.content.find((x) => x.type === "image").data, "base64");
+        return meta;
+      };
+      const shotB = await grab({});
+      const shotCG = await grab({ capture: "cgdisplay" });
+      coverProc.kill();
+      const pngB = shotB.png;
+      const pngCG = shotCG.png;
+      writeFileSync(join(dir, "stage-excluded.png"), pngB);
+      writeFileSync(join(dir, "stage-not-excluded.png"), pngCG);
+      console.log(`cover pid ${coverPid} on the stage: sck ${pngB.length}B (${shotB.capture}), cg ${pngCG.length}B (${shotCG.capture}); excluded=${JSON.stringify(shotB.excludedApplications)}; foreign=${JSON.stringify(shotCG.foreignWindowsOnStage)}`);
+      check("stage screenshot goes through ScreenCaptureKit (the path that can exclude)", shotB.capture === "screencapturekit", JSON.stringify(shotB.capture));
+      check("stage screenshot excludes the non-permitted app that put a window on the stage",
+        (shotB.excludedApplications || []).some((a) => a.pid === coverPid),
+        JSON.stringify(shotB.excludedApplications));
+      check("stage screenshot's permitted list is exactly the staged pids + the helper (the cover is not in it)",
+        Array.isArray(shotB.permittedPids) && !shotB.permittedPids.includes(coverPid),
+        JSON.stringify(shotB.permittedPids));
+      // 像素证据。遮挡物是一整块不透明的黑，盖满整块舞台；被搬上舞台的 fixture 窗口
+      // 是浅色的。所以取**窗口中心那一个像素**：排除生效 = 那里还是 fixture 的浅色，
+      // 不排除 = 那里是遮挡物的黑。比 PNG 字节数可靠——菜单栏的文字就够让"纯黑一张图"
+      // 压到 90KB（实测），字节数分不开这两件事。
+      const wf = first.to;
+      const px = Math.round(wf[0] - bounds[0] + wf[2] / 2);
+      const py = Math.round(wf[1] - bounds[1] + wf[3] / 2);
+      const pB = pixelAt(join(dir, "stage-excluded.png"), px, py);
+      const pCG = pixelAt(join(dir, "stage-not-excluded.png"), px, py);
+      const lum = (p) => 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
+      console.log(`pixel at the staged window's centre (${px},${py}): excluded ${JSON.stringify(pB)} lum ${lum(pB).toFixed(0)}; control ${JSON.stringify(pCG)} lum ${lum(pCG).toFixed(0)}`);
+      check("pixels: the excluded image still shows the staged window where the cover's black is in the control",
+        lum(pB) > 100 && lum(pCG) < 40,
+        `excluded lum ${lum(pB).toFixed(0)} (${JSON.stringify(pB)}) vs control lum ${lum(pCG).toFixed(0)} (${JSON.stringify(pCG)}); sck ${pngB.length}B / cg ${pngCG.length}B`);
+      check("the control (capture:\"cgdisplay\") is the flat cover AND says so", 
+        shotCG.capture === "cgdisplay" && shotCG.excludedApplications === null
+          && (shotCG.foreignWindowsOnStage || []).some((w) => w.pid === coverPid),
+        JSON.stringify({ capture: shotCG.capture, foreign: shotCG.foreignWindowsOnStage }));
     }
   }
+  // ---- 5c. 幽灵光标 ----
+  // agent 的指针动作走事件记录：不动真光标、不激活应用，所以屏幕上什么都看不出来。
+  // 幽灵光标是**唯一**一处这个工具主动在屏幕上画东西的地方，所以四件事都要验：
+  // 开关在、跟着动作走、落在目标窗口所在的那块显示器上、不改前台/键盘焦点，
+  // 而且**不进被测窗口的截图**（按窗口抓天然不含别的窗口——但那是要验的，不是假设的）。
+  {
+    const off0 = await stageOp("ghost", { show: false });
+    check("ghost: status 里恒有 ghostCursor 一行，默认关着",
+      off0.ghostCursor && off0.ghostCursor.enabled === false, JSON.stringify(off0.ghostCursor));
+    const q3 = await c.tool("desktop_query", { ...APP, filter: { text: "Fixture Checkbox" }, fields: "frames" });
+    const gf = (q3.nodes || []).find((n) => Array.isArray(n.frame))?.frame;
+    if (!gf) throw new Error(`ghost: 读不到 Fixture Checkbox 的 frame — ${JSON.stringify(q3).slice(0, 200)}`);
+    const gx = Math.round(gf[0] + gf[2] / 2), gy = Math.round(gf[1] + gf[3] / 2);
+    // 关着的时候截一张：这是「窗口里那一点长什么样」的基准。
+    const winShot = async () => {
+      const r = await c.rpc("tools/call", { name: "desktop_screenshot", arguments: { ...APP } });
+      const meta = JSON.parse(r.result.content.find((x) => x.type === "text").text);
+      const png = join(dir, "win.png");
+      writeFileSync(png, Buffer.from(r.result.content.find((x) => x.type === "image").data, "base64"));
+      const wf = (await c.tool("desktop_app", { op: "windows", ...APP })).windows[0].frame;
+      const scale = meta.width / wf[2];
+      return pixelAt(png, Math.round((gx - wf[0]) * scale), Math.round((gy - wf[1]) * scale));
+    };
+    const beforePx = await winShot();
+    const on = await stageOp("ghost", { show: true });
+    check("ghost: 开关打开后 status 说它开着", on.ghostCursor?.enabled === true, JSON.stringify(on.ghostCursor));
+    const frontBeforeGhost = await frontmost();
+    await c.tool("desktop_pointer", { op: "click", ...APP, x: gx, y: gy });
+    const gs = await stageOp("status");
+    const gc = gs.ghostCursor || {};
+    console.log(`ghost after a click at ${gx},${gy}: ${JSON.stringify(gc)}`);
+    check("ghost: 跟着指针动作走（位置就是这次点的那一点）",
+      gc.shown >= 1 && Math.abs((gc.lastAt || [0, 0])[0] - gx) <= 1 && Math.abs((gc.lastAt || [0, 0])[1] - gy) <= 1,
+      JSON.stringify(gc));
+    // `display` 是 NSScreen.screens 的下标。断言它就是舞台那一块，不是「>=0 就算」。
+    const screens = JSON.parse(execSync(`"${SCREENS}"`).toString());
+    const stageIdx = screens.findIndex((x) => x.global[0] === bounds[0] && x.global[1] === bounds[1]);
+    check("ghost: 画在目标窗口所在的那块显示器上（这里就是舞台）",
+      typeof gc.display === "number" && stageIdx >= 0 && gc.display === stageIdx,
+      `display=${gc.display} stageIdx=${stageIdx} bounds=${JSON.stringify(bounds)} screens=${JSON.stringify(screens.map((x) => x.global))}`);
+    check("ghost: 用户的前台没变（非激活面板，从不 makeKey）",
+      (await frontmost()) === frontBeforeGhost, `${frontBeforeGhost} -> ${await frontmost()}`);
+    const afterPx = await winShot();
+    check("ghost: 不进被测窗口的截图（按窗口抓，同一个像素点前后一模一样）",
+      beforePx.r === afterPx.r && beforePx.g === afterPx.g && beforePx.b === afterPx.b,
+      `${JSON.stringify(beforePx)} vs ${JSON.stringify(afterPx)} at ${gx},${gy}`);
+    const off = await stageOp("ghost", { show: false });
+    check("ghost: 关得掉", off.ghostCursor?.enabled === false, JSON.stringify(off.ghostCursor));
+  }
+
   // ---- 6. 画中画 ----
   const pipR = await c.toolErr("desktop_session", { op: "stage", stage: "pip", show: true });
   if (pipR.error && /screen_recording_not_granted/.test(pipR.error)) {
@@ -190,6 +321,40 @@ if (first) {
   }
   const bad2 = await c.toolErr("desktop_session", { op: "stage", stage: "move", ...APP, via: "drag" });
   check("via:\"drag\" is refused (measured four times, never moved a window — see docs)", /unknown via/.test(bad2.error || ""), bad2.error);
+  // ---- 6c. 全屏窗口：搬走会把它踢出全屏，搬回来必须还回全屏 ----
+  //
+  // 给一扇原生全屏的窗口写 AXPosition **写不进去**（实测「did not land」），所以搬窗必须
+  // 先退出全屏；退出之后它的 frame 已经变了（企业微信实测 [0,0,1920,1080] → [0,25,1920,989]），
+  // 照那个 frame 搬回去，用户拿回来的是一扇不再全屏、还矮了一截的窗口——看起来像应用坏了。
+  // 所以「它本来是全屏的」这件事要被记住并还原。
+  if (!machineIdle()) {
+    skipHid(`全屏搬窗：进原生全屏会新建一个 Space 并切过去，机器此刻有人在用（人 ${userIdleSeconds()}s 前动过），不打扰`);
+  } else {
+    const wq = await c.tool("desktop_query", { ...APP, filter: { roles: ["Window"] }, max: 5, fields: "frames" });
+    const wref = wq.nodes?.[0]?.ref;
+    const fsSet = wref ? await c.toolErr("desktop_ax", { op: "set", ref: wref, attribute: "AXFullScreen", value: true }) : { error: "no window ref" };
+    await sleep(2500);
+    const fsFrame = (await c.tool("desktop_app", { op: "windows", ...APP })).windows?.[0]?.frame;
+    const isFull = !fsSet.error && Array.isArray(fsFrame) && fsFrame[1] === 0;
+    if (!isFull) {
+      skipHid(`全屏搬窗：这个 fixture 进不了原生全屏（${(fsSet.error || JSON.stringify(fsFrame)).slice(0, 140)}）`);
+    } else {
+      console.log(`fullscreen frame: ${JSON.stringify(fsFrame)}`);
+      const mv = await stageOp("move", APP);
+      check("全屏窗口搬得上舞台，而且返回体说明它是从全屏被带出来的",
+        mv.moved?.[0]?.leftFullScreen === true && inside(mv.moved[0].to, bounds), JSON.stringify(mv.moved?.[0] ?? mv));
+      const bk = await stageOp("move", { ...APP, back: true });
+      await sleep(2500);
+      const backFrame = (await c.tool("desktop_app", { op: "windows", ...APP })).windows?.[0]?.frame;
+      check("搬回来之后**还是全屏**（frame 和搬走之前逐位相同），而且返回体如实报了这件事",
+        bk.movedBack?.[0]?.fullScreenRestored === true && JSON.stringify(backFrame) === JSON.stringify(fsFrame),
+        JSON.stringify({ movedBack: bk.movedBack?.[0], backFrame, fsFrame }));
+      // 收工：把 fixture 退出全屏，别把它留在一个自己的 Space 上
+      await c.toolErr("desktop_ax", { op: "set", ref: wref, attribute: "AXFullScreen", value: false });
+      await sleep(2000);
+    }
+  }
+
   // 让窗口留在舞台上，release 负责搬回——这才是收工时的真实路径
   try { staged2 = await stageOp("move", APP); } catch (e) { staged2 = { error: String(e.message) }; }
   check("re-staged for release", !!staged2.moved?.[0], staged2.error);
@@ -243,6 +408,5 @@ if (process.env.AOM_STAGE_KILL9 === "1") {
 }
 
 fixture.kill();
-try { execSync("pkill -x aom-fixture-stage"); } catch {}
 console.log(failures() ? `\n${failures()} FAILED` : `\nall green${skips() ? ` (${skips()} skipped)` : ""}`);
 process.exit(failures() ? 1 : 0);

@@ -18,6 +18,7 @@ import { join } from "node:path";
 import {
   startClient, check, failures, sleep, ROOT, frontmostName, withForegroundRestored,
 } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 let skipped = 0;
 const skip = (why) => {
@@ -45,9 +46,7 @@ const ENV = { AGENT_ON_MAC_STATE_DIR: STATE };
 // 留下一个空输出文件，被读成「立马失败」。一行心跳，让人等得起。
 console.log("启动：spawn fixture → 握手 → hold → 菜单栏按「接管」，全程约 30 秒，前段安静是正常的");
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   // Accessory by default, so a --bg run never takes the machine from the user.
@@ -78,7 +77,7 @@ const helperPid = async (client) => (await client.tool("desktop_app", { op: "sta
 let c = startClient(ENV);
 await hello(c);
 await c.tool("desktop_session", { op: "label", label: "长任务" });
-await c.tool("desktop_session", { op: "hold", app: "aom-fixture", keyboard: true });
+await c.tool("desktop_session", { op: "hold", pid: fixture.pid, keyboard: true });
 await sleep(1200);
 const sidBefore = (await c.tool("desktop_session", { op: "status" })).me?.session;
 execSync(`"${MENUBAR}" press ${await helperPid(c)} "aom-fixture" "接管"`);
@@ -87,7 +86,7 @@ check(
   "precondition: the user's takeover is in force",
   (await c.tool("desktop_session", { op: "status" })).locks?.[0]?.mode === "user"
 );
-const blockedBefore = await c.toolErr("desktop_input", { app: "aom-fixture", text: "nope" });
+const blockedBefore = await c.toolErr("desktop_input", { pid: fixture.pid, text: "nope" });
 check(
   "precondition: the agent is refused while paused",
   /takeover_by_user/.test(blockedBefore.error || "")
@@ -118,7 +117,7 @@ check(
   (view.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "user",
   JSON.stringify(view.locks)
 );
-const blockedAfter = await c.toolErr("desktop_input", { app: "aom-fixture", text: "LANDED" });
+const blockedAfter = await c.toolErr("desktop_input", { pid: fixture.pid, text: "LANDED" });
 check(
   "the agent is STILL refused after a server restart",
   /takeover_by_user/.test(blockedAfter.error || ""),
@@ -147,16 +146,39 @@ const site = () =>
     fixture.exitCode === null ? "还活着" : `已退出 exit=${fixture.exitCode}`
   } · locks=${JSON.stringify(view.locks || [])}`;
 if (!FOREGROUND) {
-  // --bg 跑里 fixture 是 accessory，永远不会到前台，遮挡也就无从画起。这是这条
-  // 断言**唯一**合法的跳过理由，全量跑里不会走到。
-  skip(`overlay-redrawn assertion — --bg 跑，fixture 以 accessory 起，不会到前台  [现场：${site()}]`);
+  // --bg 跑里 fixture 是 accessory，永远不会到前台，遮罩也就没有可画的时刻。
+  //
+  // 但整条跳过是**多跳了**：这条断言里真正依赖前台的只有「遮罩此刻在屏幕上」那一半，
+  // 而它前面还有两件事在 --bg 里就成立，而且正是重启之后最容易坏的两件——
+  //   · 接管这条锁还在，而且遮罩这条路答的是「此刻不在前台」，不是「这条锁没了」
+  //     （两者在返回体里长得完全不同：前者 frontmost:false，后者根本没有这一行）
+  //   · 遮罩算得出**该画在哪**：scrim 是那扇窗口的矩形、chip 是「接管」按钮的矩形，
+  //     两个矩形算不出来的话，等应用真到前台时也画不出东西来
+  // 这两条在下面直接断言。剩下那一半仍然跳过，并说清缺的是什么。
+  const row = (view.locks || []).find((l) => /fixture/i.test(l.name));
+  check(
+    "--bg：重启之后接管仍然立着，而且遮罩答的是「不在前台」而不是「这条锁没了」",
+    row?.mode === "user" && row?.frontmost === false,
+    JSON.stringify(row || null).slice(0, 200)
+  );
+  check(
+    "--bg：遮罩算得出该画在哪（scrim 是窗口矩形、chip 是「接管」按钮矩形）",
+    Array.isArray(row?.scrim) && row.scrim[2] > 0 && row.scrim[3] > 0
+      && Array.isArray(row?.chip) && row.chip[2] > 0,
+    JSON.stringify({ scrim: row?.scrim, chip: row?.chip })
+  );
+  skip(
+    "「遮罩此刻真的画在屏幕上」这一半 — 缺的是：fixture 要以 regular 起并真的到前台，"
+      + "只有全量跑（AGENT_ON_MAC_TEST_FOREGROUND=1）才建立这个前提；--bg 里它是 accessory，"
+      + `永远不会到前台，遮罩没有可画的时刻  [现场：${site()}]`
+  );
 } else {
   const fixtureIsFront = async () =>
     !!(await c.tool("desktop_session", { op: "status" })).locks?.[0]?.frontmost;
   await withForegroundRestored(frontmostName(), fixtureIsFront, async () => {
     // agent 想抢前台 —— 接管期间这必须被拒。以前这里调了 activate 却把返回值丢掉：
     // 既没被当成断言，又让人误以为前置条件是它建立的。
-    const act = await c.toolErr("desktop_app", { op: "activate", app: "aom-fixture" });
+    const act = await c.toolErr("desktop_app", { op: "activate", pid: fixture.pid });
     check(
       "接管期间 agent 抢不回前台（activate 是写操作，走 guardNotUserControlled）",
       /takeover_by_user/.test(act.error || ""),
@@ -166,22 +188,54 @@ if (!FOREGROUND) {
     // 前置条件只能由应用自己建立。等它真的到前台，而不是睡一觉赌启动那次 activate
     // 还在生效 —— 赌输的那 2/37 轮就是这么变成 skip 的。
     fixture.kill("SIGUSR1");
+    // 等的是**这条断言要的三样**，不只是 frontmost。覆盖层的两扇窗是在前台翻转之后
+    // 才重建并发布的，只等 frontmost 就会读到一份 `chip`/`scrim` 还没出现的状态
+    // ——实测（2026-09-05 全量第七遍）红在这里，`locks[0]` 里只有 frontmost=true。
     for (let i = 0; i < 24; i++) {
       await sleep(250);
       view = await c.tool("desktop_session", { op: "status" });
-      if (view.locks?.[0]?.frontmost) break;
+      const l = view.locks?.[0];
+      if (l?.frontmost && Array.isArray(l.chip) && Array.isArray(l.scrim)) break;
+    }
+    const overlayOk = view.locks?.[0]?.frontmost === true &&
+      Array.isArray(view.locks[0].chip) && Array.isArray(view.locks[0].scrim);
+    // **两条路径各一条确定性断言。** 上面那一条读的是 `lock_status`，它把两件事压成了
+    // 一个答案：窗口**没建出来**，和建了但**没被发布**。这两种指向完全不同的代码
+    // （`restoreLocks` → `overlays.lock()` vs `overlays.updateTap()` / `SharedState.publish`），
+    // 而只看 lock_status 分不开——那正是这条偶发红两次都没能定因的原因。
+    // 所以这里按 **pid** 再问一次窗口服务器：helper 自己有没有那两扇窗。
+    const hpid = (await c.tool("desktop_app", { op: "status" })).pid;
+    const own = await c.toolErr("desktop_app", { op: "windows", pid: hpid });
+    const ownWins = (own.ok?.windows || []).length;
+    check(
+      "重启之后覆盖层的窗口真的建出来了（按 pid 数 helper 自己的窗口，不经 lock_status）",
+      ownWins >= 1,
+      `helper pid ${hpid} 有 ${ownWins} 扇窗：${JSON.stringify(own.ok?.windows ?? own.error).slice(0, 200)}`
+    );
+    // 红的时候把「到底是窗口没建出来，还是建了但没报出来」分开——这两种指向完全不同的
+    // 代码，而只看 `lock_status` 分不开。实测过两次（全量第七、第九遍）：等满 6 秒
+    // （`secondsAgo:6`）chip/scrim 仍然是 undefined；而同一份判据单跑 10 次 + 负载下
+    // 4 次都干净，所以下一次红必须自带这份现场，不能再赌复现。
+    let forensics = "";
+    if (!overlayOk) {
+      // 按 pid，不按名字：`app:"axd"` 在这台机器上有歧义（别的 agent 会话也有 helper），
+      // 名字解析会拿到进程表先给出来的那一个，读回来的空数组说的是别人的进程。
+      const hp = (await c.tool("desktop_app", { op: "status" })).pid;
+      const axdWins = await c.toolErr("desktop_query", { pid: hp, scope: "app", max: 20 });
+      await sleep(1500);
+      const again = await c.tool("desktop_session", { op: "status" });
+      forensics = ` · axd 自己的窗口=${JSON.stringify(axdWins.ok ?? axdWins.error).slice(0, 300)}`
+        + ` · 1.5s 后再读=${JSON.stringify(again.locks ?? []).slice(0, 300)}`;
     }
     check(
       "the overlay is back on screen, so the user can still see and revoke it",
-      view.locks?.[0]?.frontmost === true &&
-        Array.isArray(view.locks[0].chip) &&
-        Array.isArray(view.locks[0].scrim),
-      site()
+      overlayOk,
+      site() + forensics
     );
   });
 }
 
-await c.toolErr("desktop_session", { op: "release", app: "aom-fixture" });
+await c.toolErr("desktop_session", { op: "release", pid: fixture.pid });
 c.kill();
 fixture.kill();
 execSync(`rm -rf "${STATE}"`);

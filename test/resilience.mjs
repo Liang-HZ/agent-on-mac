@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, sleep, check, failures, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 
@@ -30,15 +31,16 @@ if (!existsSync(FIXTURE)) {
     { stdio: "inherit" }
   );
 }
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], { stdio: "ignore" });
 await sleep(1500);
 
 const c = startClient(ENV);
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
-const APP = { app: "aom-fixture" };
+// 按**自己 spawn 的 pid** 寻址，不按名字：`aom-fixture` 在这台机器上有歧义（几个 agent
+// 会话、几份检出、实验脚本各有一个实例），名字解析拿到的是进程表先给出来的那一个。
+// 和「按名字 pkill」「按名字寻址 axd」是同一类错，见 test/fixture/README.md 的命名规矩。
+const APP = { pid: fixture.pid };
 const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
   console.log("SKIP: Accessibility not granted");
@@ -196,12 +198,31 @@ if (covered) {
 }
 
 // 12. screenshot without Screen Recording — degrades with guidance, never hangs
+//
+// 顺带守住「宿主到底出不出现在设置那张列表里」那条（TODO：没有屏幕录制授权的新 Mac 上
+// 用户可能在设置里找不到宿主）。TCC 的「屏幕录制」列表只列**请求过**这项权限的进程，
+// 而产品原来只 `CGPreflightScreenCaptureAccess`（只查、从不请求），于是在一台从没授权过的
+// Mac 上宿主根本不在那张列表里，用户照着 README 去打开也没得可开。
+// 现在没授权时会调一次 `CGRequestScreenCaptureAccess`（`requestScreenRecordingOnce`）。
+//
+// **本机验不到的那一半，写清楚**：这台机器已经授权，所以「请求之后宿主出现在列表里」
+// 没法实测——唯一的验法是一台从未授权过的 Mac，或 `tccutil reset ScreenCapture`，
+// 而后者是改本机的安全设置，这个项目不做。能验的是另一半，就在下面：
+// **授权状态下这条路径一次都不被走到**（`screenCaptureRequests` 恒为 0）。
 if (!health.screenCapture) {
   const shot = await c.toolErr("desktop_screenshot", APP);
   check("screenshot: clean degradation", /screen_recording_not_granted/.test(shot.error || ""));
+  check("screenshot: 没授权时把宿主登记进 TCC 列表（否则设置里没得可开）",
+    /System Settings/.test(shot.error || "")
+      && (await c.tool("desktop_app", { op: "status" })).screenCaptureRequests >= 1,
+    shot.error || "");
 } else {
   const shot = await c.tool("desktop_screenshot", APP);
   check("screenshot: works with permission", shot.width > 0);
+  const h2 = await c.tool("desktop_app", { op: "status" });
+  check("已授权时不去请求（不弹任何面板）：screenCaptureRequests 恒为 0",
+    h2.screenCapture === true && h2.screenCaptureRequests === 0,
+    JSON.stringify({ screenCapture: h2.screenCapture, requests: h2.screenCaptureRequests }));
 }
 
 // 13. 一个"应用元素自己说没有窗口"的应用：读不到必须报错，不能报成功
@@ -221,9 +242,7 @@ if (!existsSync(BLIND_BIN) || statSync(BLIND_BIN).mtimeMs < statSync(BLIND_SRC).
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-blindwindows");
-} catch {}
+reapOrphans(["aom-blindwindows"]);
 let blind = spawn(BLIND_BIN, [], { stdio: "ignore" });
 await sleep(1500);
 // 按 pid 寻址，不按名字。名字在两个实例同时在跑时是歧义的（另一个会话的套件、

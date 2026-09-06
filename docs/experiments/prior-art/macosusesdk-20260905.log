@@ -1,0 +1,53 @@
+TextEdit pid=95573
+--- 前台采样 10s；第 2 秒 TraversalTool 全量读，第 5 秒 --visible-only
+0.01s front=Claude
+2.12s front=TextEdit
+samples=92 done, final front=TextEdit
+--- 输出体量
+all      :    27912 bytes, 270 elements
+visible  :     9175 bytes, 53 elements
+--- 一条样本节点
+[
+ {
+  "height": 24,
+  "role": "AXMenuBar (menu bar)",
+  "width": 1920,
+  "x": 0,
+  "y": 0
+ },
+ {
+  "height": 24,
+  "role": "AXMenuBarItem (menu bar item)",
+  "text": "Apple",
+  "width": 34,
+  "x": 10,
+  "y": 0
+ },
+ {
+  "height": 24,
+  "role": "AXMenuBarItem (menu bar item)",
+  "text": "TextEdit",
+  "width": 73,
+  "x": 44,
+  "y": 0
+ }
+]
+--- 顶层键（返回形状）
+['app_name', 'elements', 'processing_time_seconds', 'stats']
+{'app_name': 'TextEdit', 'processing_time_seconds': '0.89', 'stats': {'count': 270, 'excluded_count': 3, 'excluded_no_text': 3, 'excluded_non_interactable': 3, 'role_counts': {'AXApplication': 1, 'AXButton': 6, 'AXCheckBox': 3, 'AXColorWell': 2, 'AXComboBox': 1, 'AXGroup': 2, 'AXMenu': 28, 'AXMenuBar': 1, 'AXMenuBarItem': 8, 'AXMenuButton': 2, 'AXMenuItem': 268, 'AXPopUpButton': 3, 'AXRadioButton': 4, 'AXRadioGroup': 1, 'AXRuler': 1, 'AXRulerMarker': 15, 'AXScrollArea': 1, 'AXScrollBar': 2, 'AXStaticText': 1, 'AXTextArea': 1, 'AXToolbar': 1, 'AXWindow': 1}, 'truncated': False, 'visible_elements_count': 56, 'with_text_count': 243, 'without_text_count': 27}}
+--- 耗时
+info: successfully received response from traverseAccessibilityTree.
+real 0.90
+user 0.03
+sys 0.03
+
+### A/B（受控对照）：TraversalTool 是不是它把 TextEdit 拉到前台的
+# 同样 open -g 拉起 + 等 5s；采样 6s；第 2 秒处 control 什么都不做 / traverse 读一次树
+--- control r1  0.00s front=Claude                       samples=55 final=Claude
+--- traverse r1 0.00s front=Claude / 2.17s front=TextEdit samples=56 final=TextEdit
+--- control r2  0.00s front=Claude                       samples=55 final=Claude
+--- traverse r2 0.00s front=Claude / 2.22s front=TextEdit samples=55 final=TextEdit
+# 2/2 对 2/2。源证：Sources/MacosUseSDK/AccessibilityTraversal.swift:148-157
+#   if runningApp.activationPolicy == .regular && !runningApp.isActive { runningApp.activate() }
+#   —— 只读遍历也无条件激活；ActionCoordinator.swift:208-213 输入前也激活（注释写明
+#   "Without this, macOS eats the first click just to activate the window."）

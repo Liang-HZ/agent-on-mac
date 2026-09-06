@@ -15,6 +15,7 @@ import {
   startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, machineIdle,
   frontmostName,
 } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 const FIXTURE_SRC = join(ROOT, "test/fixture/FixtureApp.swift");
@@ -32,9 +33,7 @@ const userApp = (() => {
   }
 })();
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 // 前台相关的断言必须让 fixture 真的能上前台：accessory 策略下它永远拿不到前台，
 // 于是"点击落到遮罩上""按键被吞"这些全都测不到（takeover 用的是同一个开关）。
 const fixture = spawn(FIXTURE, [], {
@@ -45,8 +44,14 @@ await sleep(1500);
 
 const c = startClient();
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
-const APP = { app: "aom-fixture" };
+// **按自己 spawn 的 pid 寻址，不按名字。** `aom-fixture` 这个名字在这台机器上有歧义：
+// 可以同时跑好几个 agent 会话、好几份检出，还有实验脚本会拉起自己的 fixture 实例。
+// 名字解析拿到的是进程表先给出来的那一个——读到别人的实例，断言读回的就是别人的状态
+// （2026-09-06 实测：一个并行会话的复现脚本拉起了第二个同名 fixture，reach 因此红了两次）。
+// 这和「按名字 pkill」是同一类错：按名字寻址别人的进程。
+const APP = { pid: fixture.pid };
 const health = await c.tool("desktop_app", { op: "status" });
+const HELPER_PID = health.pid;
 if (!health.axTrusted) {
   console.log("SKIP: Accessibility not granted");
   fixture.kill();
@@ -57,18 +62,37 @@ const held = async () =>
   (await c.tool("desktop_session", { op: "status" })).locks?.find((l) => /fixture/i.test(l.name));
 /// 提示画在 helper 自己的窗口上，所以就用我们自己的工具去看它——
 /// 用户看得见的东西，测试也应该从同一个地方看见。
+/// **按 pid 找我们自己那个 helper，不要按名字。** `app:"axd"` 是有歧义的：这台机器上
+/// 可以同时跑好几个 helper（别的 agent 会话一个、runtime 一个），名字解析会拿到进程表
+/// 先给出来的那一个。实测（2026-09-05，机器上另有一个别的会话的
+/// `~/.agent-on-mac/runtime/bin/axd`）：这条查询连着两次读回 `[]`——连一直在的那颗
+/// 「接管」按钮都没有，因为读的是**别人的** helper，它身上本来就没有覆盖层。
+/// 这和今天那条「按名字 pkill 会打死别的会话」是同一类错：按名字寻址别人的进程。
 const hintNodes = async () =>
   (await c.tool("desktop_query", {
-    app: "axd",
+    pid: HELPER_PID,
     scope: "app",
     filter: { text: "接管", actionable: false },
     fields: "frames",
   })).nodes || [];
 
 await c.tool("desktop_session", { op: "hold", ...APP, keyboard: true });
-await c.tool("desktop_app", { op: "activate", ...APP });
-await sleep(1200);
-const front = frontmostName();
+// 激活是异步的，而被托管的应用**不会自己留在前台**：闸门挡住它自抢，毫秒级守卫在
+// 「agent 要的前台」那个标记过期之后把前台还给用户的应用。所以要的是「反复要，直到
+// 拿到」，不是「要一次然后睡 1.2 秒」——实测（2026-09-05 全量第一遍）一次 activate
+// 之后读回来是 Finder，整段用例静默跳过。写法照 test/tapstall.mjs 的那个循环。
+let front = "";
+for (let i = 0; i < 16; i++) {
+  await c.tool("desktop_app", { op: "activate", ...APP });
+  await sleep(400);
+  front = frontmostName();
+  if (/fixture/i.test(front || "")) break;
+}
+// 拿到前台之后还要让遮罩落到位再点。原来这里是「一次 activate + 睡 1.2 秒」，
+// 改成重试循环之后最快 400ms 就跳出，于是合成的点击赶在遮罩之前落到 fixture 自己身上
+// ——实测（2026-09-05 全量第六遍）`userBlocked` 与 `hintsShown` 全是 undefined，
+// 四条断言一起红，而 `frontmost` 明明是 true。补回那段落位时间。
+if (/fixture/i.test(front || "")) await sleep(900);
 if (!/fixture/i.test(front || "")) {
   skipHid(`拦截提示用例 — fixture 没能拿到前台（现在是 ${front}），点击落不到遮罩上`);
 } else if (!machineIdle()) {
@@ -100,7 +124,16 @@ if (!/fixture/i.test(front || "")) {
         after?.userBlockedNote
       );
 
-      const nodes = await hintNodes();
+      // 提示是**异步**画上去的（点击被挡下 → helper 主线程重排覆盖层 → 窗口发布）。
+      // 只读一次会读到还没画完的那一拍——实测（2026-09-05 全量第九遍）读回空数组 `[]`，
+      // 连一直在的那颗「接管」按钮都没有，也就是那一刻 axd 的窗口整个读不到。
+      // 等它出现，上限 4 秒；真没出来照样红。
+      let nodes = [];
+      for (let i = 0; i < 16; i++) {
+        nodes = await hintNodes();
+        if (nodes.some((n) => /正在操作/.test(n.value || n.name || n.text || ""))) break;
+        await sleep(250);
+      }
       check(
         "屏幕上真的浮出了一句话，指向「接管」",
         nodes.some((n) => /正在操作/.test(n.value || n.name || n.text || "")),
@@ -137,6 +170,15 @@ if (!/fixture/i.test(front || "")) {
       // 被吞掉的按键是同一件事的另一半
       const beforeKeys = (await held())?.userBlocked ?? 0;
       await sleep(2200); // 越过节流窗，让这次按键有机会自己喊一声
+      // 这 2.2 秒里前台多半已经不是 fixture 了：「agent 要的前台」那个标记只有 2 秒，
+      // 过期之后毫秒级守卫就把前台还给用户的应用（那正是它该做的）。不重新要一次，
+      // `--expect-front` 会拒掉这一发，整条用例静默跳过——实测（2026-09-05）单跑
+      // 与全量各撞到一次 `按键记账用例 — 守卫拒绝了合成按键`。
+      for (let i = 0; i < 8; i++) {
+        await c.tool("desktop_app", { op: "activate", ...APP });
+        await sleep(300);
+        if (/fixture/i.test(frontmostName() || "")) break;
+      }
       if (postUserEvent("key A", "aom-fixture")) {
         await sleep(600);
         const afterKey = await held();

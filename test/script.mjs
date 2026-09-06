@@ -13,14 +13,13 @@
 import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, sleep, check, failures, skips, ROOT } from "./lib/client.mjs";
+import { startClient, sleep, check, failures, skips, skipHid, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 // 需要一个「正在跑、但没有脚本字典」的应用来验反面，fixture 正好是。
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 if (existsSync(FIXTURE)) {
-  try {
-    execSync("pkill -f aom-fixture");
-  } catch {}
+  reapOrphans(["aom-fixture"]);
   var fixture = spawn(FIXTURE, [], { stdio: "ignore" });
   await sleep(1200);
 }
@@ -48,7 +47,7 @@ check(
   cap.scriptable === true && typeof cap.dictionary === "string",
   JSON.stringify(cap).slice(0, 200)
 );
-const noCap = await c.tool("desktop_script", { app: "aom-fixture", op: "capabilities" }).catch((e) => ({
+const noCap = await c.tool("desktop_script", { pid: fixture?.pid, op: "capabilities" }).catch((e) => ({
   error: String(e.message),
 }));
 check(
@@ -147,6 +146,53 @@ check(
   /keystroke|key code/i.test(keystroke) && /desktop_input/.test(keystroke),
   keystroke.slice(0, 220)
 );
+
+// 3. Automation 授权：**没问过的应用不许弹面板**。
+//
+// 实测（docs/NO-FOREGROUND-ROUTES.md 实验六）：对一个还没授权的应用发第一条 Apple Event，
+// 系统在屏幕正中弹 TCC 面板——`8.86s` 处前台变成 `UserNotificationCenter`，osascript
+// 一直阻塞到面板被回答或请求进程被杀。**面板是系统弹的**，产品挡不住它出现，能挡的是
+// 「不去触发它」：`AEDeterminePermissionToAutomateTarget(askUserIfNeeded:false)` 只查不弹，
+// 返回「还没问过」时默认拒绝，只有调用方显式 `allow_prompt:true` 才放它弹。
+//
+// 这一节要一个**本机从没被脚本化过**的应用。找不到就跳过并说清楚——`tccutil reset`
+// 能造出这个条件，但那是改本机的安全设置，这个项目不做。
+{
+  const apps = (await c.tool("desktop_app", { op: "list" })).apps || [];
+  let victim = null;
+  for (const a of apps) {
+    if (!a.name || a.name === "Finder" || /^aom-/.test(a.name)) continue;
+    let cap;
+    try { cap = await c.tool("desktop_script", { pid: a.pid, op: "capabilities" }); } catch { continue; }
+    if (cap.scriptable === true && cap.automation === "undetermined") { victim = { ...a, cap }; break; }
+  }
+  if (!victim) {
+    console.log("SKIP automation 授权闸 — 本机没有「有脚本字典且从没被脚本化过」的应用在跑"
+      + "（唯一的造法是 tccutil reset AppleEvents，那是改本机安全设置，不做）");
+    skipHid("automation 授权闸 — 本机找不到一个从没被脚本化过的可脚本应用");
+  } else {
+    check("capabilities 不弹面板就能报出 automation 状态，并说出授权记在谁头上",
+      victim.cap.automation === "undetermined" && typeof victim.cap.automationHost === "string"
+        && victim.cap.automationHost.length > 0,
+      JSON.stringify({ app: victim.name, automation: victim.cap.automation, host: victim.cap.automationHost }));
+    const frontBefore = (await c.tool("desktop_app", { op: "list" })).apps.find((x) => x.frontmost)?.name;
+    const refused = await fails(() =>
+      c.tool("desktop_script", { pid: victim.pid, script: "get name" }));
+    check(`run 对一个没问过的应用（${victim.name}）默认拒绝，不去触发那扇面板`,
+      /automation_consent_needed/.test(refused) && /allow_prompt/.test(refused),
+      refused.slice(0, 260));
+    const frontAfter = (await c.tool("desktop_app", { op: "list" })).apps.find((x) => x.frontmost)?.name;
+    check("被拒的那一次前台没动（面板没弹，UserNotificationCenter 没上来）",
+      frontAfter === frontBefore && frontAfter !== "UserNotificationCenter",
+      `${frontBefore} -> ${frontAfter}`);
+    // `allow_prompt:true` 是**唯一**能让它弹的路。这里不真的按下去（那会在用户屏幕
+    // 正中弹一扇要人回答的面板），只验这条路存在且措辞说清了代价。
+    check("拒绝的措辞里写明了面板会抢前台、以及三条出路（预授权 / allow_prompt / 走 AX）",
+      /foreground/i.test(refused) && /System Settings/.test(refused)
+        && /desktop_query/.test(refused),
+      refused.slice(0, 260));
+  }
+}
 
 if (typeof fixture !== "undefined") fixture.kill();
 c.kill();

@@ -1,0 +1,162 @@
+{
+ "rows": [
+  {
+   "name": "switch the display to the app's own full-screen Space first",
+   "ms": 2862,
+   "ok": true,
+   "windowId": 79367,
+   "space": 1409
+  },
+  {
+   "name": "leave the app's own full-screen Space (AXFullScreen=false)",
+   "ms": 33,
+   "ok": false,
+   "detail": "ax_set_failed: AXFullScreen returned AXError -25205 (settable: false)"
+  },
+  {
+   "name": "activate the app (only opening the panel needs the front; everything else does not)",
+   "ms": 1520,
+   "ok": true,
+   "detail": "{\"activated\":\"WeCom\"}"
+  },
+  {
+   "name": "focus the search field + type (per-pid event record, never Enter)",
+   "ms": 488,
+   "ok": true,
+   "detail": "{\"ok\":true,\"steps\":[{\"typed\":3}]}"
+  },
+  {
+   "name": "the suggestion strip under the search field is NATIVE AX, not the CEF surface",
+   "ms": 38,
+   "frame": [
+    208,
+    48,
+    320,
+    56
+   ],
+   "nodes": 11,
+   "roles": "{\"AXWindow\":1,\"AXScrollArea\":1,\"AXTable\":1,\"AXRow\":1,\"AXCell\":1,\"AXImage\":1,\"AXStaticText\":2,\"AXColumn\":1,\"AXScrollBar\":2}",
+   "texts": "[\"icon searchmsg more\",\"Go to Global Search (⇧⌘F)\",\"Search for all chats, emails, documents, WeDrive f\",\"0\",\"0\"]"
+  },
+  {
+   "name": "click 'Go to Global Search' — this is what opens the CEF panel",
+   "ms": 83,
+   "ok": true,
+   "detail": "{\"activated\":false,\"clicked\":[368,76],\"clicks\":1,\"method\":\"event_record\",\"window\":92708}"
+  },
+  {
+   "name": "the CEF panel window exists",
+   "ms": 0,
+   "panel": [
+    0,
+    25,
+    960,
+    640
+   ]
+  },
+  {
+   "name": "read_window (the CEF panel window)",
+   "ms": 43,
+   "nodes": 6,
+   "actionable": 4,
+   "roles": "{\"AXWindow\":1,\"AXGroup\":2,\"AXButton\":3}",
+   "texts": "[\"WeCom\"]"
+  },
+  {
+   "name": "query actionable (the CEF panel window)",
+   "ms": 40,
+   "nodes": 4,
+   "list": "[[\"AXWindow\",[0,25,960,640]],[\"AXButton\",[7,31,14,16]],[\"AXButton\",[47,31,14,16]],[\"AXButton\",[27,31,14,16]]]"
+  },
+  {
+   "name": "screenshot of the CEF panel",
+   "ms": 144,
+   "w": 1920,
+   "h": 1280,
+   "bytes": 98595,
+   "sha": "93dec061b735329e"
+  },
+  {
+   "name": "type INTO the embedded page (per-pid event record)",
+   "ms": 98,
+   "ok": true,
+   "detail": "{\"ok\":true,\"steps\":[{\"typed\":5}]}"
+  },
+  {
+   "name": "screenshot again",
+   "ms": 120,
+   "w": 1920,
+   "h": 1280,
+   "bytes": 120305,
+   "sha": "e9af6d8cdf53f1ad"
+  },
+  {
+   "name": "VERDICT typing lands in the embedded page",
+   "ms": 0,
+   "shaBefore": "93dec061b735329e",
+   "shaAfter": "e9af6d8cdf53f1ad",
+   "bytesBefore": 98595,
+   "bytesAfter": 120305,
+   "landed": true
+  },
+  {
+   "name": "click INSIDE the embedded page (background pointer, app not activated by the click)",
+   "ms": 57,
+   "ok": true,
+   "detail": "{\"clicks\":1,\"method\":\"event_record\",\"window\":92716,\"activated\":false,\"clicked\":[480,249]}"
+  },
+  {
+   "name": "screenshot again",
+   "ms": 143,
+   "w": 1920,
+   "h": 1280,
+   "bytes": 120305,
+   "sha": "e9af6d8cdf53f1ad"
+  },
+  {
+   "name": "VERDICT click lands in the embedded page",
+   "ms": 17,
+   "shaBefore": "e9af6d8cdf53f1ad",
+   "shaAfter": "e9af6d8cdf53f1ad",
+   "bytesBefore": 120305,
+   "bytesAfter": 120305,
+   "landed": false,
+   "newWindows": "[[\"\",[0,25,960,640]],[\"WeCom\",[0,0,1920,1080]]]"
+  },
+  {
+   "name": "read_window after the interaction — AX still only the shell",
+   "ms": 29,
+   "nodes": 7,
+   "actionable": 4,
+   "texts": "[\"WeCom\"]"
+  }
+ ],
+ "frameBefore": [
+  0,
+  0,
+  1920,
+  1080
+ ],
+ "frameAfter": [
+  0,
+  0,
+  1920,
+  1080
+ ],
+ "restored": true,
+ "spaceRestored": 1,
+ "leftover": [
+  [
+   "WeCom",
+   [
+    0,
+    0,
+    1920,
+    1080
+   ]
+  ]
+ ],
+ "frontBefore": "Finder",
+ "frontAfter": "Finder",
+ "flips": 0
+}

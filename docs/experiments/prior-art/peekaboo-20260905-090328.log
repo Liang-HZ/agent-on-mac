@@ -1,0 +1,31 @@
+### 环境
+ProductName:		macOS ProductVersion:		14.5 BuildVersion:		23F79 
+### A. 4.3.0 能不能跑（最低系统版本）
+dyld[91318]: Library not loaded: /usr/lib/swift/libswift_errno.dylib
+  Referenced from: <6A6F2F05-1A98-4C4A-AACE-ACF01C91C784> /Users/simplelife/aom-prior-art/node_modules/@steipete/peekaboo/peekaboo (built for macOS 15.0 which is newer than running OS)
+  Reason: tried: '/usr/lib/swift/libswift_errno.dylib' (no such file), '/System/Volumes/Preboot/Cryptexes/OS/usr/lib/swift/libswift_errno.dylib' (no such file), '/usr/lib/swift/libswift_errno.dylib' (no such file, not in dyld cache)
+exit=134
+### B. 2.0.3 能力面
+Peekaboo 2.0.3
+Server Permissions Status:
+  Screen Recording: ✅ Granted
+  Accessibility: ✅ Granted
+### C. 后台拉起 TextEdit（open -g，不激活）
+TextEdit pid=91326
+### D. 前台采样器旁观 8 秒，其间 peekaboo 抓 TextEdit 窗口
+0.00s front=Claude
+0.94s front=TextEdit
+DEBUG: Image capture error: noWindowsFound("TextEdit")
+Error: The 'TextEdit' process is running, but no capturable windows were found.
+ls: /tmp/aom-pa-textedit.png: No such file or directory
+Windows for TextEdit
+Bundle ID: com.apple.TextEdit
+PID: 91326
+Total Windows: 1
+
+1. "Untitled"
+
+samples=77 done, final front=TextEdit
+### E. 收尾
+killed 91326
+日志：/Users/simplelife/OpenSource/agent-on-mac/docs/experiments/prior-art/peekaboo-20260905-090328.log

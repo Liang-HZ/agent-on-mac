@@ -21,6 +21,7 @@ import { existsSync, statSync, mkdtempSync, writeFileSync, readFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startClient, check, failures, skips, skipHid, humanIdleSeconds, waitMachineIdle, sleep, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 function ensureBuilt(binName, srcRel) {
   const bin = join(ROOT, "bin", binName);
@@ -33,13 +34,18 @@ function ensureBuilt(binName, srcRel) {
   return bin;
 }
 const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
-try { execSync("pkill -f aom-fixture"); } catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   env: { ...process.env, AOM_FIXTURE_DESTRUCTIVE: "1" }, // the two-gates case needs a delete button
 });
 await sleep(1600);
-const APP = { app: "aom-fixture" };
+// **按自己 spawn 的 pid 寻址，不按名字。** `aom-fixture` 这个名字在这台机器上有歧义：
+// 可以同时跑好几个 agent 会话、好几份检出，还有实验脚本会拉起自己的 fixture 实例。
+// 名字解析拿到的是进程表先给出来的那一个——读到别人的实例，断言读回的就是别人的状态
+// （2026-09-06 实测：一个并行会话的复现脚本拉起了第二个同名 fixture，reach 因此红了两次）。
+// 这和「按名字 pkill」是同一类错：按名字寻址别人的进程。
+const APP = { pid: fixture.pid };
 const stateDirs = [];
 function stateDir(configText) {
   const dir = mkdtempSync(join(tmpdir(), "aom-consent-"));

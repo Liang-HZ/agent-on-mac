@@ -16,6 +16,7 @@ import { join } from "node:path";
 import {
   startClient, sleep, check, skipHid, failures, skips, ROOT, waitMachineIdle, frontmostName,
 } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 function ensureBuilt(binName, srcRel) {
   const bin = join(ROOT, "bin", binName);
@@ -34,12 +35,7 @@ ensureBuilt("aom-hidkey", "test/fixture/hidkey.swift");
 // 进程链上溯的断言（微信 / WeChatAppEx 的关系）用它来钉。
 const CHILD = join(ROOT, "bin", "aom-seamchild");
 execSync(`cp -f "${FIXTURE}" "${CHILD}"`);
-try {
-  execSync("pkill -f aom-seamfixture");
-} catch {}
-try {
-  execSync("pkill -f aom-seamchild");
-} catch {}
+reapOrphans(["aom-seamfixture", "aom-seamchild"]);
 const fixture = spawn(FIXTURE, ["spawn", CHILD], { stdio: "ignore" });
 await sleep(1800);
 
@@ -51,9 +47,8 @@ if (!health.axTrusted) {
   console.log("SKIP: Accessibility not granted");
   fixture.kill();
   // seamchild 是 fixture 自己 spawn 的**孙进程**，kill 父进程到不了它。
-  try {
-    execSync("pkill -f aom-seamchild");
-  } catch {}
+  // seamchild 是 fixture 自己 spawn 的**孙进程**：父进程刚被收掉，它就是孤儿了。
+  reapOrphans(["aom-seamchild"]);
   c.kill();
   process.exit(0);
 }
@@ -129,16 +124,12 @@ if (frontDoor) {
 // 而宿主侧接缝在那条链上 CFEqual **认不出来**。产品代码里那条跨进程分支
 // （pid 不同 + governingPids 含宿主）到这里才第一次被真正跑到。
 const REMOTE = ensureBuilt("aom-remoteseam", "test/fixture/remoteseam.swift");
-try {
-  execSync("pkill -f aom-remoteseam");
-} catch {}
+reapOrphans(["aom-remoteseam"]);
 // 渲染进程换个可执行名，否则按名字寻址会解析到它自己（真实微信是 WeChat /
 // WeChatAppEx 两个名字，这里照做）。
 const RENDER = join(ROOT, "bin", "aom-remoterender");
 execSync(`cp -f "${REMOTE}" "${RENDER}"`);
-try {
-  execSync("pkill -f aom-remoterender");
-} catch {}
+reapOrphans(["aom-remoterender"]);
 const remote = spawn(REMOTE, ["--render-bin", RENDER], { stdio: "ignore" });
 await sleep(2500); // 两个进程 + 令牌交换
 const RAPP = { app: "aom-remoteseam" };
@@ -170,11 +161,7 @@ if (rBtn) {
     JSON.stringify((rAfter.nodes || []).map((n) => n.name))
   );
 }
-for (const n of ["aom-remoteseam", "aom-remoterender"]) {
-  try {
-    execSync(`pkill -f ${n}`);
-  } catch {}
-}
+reapOrphans(["aom-remoteseam", "aom-remoterender"]);
 remote.kill();
 
 // ─────────────────────────────── 6. 应用根本不发布的窗口
@@ -185,9 +172,7 @@ remote.kill();
 // 它，于是读到的是它下面的会话列表，结果一条都看不见。窗口服务器认得它，系统级命中
 // 测试进得去。blindwindows 的 overlay 模式就是这个形状。
 const BLIND = ensureBuilt("aom-blindwindows", "test/fixture/blindwindows.swift");
-try {
-  execSync("pkill -f aom-blindwindows");
-} catch {}
+reapOrphans(["aom-blindwindows"]);
 const blind = spawn(BLIND, ["overlay"], { stdio: "ignore" });
 await sleep(1500);
 // 前提：这个功能只在窗口**真的在当前 Space 上显示**时成立——命中测试问的是屏幕。
@@ -231,9 +216,6 @@ if (panelBtn) {
   );
 }
 }
-try {
-  execSync("pkill -f aom-blindwindows");
-} catch {}
 blind.kill();
 
 // ─────────────────────────────── 7. 托管锁沿进程链上溯
@@ -392,9 +374,9 @@ if (!(await waitMachineIdle())) {
 }
 
 fixture.kill();
-try {
-  execSync("pkill -f aom-seamchild");
-} catch {}
+// 孙进程要等父进程真的走掉才变成孤儿（ppid → 1），收割判据才成立。
+await sleep(600);
+reapOrphans(["aom-seamchild"]);
 c2.kill();
 console.log(
   failures() ? `\n${failures()} failed` : `\nall passed${skips() ? `, ${skips()} skipped` : ""}`

@@ -6,3 +6,10 @@ bin/*
 !bin/agent-on-mac.mjs
 node_modules/
 .DS_Store
+
+# 矩阵 fixture 的构建产物与结果（bin/* 已经排除了 bin/aom-mx-*）
+test/results/
+test/fixture/electron/dist/
+test/fixture/tauri/target/
+test/fixture/tauri/dist/
+test/fixture/tauri/gen/

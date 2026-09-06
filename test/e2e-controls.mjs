@@ -9,6 +9,7 @@ import { join } from "node:path";
 import {
   startClient, sleep, check, checkHid, skipHid, failures, skips, ROOT, frontmostName,
 } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 // Rebuild when the SOURCE is newer, not merely when the binary is missing.
 // Building only when absent leaves a stale fixture running after every edit, and
@@ -22,15 +23,18 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], { stdio: "ignore", detached: false });
 await sleep(1500);
 
 const c = startClient();
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
-const APP = { app: "aom-fixture" };
+// **按自己 spawn 的 pid 寻址，不按名字。** `aom-fixture` 这个名字在这台机器上有歧义：
+// 可以同时跑好几个 agent 会话、好几份检出，还有实验脚本会拉起自己的 fixture 实例。
+// 名字解析拿到的是进程表先给出来的那一个——读到别人的实例，断言读回的就是别人的状态
+// （2026-09-06 实测：一个并行会话的复现脚本拉起了第二个同名 fixture，reach 因此红了两次）。
+// 这和「按名字 pkill」是同一类错：按名字寻址别人的进程。
+const APP = { pid: fixture.pid };
 
 const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
@@ -323,9 +327,7 @@ if (!existsSync(BLIND) || statSync(BLIND).mtimeMs < statSync(BLIND_SRC).mtimeMs)
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-blindwindows");
-} catch {}
+reapOrphans(["aom-blindwindows"]);
 const menuFixture = spawn(BLIND, [], { stdio: "ignore" });
 await sleep(1500);
 // 按 pid 寻址，不按名字。名字在两个实例同时在跑时是歧义的（另一个会话的套件、

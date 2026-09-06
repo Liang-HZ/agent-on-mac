@@ -25,6 +25,7 @@ import { existsSync, statSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startClient, check, skipHid, failures, skips, sleep, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 /// Build a test binary if missing OR older than its source (the mtime guard —
 /// takeover.mjs lost an hour to the plain existsSync check keeping a stale binary).
@@ -42,9 +43,7 @@ function ensureBuilt(binName, srcRel) {
 
 const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 // for real, which is most reliable when the fixture can hold focus.
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
@@ -59,6 +58,9 @@ const fixture = spawn(FIXTURE, [], {
 });
 await sleep(1500);
 
+// **这几处故意按名字寻址**，不是漏改：这一段验的正是「进程表失手（`seam_workspace_blind`）
+// 时闸门不许朝放行倒」，而按 pid 走的是 `resolveAppUnrecorded` 的另一条路（缝下直接
+// `app_lookup_failed`），前置条件就不成立了。别的地方一律按 pid，见 test/fixture/README.md。
 const APP = { app: "aom-fixture" };
 
 /// A clean, isolated state dir per client so a real ~/.agent-on-mac/config.json on

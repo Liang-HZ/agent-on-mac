@@ -11,10 +11,11 @@
 // neither — only the asymmetry is worth asserting.
 import { execSync } from "node:child_process";
 import { spawn } from "node:child_process";
-import { existsSync, statSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, mkdtempSync, writeFileSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startClient, check, failures, sleep, ROOT, machineIdle, waitMachineIdle, frontmostName, postUserEvent, humanIdleSeconds } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 // Almost every assertion here needs the fixture to be frontmost, which cannot be
 // forced while a human is using the machine. Skipping then is right — but a run
@@ -42,6 +43,74 @@ function ensureBuilt(binName, srcRel) {
     });
   }
   return bin;
+}
+
+/// 失败现场留在哪：`test/results/`（跟矩阵那两个结果文件同一个地方，仓库里已忽略）。
+const LOGS = join(ROOT, "test", "results");
+mkdirSync(LOGS, { recursive: true });
+
+/// 把只听不拦的记录器抓到的事件流截一段留证。
+///
+/// 只在**失败**时写：绿的时候一行都不留，否则这个目录几天就没人看了。截取窗口是
+/// 每一发 Escape 前后各 2s ——「最近 2s」是要看那一发之后还有没有别的东西经过，
+/// 前 2s 是为了看清它是不是根本没进来。
+/// 记录里那一发 Escape 的**派送目标**是谁。三种答案（见 dumpEscapeEvidence 里的分类）。
+/// 返回 {cls, lines}；读不到记录时 cls 为 null。
+function classifyEscape(listenLog, targetPid) {
+  try {
+    const esc = readFileSync(listenLog, "utf8").split("\n").filter((l) => / code=53 /.test(l));
+    if (!esc.length) return { cls: "NOT-IN-RECORD", lines: [] };
+    if (esc.some((l) => new RegExp(` target=${targetPid}(\\s|$)`).test(l))) {
+      return { cls: "TARGET-IS-THE-APP", lines: esc };
+    }
+    return { cls: "TARGET-IS-SOMEONE-ELSE", lines: esc };
+  } catch {
+    return { cls: null, lines: [] };
+  }
+}
+
+function dumpEscapeEvidence(listenLog, escAt, counts, targetPid) {
+  try {
+    const lines = readFileSync(listenLog, "utf8").split("\n").filter(Boolean);
+    const near = lines.filter((l) => {
+      const t = Number(l.split(" ")[0]);
+      return escAt.some((e) => t >= e - 2 && t <= e + 2);
+    });
+    const esc = lines.filter((l) => / code=53 /.test(l));
+    // **分类就写在文件里，不让读的人自己推。** 三种结果指向完全不同的代码，而这个
+    // 判断只需要两样：那一发在不在记录里、target 是不是被测应用。留给人推就等于每次
+    // 红都要重读一遍规则——而这份文件存在的意义正是「红一次就够，不必再赌复现」。
+    const cls = esc.length === 0
+      ? "NOT-IN-RECORD —— 记录里根本没有这一发。它在**产品的 tap 或更早**就没了"
+      + "（我们的 tap 吞了它，或它压根没进事件流）。去看 keyTapCallback。"
+      : esc.some((l) => new RegExp(` target=${targetPid}(\\s|$)`).test(l))
+        ? "TARGET-IS-THE-APP —— 记录里有，而且系统打算把它派给被测应用。"
+        + "丢在**派送口之后**（应用侧）。去看 fixture 的事件消费者。"
+        : "TARGET-IS-SOMEONE-ELSE —— 记录里有，但系统把它派给了别人。"
+        + "**派送口给错了**。target 是谁写在下面每一行里。";
+    const out = join(LOGS, `escape-not-delivered-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+    writeFileSync(out, [
+      `# OPEN-FLAKES §1 —— Escape 投出去了、没被吞、但应用没收到`,
+      `# 被吞计数 +${counts.swallowed}（0 = 产品放行了）· 应用看见了=${counts.sawEsc}`,
+      `# 投递时刻：${escAt.map((t) => t.toFixed(3)).join(", ")}`,
+      `# 前台=${frontmostName()} · 被测应用 pid=${targetPid}`,
+      `#`,
+      `# 分类：${cls}`,
+      `#`,
+      `# 只听不拦的 tap 挂在产品的 tap 后面。code=53 就是 Escape；target 是系统`,
+      `# 打算把它派给哪个进程（0 = 这一份事件流没有注解，不是「没人要」）。`,
+      `# 记录里有这一发而应用没收到 → 丢在派送口之后；记录里没有 → 丢在产品的 tap 或更早。`,
+      `#`,
+      `# —— 全部 Escape（整段记录里）——`,
+      ...(esc.length ? esc : ["(一条都没有)"]),
+      ``,
+      `# —— 投递前后各 2s 的完整事件流 ——`,
+      ...(near.length ? near : ["(一条都没有)"]),
+    ].join("\n") + "\n");
+    console.log(`     证据留在 ${out}`);
+  } catch (e) {
+    console.log(`     （记录器的输出读不到：${e.message}）`);
+  }
 }
 
 const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
@@ -75,9 +144,7 @@ function pressMenu(row, item) {
 const frontToBack = () =>
   execSync(`"${ZORDER}"`).toString().trim().split("\n").filter(Boolean);
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 
 // The suite is about to hold the foreground for ~10s. Two promises to the person
 // at the keyboard, in their order of importance:
@@ -149,7 +216,10 @@ process.on("unhandledRejection", (e) => {
 const c = startClient({ AGENT_ON_MAC_STATE_DIR: STATE });
 await c.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
 HELPER_PID = (await c.tool("desktop_app", { op: "status" })).pid;
-const APP = { app: "aom-fixture" };
+// 按**自己 spawn 的 pid** 寻址，不按名字：`aom-fixture` 在这台机器上有歧义（几个 agent
+// 会话、几份检出、实验脚本各有一个实例），名字解析拿到的是进程表先给出来的那一个。
+// 和「按名字 pkill」「按名字寻址 axd」是同一类错，见 test/fixture/README.md 的命名规矩。
+const APP = { pid: fixture.pid };
 
 // The fixture is an accessory app: it never becomes frontmost on its own, and the
 // block is deliberately scoped to "the locked app is frontmost". Activate it so the
@@ -333,33 +403,105 @@ if (await waitFront()) {
   //
   // 所以：注入最多试三次，任何一次到达就算通过；而只要计数动过一下，就是产品真的
   // 吃了应急出口，直接红 —— 那一半没有重试的余地。
+  // 独立的只听不拦的记录器（`test/fixture/listen.swift`）：挂在产品的 tap **后面**，
+  // 记下每一发键的 keycode、userData、以及系统打算把它派给哪个进程
+  // （`eventTargetUnixProcessID`）。它在这里起，不是在失败之后起——tap 记不了过去。
+  //
+  // 这条红剩下的唯一未知就是「没被吞、却没到应用」中间那一段（§1「下一步」）：
+  //   · 记录里有这一发、target 是 fixture 的 pid  → 事件走到了派送口，丢在应用侧
+  //   · 记录里有这一发、target 是别人             → 派送口就把它给了别人
+  //   · 记录里根本没有                            → 它在产品的 tap 或更早就没了
+  // 三种各指向完全不同的代码。红一次就有一次证据，不必再赌下一次复现。
+  const LISTEN = ensureBuilt("aom-listen", "test/fixture/listen.swift");
+  const listenLog = join(LOGS, `escape-listen-${Date.now()}.log`);
+  const listener = spawn(LISTEN, ["20", listenLog], { stdio: "ignore" });
+  await sleep(400);  // 让 tap 装好再投第一发
+
+  // 前台在这几秒里多半已经被守卫还回去了（`noteAgentActivation` 的窗口只有 2 秒，
+  // 上一段的 activate 早过期了；用户自己的应用也可能在这中间跳上来——实测撞到过
+  // 一个从三天前就开着的 Chrome）。要一次再投，否则 `--expect-front` 会拒掉全部三发，
+  // 整段 Escape 用例静默跳过（全量第五遍实测：`guard refused (front changed)`）。
   const blockedBeforeEsc = (await lockRow())?.userBlocked ?? 0;
   let sawEsc = false;
   let escPosted = false;
+  let escFront = false;
+  const escAt = [];
+  // **每一发之前都重新把前台要回来**，而且一次被拒不算完。
+  //
+  // 两条都是实测逼出来的：`noteAgentActivation` 的窗口只有 2 秒，上一段的 activate
+  // 早过期了；而这台机器上还有一个从三天前就开着的 Chrome，会隔几秒自己跳上前台
+  // （`useridle` 4000+ s，人不在）。第一版是「拿一次前台 + 一次被拒就 break」，
+  // 于是三发一发都没投出去，整段 Escape 用例静默跳过（全量第五、第七遍各一次）。
   for (let i = 0; i < 3 && !sawEsc; i++) {
-    if (!postUserEvent("code 53", "aom-fixture")) break; // 守卫拒绝：前台变了
+    if (!(await waitFront())) continue;
+    escFront = true;
+    if (!postUserEvent("code 53", "aom-fixture")) continue; // 守卫拒绝：投递那一刻前台又变了
     escPosted = true;
+    escAt.push(Date.now() / 1000);
     sawEsc = await waitKeyLog("53", 1500);
   }
   const blockedAfterEsc = (await lockRow())?.userBlocked ?? 0;
   const swallowed = blockedAfterEsc - blockedBeforeEsc;
+  const escOk = swallowed === 0 && sawEsc;
+  // 记录器按 pid 收（`kill %1` 这类在 zsh -c 里不生效，漏掉的空转会烧 CPU 并污染测量）。
+  // 先把它收掉再读文件：它退出时会 close 掉句柄，读到的就是完整的。
+  listener.kill();
+  await sleep(300);
+  // 失败时先分类，落盘的证据里也写着分类那一行。三种分类各指向完全不同的代码，
+  // 见 `dumpEscapeEvidence`。**三种都红**——没有一种是「跳过就算了」。
+  //
+  // 曾经有过一档跳过（`TARGET-IS-SOMEONE-ELSE` 且被吞计数 0），理由是「派送口给错了跟
+  // 键盘阻断无关」。那一档已经删掉，因为投递路径改完之后它不再发生，而这是量出来的
+  // （`docs/OPEN-FLAKES.md` §1）：
+  //   · `aom-hidkey --expect-front` 现在问的是 **WindowServer**（`SLPSGetFrontProcess`），
+  //     也就是给事件盖 `eventTargetUnixProcessID` 的那一方。原来问的 NSWorkspace 在一个
+  //     不转 run loop 的进程里是**冻住的快照**（实测：3 秒里四次真实翻转，它一次都没动）。
+  //   · 投完再回读一次前台，不是我们说的那个就以 3 退出（`RETARGET`），调用方重新查前台、
+  //     重新投，上限四次。会话级的 HID 投递没有「投给某个进程」的写法，这道缝关不上，
+  //     但**看得见**、可以重来。
+  //   · 同条件定向复现 120 次：到达 120、护栏拒投 0、没到达 0、产品吞掉 0。
+  const cls = escOk ? null : classifyEscape(listenLog, fixture.pid);
+  if (!escOk && escPosted) dumpEscapeEvidence(listenLog, escAt, { swallowed, sawEsc }, fixture.pid);
+  else { try { unlinkSync(listenLog); } catch {} }  // 绿的时候不留原始流
   if (!escPosted) {
-    skip("Escape passes through the keyboard block - guard refused (front changed)");
+    skip(`Escape passes through the keyboard block - ${escFront ? "guard refused (front changed)"
+      : `fixture 没能拿回前台（现在是 ${frontmostName()}）`}`);
   } else
   check(
     "Escape passes through the keyboard block",
-    swallowed === 0 && sawEsc,
+    escOk,
     `${await keyLog()} · 前台=${frontmostName()} · 被吞计数 +${swallowed}` +
       (swallowed > 0 ? "（拦截器吃了应急出口 —— 产品缺陷）" : "（产品放行了）")
+      + (cls ? ` · 派送分类=${cls.cls}` : "")
   );
+  // **投完 Escape 之后要把前台重新拿回来**。那一发 Escape 是一个真的 HID 事件，
+  // 它会把守卫的边界三（`secondsSinceHardwareInput() < 1.2s` 就不抢、也不还）打开
+  // 1.2 秒，闸门整张撤掉，于是 fixture 会掉出前台——实测（2026-09-05 全量第一遍）：
+  // Escape 那一行的现场是 `前台=Finder`，紧接着两条断言的 `--expect-front` 护栏
+  // 就都拒了投递，两条静默跳过。跳过是诚实的，但它们因此可能长期没被验过。
+  // 这不是产品缺陷，是「注入一个用户事件」这件事本身的代价；`waitFront()` 正是
+  // 为这件事存在的（它只 activate 我们自己的 fixture）。
+  if (!(await waitFront())) {
+    skip("an ordinary key is still blocked right after Escape passed - Escape 之后前台没拿回来");
+    skip("a Cmd- menu shortcut is blocked as well - Escape 之后前台没拿回来");
+  } else {
   const ordLanded = postUserEvent("code 6", "aom-fixture"); // z - an ordinary key, must NOT get through
   await sleep(700);
+  const ordBlocked = !/\b6\b/.test(await keyLog());
+  // 拦截**按设计只在被托管的应用位于前台时生效**。`--expect-front` 只管投递那一刻，
+  // 管不了投完到 tap 决定之间的那几十毫秒；这台机器上实测撞到过一个每隔几秒自己跳上
+  // 前台的第三方应用（用户从三天前就开着的 Chrome，`useridle` 2863 s，人根本不在）。
+  // 「键落进去了 + 那一刻前台已经不是 fixture」是**正确行为**，报成红是撒谎。
+  const ordFront = await fixtureIsFront();
   if (!ordLanded) {
     skip("an ordinary key is still blocked right after Escape passed - guard refused");
+  } else if (!ordBlocked && !ordFront) {
+    skip(`an ordinary key is still blocked right after Escape passed — fixture 丢了前台`
+      + `（现在是 ${frontmostName()}），拦截按设计不作用于别人的窗口`);
   } else
   check(
     "an ordinary key is still blocked right after Escape passed",
-    !/\b6\b/.test(await keyLog()),
+    ordBlocked,
     await keyLog()
   );
 
@@ -377,6 +519,7 @@ if (await waitFront()) {
     (await statusText()) === beforeCmdD && !/menu:do-thing/.test(await statusText()),
     `before=${beforeCmdD} after=${await statusText()}`
   );
+  }
 
   // unlock, same keystroke must now land — proves the block, not a broken poster
   await c.tool("desktop_session", { op: "release", ...(APP) });
@@ -713,9 +856,16 @@ if (startFrame) {
         ref: winNode.ref,
         set: { Position: [startFrame[0] + 70, startFrame[1] + 50] },
       });
-      await sleep(900);
-      const moved2 = (await c.tool("desktop_app", { op: "windows", ...(APP) })).windows?.[0]?.frame;
-      const after2 = (await c.tool("desktop_session", { op: "status" })).locks?.[0]?.scrim;
+      // 等遮罩**跟上**，不是睡一个猜出来的数：覆盖层是在窗口动完之后由 helper 重排的，
+      // 单睡 900ms 会读到 `scrim=undefined`（实测 2026-09-05 全量第五遍红在这里）。
+      let moved2 = null, after2 = undefined;
+      for (let i = 0; i < 16; i++) {
+        await sleep(250);
+        moved2 = (await c.tool("desktop_app", { op: "windows", ...(APP) })).windows?.[0]?.frame;
+        after2 = (await c.tool("desktop_session", { op: "status" })).locks?.[0]?.scrim;
+        if (moved2 && after2 && after2.join(",") === moved2.join(",")
+          && moved2.join(",") !== startFrame.join(",")) break;
+      }
       check(
         "scrim follows the window when it moves（AX 位置写入，确定性路径）",
         moved2 && moved2.join(",") !== startFrame.join(",") &&

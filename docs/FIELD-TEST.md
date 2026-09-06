@@ -3,8 +3,8 @@
 一次完整的 agent 视角试用：ZCode 会话连着已安装的 runtime，跑了五个场景
 （计算器端到端、Notes 建笔记并用 AppleScript 读回交叉验证、后台指针坐标点击、
 托管 hold→status→release、trace 留痕），全程用户在前台干自己的事。
-本文记下**当时观察到的现场**和**建议的下一步**；规矩与 OPEN-FLAKES 相同——
-没有实测证据就不要写因果句，写成"怀疑"的就还是怀疑。
+本文记下**当时观察到的现场**和它后来的落点：五条里每一条都做了，逐条写着改在哪、
+断言在哪。规矩与 OPEN-FLAKES 相同——没有实测证据就不要写因果句，写成「怀疑」的就还是怀疑。
 
 试用后发现新人已重装（`scripts/install.mjs --yes --no-agents`），新版
 `desktop_overview` / `desktop_read_window` 已实测可用。试用期间连的是旧运行时，
@@ -77,10 +77,11 @@ screenshot+pointer / scope:"menubar" / desktop_ax 三条替代路）。最后是
 恢复路径完全存在且好使，但**走到那条路是 agent 自己想到的**。从
 "应用没窗口"到"去菜单栏按 文件>新建"是可推导的一步，不该留给猜。
 
-**下一步**
-
-`no_windows` 的错误文本里直接点名：文档类应用常因恢复/同步暂不建窗，
-`scope:"menubar"` 里通常有「文件 > 新建」；或 `open` 结果里对该情况提示。
+**已做**（`helper/main.swift` 的 `no_windows` 文本，2026-09-06 全量里逐字读到）：错误文本
+现在直接点名——「an app that is already running and still makes none (document apps restoring
+or syncing do this) usually has "File > New …" under `scope:"menubar"` — desktop_do on that item
+makes the window」，另外两条替代路（`desktop_app {op:"open"}`、`until:{mode:"appear"}`）也在同
+一句里。那条可推导的一步不再留给猜。
 
 ## 3. 菜单栏读取一次回了 274 项
 
@@ -89,10 +90,10 @@ screenshot+pointer / scope:"menubar" / desktop_ax 三条替代路）。最后是
 旧 runtime：`desktop_query {scope:"menubar"}` 对 Notes 返回全量菜单树
 （含大量 disabled 的 Format/Font 子菜单项）。是本次试用单次最大的 payload。
 
-**下一步**
-
-menu 视角支持按顶层菜单收窄或只回 enabled 项，或顶层截断 +
-`container` 下钻——和窗口树的"下钻而不是调大预算"同一哲学。
+**已做**（`helper/main.swift` 的菜单栏读取 + `mcp/server.mjs` 的 `desktop_query` schema，
+两个参数都在工具描述里）：`menu`（只读标题包含这个字符串的那一个顶层菜单）与 `enabled_only`
+（丢掉灰掉的项连同它们的子菜单）。而且**超过 80 项且两个收窄参数都没给时**会主动截断并把
+收窄的办法写进结果里——和窗口树「下钻而不是调大预算」是同一条。
 
 ## 4. 带 op 的工具对无关参数静默忽略
 
@@ -101,11 +102,27 @@ menu 视角支持按顶层菜单收窄或只回 enabled 项，或顶层截断 +
 `desktop_session {label:"…"}`（漏了 `op:"label"`）被当成默认的 `status`
 成功执行，label 没设置、无任何报错。agent 以为做了，实际没做。
 
-**下一步**
+**已做**：`mcp/server.mjs` 的 `rejectUnknownParams`（在 `routeOp` 里，每条 op 形工具的调用
+都过它）——`OP_PARAMS` 逐个 op 列出「这个 op 真正会读的参数」，多出来的一律**拒绝**并点名
+它属于哪个 op：
 
-op 风格的工具对「传了但该 op 不认识的参数」应拒绝或至少在结果里警告。
-拼错的旗标必须报错这条原则（install.mjs 的 parseFlags 已经这么做了），
-参数名同样适用。
+```
+desktop_session op:"status" does not take "label" — "label" belongs to op:"label".
+Refused rather than ignored: the call would otherwise succeed without doing what the
+extra parameter asked for. Nothing was run.
+```
+
+`app` / `pid` 对每个 op 都放行（它们是工具级的目标参数，用不到也无害）。
+
+**2026-09-06 补了两件事**：① 舞台那一组子参数（`stage`/`width`/`height`/`hiDPI`/`window`/
+`back`/`show`）原来不在表里——`op:"stage"` 在 `routeOp` 里提前返回、本来就不走这条检查，
+但表里缺了它们，**漏写 `op:"stage"` 的调用会被告知「`stage` 不是 desktop_session 的参数」，
+而它是**；现在补上，拒绝信息说得出正确的 op。② 这条机制一直**没有断言看着**，现在有了。
+
+**断言**（`test/smoke.mjs`）：① 现场那一发 `desktop_session {label:"…"}`（漏了 op）是
+`isError`，文本里带 `does not take "label"` 和 `op:"label"`；② `desktop_session {stage:"status"}`
+的拒绝信息说得出 `"stage" belongs to op:"stage"`；③ 同一个工具去掉那个参数照常工作；
+④ 参数配上它自己的 op（`desktop_app {op:"stack", path:"…"}`）照常通过。
 
 ## 5. 运行时会悄悄落后于仓库（部署链路的洞）
 
@@ -116,12 +133,10 @@ op 风格的工具对「传了但该 op 不认识的参数」应拒绝或至少�
 永远测不到最新的东西，而没有任何东西提醒重装。`install.mjs --check`
 能发现不一致，但前提是有人想到去跑。
 
-**下一步**
-
-- 短平快：README 安装一节加一句「改完源码要重跑 install，客户端跑的是
-  runtime 那份」；
-- 更进一步：`desktop_app {op:"status"}` 带上 runtime 的构建时间戳，
-  agent 一问便知自己多旧（server 和 helper 各报一份，两者不一致也是信息）。
+**两条都做了**：README 安装一节写着「跑的是 `~/.agent-on-mac/runtime/` 的那份副本，不是
+仓库——**改完源码要重跑 install**，否则已连接的客户端一直用旧版而没有任何提示」；
+`desktop_app {op:"status"}` 的 `runtime` 里 server 和 helper 各报一份构建时间戳
+（`mcp/server.mjs` 的 `attachRuntimeAge`），两者不一致本身就是信息。
 
 ## 6. 试用中按设计工作的部分（同样要记，免得只留下偏见）
 

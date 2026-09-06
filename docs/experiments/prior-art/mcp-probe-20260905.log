@@ -1,0 +1,25 @@
+### macos-automator-mcp 0.4.7（node，MIT）
+$ node mcp-probe.mjs node ~/aom-prior-art/node_modules/@steipete/macos-automator-mcp/dist/server.js
+serverInfo: {"name":"macos_automator","version":"0.4.7"}
+=== 2 tools
+- execute_script      （AppleScript / JXA，参数 script_content | script_path | kb_script_id 三选一）
+- get_scripting_tips  （内置脚本知识库）
+# 调用（前台采样 10s 旁观）：
+call execute_script {"script_content":"tell application \"Finder\" to return name of home"}
+  (364ms) -> "simplelife"，isError:false
+  采样器 97 样本：全程 front=Claude（9.16s 处的 front=provoke 是同机另一会话的 fixture，非本实验）
+# 判读：纯 Apple Events 读取不抢前台；但它没有任何权限预检——目标应用没授权过时
+# 会直接弹 TCC 自动化面板（本仓库 NO-FOREGROUND-ROUTES 实验六实测：面板抢前台且阻塞到请求进程被杀）。
+# 本次刻意只对已授权的 Finder 发，没有对新目标发 Apple Event。
+
+### macos-mcp 4.0.3（CursorTouch/MacOS-MCP，python，MIT）
+$ node mcp-probe.mjs uvx macos-mcp serve
+serverInfo: {"name":"macos-mcp","version":"4.0.3"}   # 在 macOS 14.5 上能跑
+=== 12 tools
+App / Shell / Snapshot / Click / Type / Scroll / Move / Shortcut / Wait / Scrape / Desktop / Notification
+# Snapshot（只读）实测：116 样本零翻转，不抢前台。返回是坐标表，一行一个元素：
+#   idx|app|AXRole|label|(x,y)|{axidentifier:...}
+#   范围是「整块桌面」：菜单栏 + Dock + 当前 focused window，不能按应用/按窗口选
+# 输入面全部是全局坐标（Click [x,y] / Type [x,y] / Move / Shortcut），没有按进程/按窗口投递，
+#   也没有元素 ref —— 结构上必然抢前台、必然动用户的光标，故未实际执行（[源证]，非实测）。
+# Shell 工具直接执行任意 bash/osascript，无危险确认闸。

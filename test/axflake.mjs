@@ -299,6 +299,38 @@ check(
 );
 blind.kill();
 
+// ---------------------------------------------------------------------------
+// 6. 「进程在，但还没跑 NSApplication」和「进程表抖动」不是一件事
+// ---------------------------------------------------------------------------
+// 上面第 5 条是**真抖动**：应用注册过，查表这一刻失手，重试就好。矩阵里撞到的是
+// 另一件长得一模一样的事：fixture 刚 exec、卡在同名实例守卫里，NSApplication 一行
+// 都还没跑。那时连续 5 次调用全部答 `app_lookup_failed`，而那句话写着「transient，
+// 重试即可」——把调用方引上一条走不通的路，直到第 6 次变成「no running application」。
+//
+// 判据是量出来的（2026-09-05）：还没跑 NSApplication 的活进程，对
+// AXUIElementCreateApplication 的一次 AXRole 读稳定答 -25204 kAXErrorCannotComplete；
+// 真抖动那一类的 AX 侧是通的。
+{
+  const first = launch(FIXTURE, []);
+  await sleep(1800);
+  const second = launch(FIXTURE, []);  // 同名守卫会让它停在 NSApplication 之前
+  await sleep(300);
+  const r = await c.toolErr("desktop_query", { pid: second.pid, max: 5 });
+  check(
+    "还没跑起 NSApplication 的进程报 app_not_ready，不再冒充可重试的进程表抖动",
+    /app_not_ready/.test(r.error || "") && !/app_lookup_failed/.test(r.error || ""),
+    (r.error || JSON.stringify(r)).slice(0, 220)
+  );
+  check(
+    "…而且文案说清了该等（不是叫人紧着重试）",
+    /has not started its NSApplication|will not fix it/.test(r.error || ""),
+    (r.error || "").slice(0, 240)
+  );
+  second.kill("SIGKILL");
+  first.kill("SIGKILL");
+  await sleep(400);
+}
+
 killAll();
 c.kill();
 console.log(failures() ? `\n${failures()} FAILED` : "\nall green");

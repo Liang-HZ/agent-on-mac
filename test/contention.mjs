@@ -12,6 +12,7 @@ import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { check, failures, sleep, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 let skipped = 0;
 const skip = (why) => {
@@ -107,9 +108,7 @@ const panelOwners = () =>
     })
     .map((x) => x.h.pid);
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   // Accessory, NOT regular: an accessory app never becomes frontmost, so this suite

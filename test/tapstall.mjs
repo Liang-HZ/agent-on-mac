@@ -33,6 +33,7 @@ import {
   check, failures, sleep, ROOT,
   machineIdle, waitMachineIdle, humanIdleSeconds, postUserEvent,
 } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 let skipped = 0;
 const skip = (why) => {
@@ -65,9 +66,7 @@ const fixtureIsTopmost = () => {
   return /^aom-fixture /.test(firstForeign);
 };
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], {
   stdio: "ignore",
   env: { ...process.env, AOM_FIXTURE_REGULAR: "1" },
@@ -110,7 +109,7 @@ const call = (cmd, params = {}) =>
 /// empty read and proves nothing.
 async function fieldState() {
   for (let i = 0; i < 12; i++) {
-    const r = await call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
+    const r = await call("query", { pid: fixture.pid, filter: { roles: ["TextField"] } });
     const f = (r.data?.nodes || []).find((e) => e.name === "Fixture Field");
     if (f) return { value: f.value ?? "" };
     await sleep(400); // main may still be catching up from a stall
@@ -129,7 +128,7 @@ async function tapDiag() {
 async function focusField() {
   let ref = null;
   for (let i = 0; i < 12 && !ref; i++) {
-    const r = await call("query", { app: "aom-fixture", filter: { roles: ["TextField"] } });
+    const r = await call("query", { pid: fixture.pid, filter: { roles: ["TextField"] } });
     ref = (r.data?.nodes || []).find((e) => e.name === "Fixture Field")?.ref ?? null;
     if (!ref) await sleep(400);
   }
@@ -140,7 +139,17 @@ async function focusField() {
   return true;
 }
 
-const locked = await call("lock", { app: "aom-fixture", keyboard: true });
+/// 拦截**按设计只在被托管的应用位于前台时生效**。所以「tap 看见了却没吞」这件事，
+/// 在「那一刻前台已经不是它了」的情况下是**正确行为**，报成红是撒谎。
+/// `--expect-front` 只管投递那一刻，管不了投完到 tap 决定之间的几十毫秒——而这台机器上
+/// 实测撞到过一个每隔几秒自己跳上前台的第三方应用（用户从三天前就开着的 Chrome，
+/// `useridle` 2863 s，人根本不在），一段跑下来 fixture 反复丢前台。
+async function fixtureStillFront() {
+  const f = (await call("apps")).data?.apps?.find((a) => a.frontmost)?.name || "(none)";
+  return { ok: /fixture/i.test(f), front: f };
+}
+
+const locked = await call("lock", { pid: fixture.pid, keyboard: true });
 // The stall assertions need the fixture frontmost and the keyboard quiet: a key
 // posted while the person is typing lands in THEIR app, which is both a lie
 // about the block and a stray keystroke in their work. Same contract as the
@@ -155,15 +164,23 @@ if (!idleGate) {
 // Activation is asynchronous and can lose a race with whatever the person at the
 // keyboard is doing, so wait for it rather than assuming one sleep is enough.
 // Skipped entirely when the gate closed - those retries would fight them for it.
-let front = null;
-if (idleGate) {
-  for (let i = 0; i < 16; i++) {
-    await call("activate", { app: "aom-fixture" });
+/// 「反复要，直到拿到」。被托管的应用**不会自己留在前台**：闸门挡住它自抢，毫秒级
+/// 守卫在「agent 要的前台」那个标记过期之后把前台还给用户的应用。所以每一段需要前台
+/// 的用例开始之前都要重新要一次，而不是靠开头那一次撑到结尾——实测（2026-09-05 全量
+/// 第一遍）churn 那一段 `guard refused on every post`、long-stall 那一段
+/// `the fixture lost the front`，两段都是这么静默跳过的。
+async function ensureFront(tries = 16) {
+  let f = null;
+  for (let i = 0; i < tries; i++) {
+    await call("activate", { pid: fixture.pid });
     await sleep(400);
-    front = (await call("apps")).data?.apps?.find((a) => a.frontmost);
-    if (/fixture/i.test(front?.name || "")) break;
+    f = (await call("apps")).data?.apps?.find((a) => a.frontmost);
+    if (/fixture/i.test(f?.name || "")) return f;
   }
+  return f;
 }
+let front = null;
+if (idleGate) front = await ensureFront();
 // 锁建不起来是产品失败，不是环境条件；它以前和「拿不到前台」挤在同一条 skip 里，
 // 一个真红就这么变成了跳过。
 check("precondition: 键盘阻断锁建立成功", locked.ok === true, locked.error || "");
@@ -182,8 +199,13 @@ if (!ready) {
     const d1 = await tapDiag();
     const after = await fieldState();
     check("the field is readable after the stall (precondition)", after !== null);
+    const stillW = await fixtureStillFront();
     if (!wPosted) {
       skip("the block holds while the main thread is stalled - guard refused (front changed)");
+    } else if (!stillW.ok && (d1.swallowed - d0.swallowed) === 0) {
+      // 看见了没吞 + 前台已经不是 fixture = 拦截按设计让路，不是失守。
+      skip(`the block holds while the main thread is stalled — 这一段里 fixture 丢了前台`
+        + `（现在是 ${stillW.front}），拦截按设计不作用于别人的窗口`);
     } else
     // 「输入框里没有 W」本身证明不了阻断有效——键根本没送到也是这个结果。所以要
     // 求 tap 确实看见并吞掉了它。
@@ -200,6 +222,8 @@ if (!ready) {
   // small pieces of work several times a second, rather than one long freeze.
   // (This was written expecting it to reproduce a key leak on the old design. It
   // does not — see the header. It stays as an invariant, not as evidence.)
+  // 上一段（1200ms stall + 1700ms 等待）之后前台多半已经被还回去了：先重新要一次。
+  await ensureFront(8);
   if (await focusField()) {
     const dc0 = await tapDiag();
     const churn = (async () => {
@@ -219,8 +243,12 @@ if (!ready) {
     const dc1 = await tapDiag();
     const churned = await fieldState();
     check("the field is readable after sustained churn (precondition)", churned !== null);
+    const stillR = await fixtureStillFront();
     if (churnPosts === 0) {
       skip("the block survives sustained main-thread churn - guard refused on every post");
+    } else if (!stillR.ok && (dc1.swallowed - dc0.swallowed) === 0) {
+      skip(`the block survives sustained main-thread churn — 这一段里 fixture 丢了前台`
+        + `（现在是 ${stillR.front}），拦截按设计不作用于别人的窗口`);
     } else
     check(
       "the block survives sustained main-thread churn",
@@ -233,50 +261,57 @@ if (!ready) {
 
   // 2) REGRESSION: past the staleness deadline the block must release itself.
   // This is the assertion that fails on a pre-change build.
-  const stillFront = /fixture/i.test(
-    ((await call("apps")).data?.apps?.find((a) => a.frontmost)?.name) || ""
-  );
-  if (!stillFront) {
-    skip(
-      "long-stall assertion — the fixture lost the front, so a posted key would land " +
-        "in whatever the person switched to, not in the app under test"
-    );
-  } else if (await focusField()) {
-    const dl0 = await tapDiag();
-    await call("test_stall_main", { ms: 4500 });
-    await sleep(2800); // past the 2s freshness window, still inside the stall
-    // Check at the moment of posting, not before the stall: 4.5 seconds is plenty
-    // of time for a person to switch apps, and a key posted after that lands
-    // wherever they went — which would look exactly like the block holding on.
-    const aimed = fixtureIsTopmost();
-    // E must land IN THE FIXTURE after the helper releases the keyboard - the
-    // guard refuses rather than post into whatever the person switched to.
-    const ePosted = postUserEvent("key E", "aom-fixture");
-    await sleep(2500);
-    const dl1 = await tapDiag();
-    const after2 = await fieldState();
-    if (!aimed) {
-      skip(
-        "long-stall assertion - the fixture was not the topmost window when the key was " +
-          "posted, so where it landed says nothing about the block"
-      );
-    } else if (!ePosted) {
-      skip("long-stall assertion - guard refused (front changed at the moment of posting)");
-    } else {
-      check("the field is readable after the long stall (precondition)", after2 !== null);
-      // 被断言的性质是「我们没有吞」，直接来自 tap 的计数；键落进输入框是端到端佐证。
-      check(
-        "a wedged helper releases the keyboard instead of holding it",
-        dl1.swallowed === dl0.swallowed && after2 !== null && after2.value.includes("E"),
-        `tap 看见 +${dl1.saw - dl0.saw} 吞掉 +${dl1.swallowed - dl0.swallowed} · ${JSON.stringify(after2)}`
-      );
-    }
+  //
+  // **堵塞期间不再需要前台，也不再投真的 HID 事件。** 原来的验法是在堵塞中途投一发真按键、
+  // 看它落没落进 fixture 的输入框——而那需要 fixture 在**投递的那一刻**还在前台。堵着的正是
+  // 同一个 helper，`ensureFront()` 那条路走不通，`aom-hidkey --expect-front` 于是拒投，
+  // 三次实测都稳定跳过（`guard refused (front changed at the moment of posting)`）。
+  //
+  // 前台在这条断言里**只用来建立前置条件**：`publishBlockSnapshot` 只在被锁的应用就是
+  // 前台时才把 `blockedPid` 填进快照。填好之后，`shouldSuppressKey` 读的就只有那份快照
+  // （有没有 blockedPid、快照新不新鲜），**跟那一刻谁在前台无关**。而这条断言要验的正是
+  // 「快照过期之后自己松开」——发生在堵塞中途，那时前台早就被守卫还回去了。
+  //
+  // 所以改成问产品自己：`test_tap_decide` 构造一发 keyDown、走一遍**真正的 tap 回调**、
+  // 返回它会不会吞，不投递到任何地方。走回调本身而不是把判据抄一遍——抄一遍就成了两份
+  // 会走形的规则，而走形的那一半正好是「跑测说没事、产品在吞」。
+  const decide = async () => (await call("test_tap_decide", { key: 14 })).data || {};
+
+  await ensureFront(8);   // 前置条件：快照里要有 blockedPid
+  let dec0 = await decide();
+  for (let i = 0; i < 8 && dec0.swallowed !== true; i++) {
+    await ensureFront(4);
+    dec0 = await decide();
+  }
+  if (dec0.swallowed !== true) {
+    skip(`long-stall assertion — 前置条件没建起来（快照里没有 blockedPid：${JSON.stringify(dec0)}）`);
   } else {
-    skip("long-stall assertion — 读不到 fixture 的输入框（重试 12 次）");
+    check("前提：锁在、快照新鲜时，产品会吞掉这一发键",
+      dec0.swallowed === true && dec0.snapshotAgeMs < 2000, JSON.stringify(dec0));
+
+    await call("test_stall_main", { ms: 4500 });
+    await sleep(2800);  // 过了 2s 新鲜期，仍在堵塞中；此刻前台早已被守卫还回用户的应用
+    const dec1 = await decide();
+    check("a wedged helper releases the keyboard instead of holding it",
+      dec1.swallowed === false && dec1.snapshotAgeMs >= 2000,
+      JSON.stringify(dec1));
+
+    // 堵完之后必须自己恢复。原来那条断言到「松开」就结束了，于是「松开之后再也不阻断」
+    // 和「松开之后恢复」是同一个绿——而前者是把整层保护关掉。
+    await sleep(2600);
+    await ensureFront(8);
+    let dec2 = await decide();
+    for (let i = 0; i < 10 && dec2.swallowed !== true; i++) {
+      await sleep(300);
+      await ensureFront(2);
+      dec2 = await decide();
+    }
+    check("堵塞结束、主线程重新发布快照之后，阻断自己恢复",
+      dec2.swallowed === true && dec2.snapshotAgeMs < 2000, JSON.stringify(dec2));
   }
 }
 
-await call("unlock", { app: "aom-fixture" });
+await call("unlock", { pid: fixture.pid });
 helper.kill();
 fixture.kill();
 await sleep(400);

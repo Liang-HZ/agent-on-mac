@@ -156,6 +156,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   var textView = NSTextView()
   var scrollPos = NSTextField(labelWithString: "scroll: 0")
   var keyLog = NSTextField(labelWithString: "keys: none")
+  /// 见 keyDown 监视器里那段：只在 `AOM_FIXTURE_KEYSEQ=1` 时建出来。
+  var keySeqLabel: NSTextField? =
+    ProcessInfo.processInfo.environment["AOM_FIXTURE_KEYSEQ"] == "1"
+    ? NSTextField(labelWithString: "keyseq: 0") : nil
+  var keySeq = 0
   var docScroll: NSScrollView!
 
   func set(_ s: String) {
@@ -251,9 +256,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     actionsItem.submenu = actions
     NSApp.mainMenu = menubar
 
+    // `AOM_FIXTURE_FULLSCREEN=1`：让这扇窗口**能**进原生全屏（可缩放 + fullScreenPrimary）。
+    // 默认关着，因为别的套件对这扇窗口的样式和尺寸有断言。开着时舞台那一套才验得了
+    // 「全屏窗口搬走再搬回，还是全屏」——没有这个开关，AXFullScreen 答 settable:false，
+    // 那条断言只能跳过。
+    let fullScreenCapable = ProcessInfo.processInfo.environment["AOM_FIXTURE_FULLSCREEN"] == "1"
+    var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
+    if fullScreenCapable { style.insert(.resizable) }
     window = NSWindow(
       contentRect: originOverride ?? NSRect(x: 40, y: 60, width: destructiveMode ? 820 : 560, height: 640),
-      styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+      styleMask: style, backing: .buffered, defer: false)
+    if fullScreenCapable { window.collectionBehavior.insert(.fullScreenPrimary) }
     window.title = "AOM Fixture"
 
     let content = NSStackView()
@@ -385,6 +398,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
     if regularMode {
       keyLog.setAccessibilityIdentifier("fixture-keylog")
       content.addArrangedSubview(keyLog)
+      if let ks = keySeqLabel {
+        ks.setAccessibilityIdentifier("fixture-keyseq")
+        content.addArrangedSubview(ks)
+      }
     }
 
     let drag = DragRecorder()
@@ -418,6 +435,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         if e.modifierFlags.contains(.option) { mods += "alt+" }
         if e.modifierFlags.contains(.control) { mods += "ctrl+" }
         self.keyLog.stringValue = "keys: \(mods)\(e.keyCode)"
+        // 「同一个键连着来了几发」——只在 AOM_FIXTURE_KEYSEQ=1 时存在的一块额外标签。
+        //
+        // 为什么要它：`keys:` 只说**最后一个**键是什么。要在一个循环里反复问「这一发
+        // 到了没有」，字符串比对就分不开「这一发到了」和「上一发留下的还在那儿」——
+        // OPEN-FLAKES §1 的定向复现第一版正是这么把 5 次仪器失手读成产品失手的。
+        // 默认**不建**这块标签：它会给每个套件的 AX 树多加一个节点，而节点数是别处
+        // 断言的判据。
+        if self.keySeqLabel != nil {
+          self.keySeq += 1
+          self.keySeqLabel?.stringValue = "keyseq: \(self.keySeq)"
+        }
         return e
       }
     }

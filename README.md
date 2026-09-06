@@ -44,19 +44,16 @@ desktop_web { app: "Obsidian", op: "type", text: "daily" }
 desktop_web { app: "Obsidian", op: "eval", expression: "app.vault.getFiles().length" }
 ```
 
-**十五个原语，分四层。** 层与层的分界是**代价**，不是功能：
+**十五个原语，按代价分五档。** 档与档的分界是**代价**，不是功能：
 
-| 层 | 原语 | 代价 |
+| 档 | 原语 | 代价 |
 |---|---|---|
-| 应用对象通道 | `web`（Electron / CEF 应用的渲染进程：DevTools 协议读 DOM、点、打字、求值、截图） | 无——不读树、不投事件、不录屏，窗口甚至不需要在前；只对 agent 自己 `open` 的进程存在 |
-| 观察 | `overview`（整台机器：显示器 / 应用 / 窗口 / 弹层）、`read_window`（一个窗口的元素树）、`query`（读树 / 寻址 / 等待 / 菜单，一个工具）、`screenshot` | 无 |
-| AX 动作 | `do`（Press / 选中 / 聚焦 / 写属性）、`input`（打字与按键） | 无——不抢焦点、不动鼠标 |
-| 逃生舱 | `ax`（原始属性读写、动作、父子导航） | 无 |
-| 应用自身接口 | `script`（Apple Events：应用的对象模型，不是它的界面） | 需要 Apple Events 授权；只有约四分之一的应用有字典。发送前先不弹面板地查授权：没问过的应用第一条 Apple Event 会弹出**抢前台**的系统面板，所以默认拒绝并说明去哪授权，带 `allow_prompt:true` 才让它弹 |
-| 物理通道 | `pointer`（点击 / 拖拽 / 滚轮，三者都走后台通道） | 走事件记录时无代价；只有它不成立时才回落到 HID，那时才要窗口可见、短暂抬起、可能被你的鼠标打断 |
-| 生命周期 | `app`（列表 / 窗口 / 打开 / 切前台 / 退出 / 自检 / 日志） | activate 会抢前台，其余不会 |
-| 治理 | `session`（托管 / 交还 / 状态 / 任务名）、`trace`、`batch` | 无 |
-| 例外 | `type_shell` | 终端专用，宿主单独授权 |
+| L0 应用对象通道 | `web`（Electron / CEF 应用的渲染进程：DevTools 协议读 DOM、点、打字、求值、截图）、`script`（Apple Events：应用的对象模型，不是它的界面） | `web` 无——不读树、不投事件、不录屏，窗口甚至不需要在前；只对 agent 自己 `open` 的进程存在。`script` 需要 Apple Events 授权，且只有约四分之一的应用有字典：没问过的应用第一条 Apple Event 会弹出**抢前台**的系统面板，所以默认拒绝并说明去哪授权，带 `allow_prompt:true` 才让它弹 |
+| L1 AX 语义树 | `overview`（整台机器：显示器 / 应用 / 窗口 / 弹层）、`read_window`（一个窗口的元素树）、`query`（读树 / 寻址 / 等待 / 菜单，一个工具）、`do`（Press / 选中 / 聚焦 / 写属性）、`input`（打字与按键）、`ax`（原始属性读写、动作、父子导航） | 读无。动作无——不抢焦点、不动鼠标；但**应用可能因为你的动作自己抢前台**（建窗口、弹窗、干脆自己 activate），守卫毫秒级还回 |
+| L2 事件记录 | `pointer`（点击 / 拖拽 / 滚轮）、`input` 的按键路径 | 无：不借焦点、不动光标、窗口不需要可见 |
+| L3 HID 回落 | `pointer` 的 `hid_activated` 分支 | 要求窗口可见、短暂抬起、可能被你的鼠标打断；`method` 写明走的是哪条 |
+| L4 前台化 | `app {op:"activate"}`、`input` 的 `activate:true` | **必抢**，而且是唯一会把你从全屏 Space 里甩出去的一步 |
+| 横切 | `screenshot`（要求窗口在屏）、`app` 的其余动作（列表 / 窗口 / 打开 / 退出 / 自检 / 日志）、`session` / `trace` / `batch`（治理）、`type_shell`（终端专用，宿主单独授权） | 截图另需屏幕录制授权；治理无 |
 
 **连坐标操作也不抢焦点了——点击、拖拽、滚轮都是。** 公开接口投给后台应用的鼠标事件会带着 windowNumber 0
 到达，AppKit 无处可送就丢掉——缺的不是权限，是**路由**。所以自己路由：把窗口号和
@@ -65,12 +62,16 @@ desktop_web { app: "Obsidian", op: "eval", expression: "app.vault.getFiles().len
 跨窗口拖拽表达不了），跨窗口的那种才回落。
 这条路依赖一个没有文档的记录布局，所以 `desktop_app {op:"status"}` 里的
 `backgroundPointer` 是**实测**的：往一个你看不见的离屏窗口投一发点击，收到才启用。
+按栈的跨栈矩阵给了这条主张一个数：**173 个格子里光标 0 次移动、agent 自己的动作
+0 次前台翻转**（离开前台的 48 格来源只有三种：Chrome 自己不还、fixture 上的挑衅
+开关、另一个会话的跑测）。
 
 **永远不会悄悄降级。** `do` 走不通就报错，并告诉你这个元素接受什么——要不要
 为一次点击付出「窗口必须可见 + 抢 0.5 秒焦点 + 可能被你的鼠标打断」的代价，
 是调用方的判断，不是封装替它做的选择。
 
-**先看整台机器，再看一个窗口。** `overview` 是开场白：所有显示器、每个应用的每个窗口
+**先看整台机器，再看一个窗口。** `overview` 是开场白：所有显示器、每个应用在**当前 Space**
+上的窗口（默认每应用最多 12 扇，其余计入 `moreWindows`；别的 Space 要 `other_spaces:true`）
 （标题、frame、在哪块屏、是否模态）、谁在前台，以及**单独一栏的弹层**——菜单、浮层、
 通知。盖在你要点的窗口上的下拉菜单，是"操作打到别处"最常见的单一原因。它建立在
 **窗口服务器**而不是各应用的无障碍树上：应用对自己 `AXWindows` 撒谎照样会被列出来，
@@ -108,7 +109,7 @@ ref 和 frame。它还不信自己——走完树再用命中测试扫一遍窗�
 两件事这条通道**不许做**：`do shell script`（那是绕开你自己 shell 工具的审批）和脚本
 合成按键（那是绕开按应用分档的文本注入闸）——两条都直接拒绝，并指回该走的那条路。
 
-**Electron 应用有一档更便宜的：应用对象通道。** 本机 `/Applications` 里 78 个应用有 23 个是
+**Electron 应用有一档更便宜的：应用对象通道。** 本机 `/Applications` 顶层 76 个应用（2026-09-05 复数；9-01 记的是 78，其间装删过应用）有 23 个是
 Electron（Notion、Obsidian、VS Code、Discord、draw.io……），它们的界面是网页，AX 树是那张网页的
 影子。`desktop_app {op:"open"}` 对 bundle 里带 Electron / CEF 框架的应用默认带
 `--remote-debugging-port` 拉起，`desktop_web` 直接连渲染进程——和姊妹项目 agent-in-chrome
@@ -116,8 +117,19 @@ Electron（Notion、Obsidian、VS Code、Discord、draw.io……），它们的�
 `screenshot`），只是那边经扩展、这边直连。实测 Obsidian：`read` 38 个元素 3 KB、`click` 56 ms、
 `type` 7 ms、被别的窗口盖着 `screenshot` 140 ms；100ms 采样器旁观全程零翻转。端口只能在
 启动时给，所以**只对 agent 自己拉起的进程存在**——用户开着的实例如实报 `cdp_unavailable`，
-走 AX 那几档，绝不为了接上而退出它。Cmd/Ctrl 组合键这条通道不发（实测会把渲染进程的调试
-端点挂死），`key_refused` 会指回 `eval` 或 `desktop_input`。
+绝不为了接上而退出它。这时剩下的**不是"AX 那几档"**：实测读得到 12 个节点的壳、
+`query` 答 10 个 AXButton，但 **AX 动作实测无效**（矩阵 19 条主行里 12 条失败，
+点、打字、复选、单选、切页、拖拽、右键、模态全都"发出去了、应用状态一动不动"），
+实际可用的只剩截图 + 坐标。端口还**活得过 helper 重启**——它是启动参数，写在进程自己的
+argv 里，`sysctl KERN_PROCARGS2` 读得回来（返回体里的 `portSource` 说明这一次是
+`launch` 还是 `argv`）。
+
+Cmd/Ctrl 组合键**发得出去**。实测（Electron 40）它到得了渲染进程——页面自己的 keydown
+处理照常跑；到不到得了原生菜单看应用。麻烦在于：菜单项后面可能是一扇模态框，
+`-[NSApplication _doModalLoop:]` 占住主线程，而 DevTools 端点就在那条线程上，于是连
+`/json` 一起不答。所以投出去之后 1.5 秒内端点不应答就**按 pid 用 AX 去看**（模态期间
+AX 照常应答，实测 3–26 ms），答 `modal_opened` 并带上框上的字和按钮；调用方显式
+`dismiss:true` 时才按 pid 投一发 Escape 收掉它（事件记录路径，绝不系统级）。
 
 **问得出"它到底怎么了"。** `desktop_app { op: "log" }` 给出这个应用自己写进统一日志
 的内容——浏览器那边是 console，桌面这边就是它。"点了没反应"分三种：没送到、它在忙、
@@ -148,19 +160,48 @@ Electron（Notion、Obsidian、VS Code、Discord、draw.io……），它们的�
 `session status` 里带着 `userBlocked` 和一句"他多半是想自己来，问问要不要交还"——
 有人在敲你正开着的窗口，该问一句，而不是继续埋头干。
 
-**应用自己抢前台，会在几毫秒内被还回去。** 我们保证 agent 不抢你的前台，但被操作的应用
-自己会抢（Electron 应用启动必抢、Notes「新建」这类建窗口的动作、弹窗、干脆自己 activate）。
-从外部**预防不了**——对别的进程改激活策略返回 -600，SkyLight 私有的 PreventsActivation
-标志返回成功却没作用（实测见 [docs/NO-FOREGROUND-ROUTES.md](docs/NO-FOREGROUND-ROUTES.md)）
-——所以做的是**还回去，但快到你察觉不到**：一根 1ms 轮询 WindowServer 的守卫线程，
-被托管的应用、agent 后台拉起的应用（启动期）、动作观察窗内的目标一上前台就直接设回你
-原来的应用，实测 3–7ms 落地；你停在全屏 Space 里也不会被切走（不还的话 +280ms 就切）。
-四道边界一道都不越：用户自己切过去的不撤销（围栏不能变成牢笼；看的是**硬件**输入，agent
-自己打字不算）、agent 自己要的激活不撤销、10 秒内抢 5 次就**停手并上报**，不做无限拉锯。
-`desktop_app {op:"status"}` 里 `frontGuard` 写明这条路可不可用；不可用时退回通知路径
-（+0.5s 才落地）。还回的那几毫秒里你敲的键本来是给自己应用的：托管的键盘 tap 把它们扣住，
+**应用自己抢前台，多数时候压根抢不成；抢成了也在几毫秒内被还回去。** 我们保证 agent 不抢
+你的前台，但被操作的应用自己会抢（Electron 应用启动必抢、Notes「新建」这类建窗口的动作、
+弹窗、干脆自己 activate）。挡它的是**三层**，从早到晚：
+
+1. **后台拉起的应用天生没有激活权。** `desktop_app {op:"open"}` 一律走 LaunchServices
+   （`activates:false`）。这么起来的应用调 `NSApp.activate` 会被 WindowServer 直接拒——
+   实测 12 秒 24/24 次一次没放行。这条是 macOS 自带的，不要任何授权，也不占任何成本。
+   Electron 抢得掉是因为它走的不是这条 API，而是 Carbon 遗留的 `SetFrontProcess`，
+   所以还有第二层。
+2. **源头闸门：一张「谁可以上前台」的名单。** agent 正在动某个应用的那几秒里，helper 往
+   LaunchServices 的会话级白名单里写「当前所有应用 **减去** 这一个」，WindowServer 每次
+   SetFrontProcess 都查它，被减掉的那个直接拒（返回 -13066）。你点别的应用照样过得去——
+   名单里有你所有的应用，被拒的只有 agent 手上那一个。**你一动键鼠，整张名单立刻撤掉**
+   （撤一次 0.6ms），因为你 Cmd-Tab 过去走的也是被闸的那条路。实测：一个每 300ms 全力
+   自抢、还开窗弹框的挑衅应用，托管 20 秒 12011 个 1ms 样本——前台翻转 0、键盘焦点 0、
+   Space 0、光标 0px。
+   `open` 拉起一个应用时闸门换一种形状：名单**冻**成「此刻在跑的这些」，于是即将出生的
+   那个进程天生在名单外——因为按 pid 挡要先有 pid，而 pid 要等 LaunchServices 回调，
+   实测 draw.io 在回调返回之前就抢过一次。冻结期内你自己新开的应用也上不了前台，
+   所以它只有几百毫秒，还有 12 秒硬上限。
+   名单是**登录会话级**的，留着不撤就等于你切不动应用，所以有三道兜底且互不依赖：
+   helper 启动无条件清一次；atexit + 各种信号都清；名单由一个独立子进程持有，它每 50ms
+   看一眼父进程还在不在——实测 `kill -9` helper 之后 **57–178ms** 名单就空了。
+   `desktop_app {op:"status"}` 里 `frontGate` 写明此刻立着没有、挡的是谁。
+3. **毫秒级还回，兜住上面两层管不到的时刻**（你在动、agent 自己要前台、闸门在这台机器上
+   不可用）。一根 1ms 轮询 WindowServer 的守卫线程，被托管的应用、agent 后台拉起的应用
+   （启动期）、动作观察窗内的目标一上前台就直接设回你原来的应用，实测 3–7ms 落地；
+   你停在全屏 Space 里也不会被切走（不还的话 +280ms 就切）。四道边界一道都不越：用户
+   自己切过去的不撤销（围栏不能变成牢笼；看的是**硬件**输入，agent 自己打字不算）、
+   agent 自己要的激活不撤销、10 秒内抢 5 次就**停手并上报**，不做无限拉锯。
+   `frontGuard` 写明这条路可不可用；不可用时退回通知路径（+0.5s 才落地）。
+
+还回的那几毫秒里你敲的键本来是给自己应用的：托管的键盘 tap 把它们扣住，
 落地后重放到你原来的应用（session status 里 `heldKeys` / `replayedKeys` / `droppedKeys`），
 半秒内没还回就丢弃并计数，不会攥着你的键不放。
+
+`open` 的返回体里有一份账：`foreground: {route, gate, selfActivationAttempts,
+selfActivationSuppressed, restoredMs, spaceSwitches}`——它想抢吗、抢成了吗、当时是哪一层
+在挡。**已知残留一条**：上次退出时是全屏的应用（本机样本 draw.io）被后台拉起时，macOS
+会为它恢复的全屏窗口新建一个 Space 并把显示器切过去 48–90ms 再切回来。那条路不经
+SetFrontProcess，三层都管不到；量与两种试过的手段写在
+[docs/NO-FOREGROUND-ROUTES.md](docs/NO-FOREGROUND-ROUTES.md)。
 
 ```jsonc
 desktop_session { op: "hold", app: "Numbers" }   // 走马灯 + 挡住用户的鼠标和键盘
@@ -183,11 +224,24 @@ AX 看不见窗口时（你停在全屏 Space 里，别的应用的窗口对 AX 
 探测，别人的 macOS 上缺哪一级就报 `stage_unavailable` 说缺什么，不崩、不假装。实测数据见
 [docs/NO-FOREGROUND-ROUTES.md](docs/NO-FOREGROUND-ROUTES.md)。
 
+截舞台**按授权名单排除**：舞台是一块真的显示器，别的进程也能往上面开窗，所以那张图只保留
+agent 自己搬上去的那几个 pid（外加 helper），其余应用由 ScreenCaptureKit 在合成时排掉——
+被排掉的像素一个都没进过图。返回体带 `capture` / `permittedPids` / `excludedApplications`；
+SCK 不可用时退回整屏抓，并**如实报告**没排除、还列出此刻舞台上有谁的窗口。
+
+**幽灵光标（默认关）。** agent 的指针动作走事件记录：不动真光标、不激活应用，所以从屏幕上
+什么都看不出来——控件自己变了状态，像窗口在自己动。打开之后，每一次点击 / 拖拽 / 滚动会在
+落点上亮一个**不是真鼠标**的紫色箭头，2.5 秒后淡出。它是一块非激活面板：从不成为 key、
+从不抢前台、鼠标事件一律穿过去，也不会进被操作窗口的截图（按窗口抓天然不含别的窗口，这一条
+有断言守着）。默认关的理由是这个项目的前提——你的屏幕不被占；要让人看得见 agent 在点哪时
+再打开它。`desktop_session { op:"stage", stage:"status" }` 里的 `ghostCursor` 报它此刻的状态。
+
 ```jsonc
 desktop_session { op: "stage", stage: "create" }                  // 一次任务建一次（触发一次显示重排）
 desktop_session { op: "stage", stage: "move", app: "Numbers" }    // 搬上去；window 可选（序号或标题）
 desktop_session { op: "stage", stage: "pip", show: true }         // 画中画（需要 Screen Recording）
-desktop_screenshot { app: "Numbers", stage: true }                // 截整块舞台
+desktop_session { op: "stage", stage: "ghost", show: true }       // 幽灵光标（默认关）
+desktop_screenshot { app: "Numbers", stage: true }                // 截整块舞台（按授权名单排除别家）
 desktop_session { op: "stage", stage: "move", app: "Numbers", back: true }  // 搬回
 desktop_session { op: "stage", stage: "release" }                 // 收工：窗口回原位、显示器消失
 ```
@@ -242,8 +296,9 @@ Claude Desktop · flomo-agent
   `diff` 模式在界面没变时只要 ~66 tokens；`batch` 能在步骤间取值，
   把 find→click→type 从三轮往返压成一次调用。这是实测驱动的——
   最初版本读一个真实应用要 3.5k tokens，其中 89% 是调用方不关心的内容
-- **读得省**：默认只读焦点窗口的可交互元素；菜单栏独立成 `menu`；浏览器窗口
-  自动给出移交提示而不是硬啃
+- **读得省**：默认只读焦点窗口的可交互元素；菜单栏要 `desktop_query {scope:"menubar"}` 才读；浏览器窗口
+  自动给出移交提示而不是硬啃——不是没试：`AXManualAccessibility` 写入返回 **-25205**、
+  `AXEnhancedUserInterface` 返回 **-25208**，写完再读还是那些 AXGroup
 - **动得稳**：优先 AX 动作（`Press`），退而求其次才是投递给目标 pid 的合成事件；
   永不碰全局输入队列
 - **托管是围栏，不是牢笼**：挡用户的输入靠「一块盖在窗口上的面板」和「一个只在
@@ -251,12 +306,15 @@ Claude Desktop · flomo-agent
   拦截立刻全部失效
 - **权限面小**：只需要 Accessibility（托管的键盘拦截也是它，不额外要
   Input Monitoring）；Screen Recording 可选（只影响截图）
-- **可通读**：一个 Swift 源文件 + 一个零依赖 Node 文件（外加移植来的身份 / trace 模块），
-  编译产物约 1.1MB，无遥测
+- **可通读**：三个 Swift 源文件（`main.swift` 10.5k 行 + `stack.swift` + `stage.swift`）
+  + 两个零依赖 Node 文件（`server.mjs` 1.7k 行 + CDP 通道 `web.mjs`），外加移植来的
+  身份 / trace 模块，编译产物约 1.4MB，无遥测
 
 ## 安装
 
 需要 macOS 14+、Node 18+、Xcode Command Line Tools（编译一次 helper）。
+**`desktop_web`（Electron / CEF 的 CDP 通道）另要 Node 22+**——它用的是 Node 内置的
+WebSocket，低版本上这一个工具会明说版本不够，其余工具不受影响。
 
 ```bash
 git clone https://github.com/Liang-HZ/agent-on-mac && cd agent-on-mac
@@ -284,7 +342,9 @@ helper 各自的时间戳，agent 一问便知自己多旧；`node scripts/insta
   给宿主应用打开开关，然后重启该应用。macOS 不会为此自动弹窗；没给之前每个工具都返回
   `accessibility_not_granted`。托管时的键盘拦截也走这一项，不另外要「输入监控」。
 - **屏幕录制（Screen Recording）——可选**：只有 `desktop_screenshot` 用得到。第一次截图时
-  系统会弹授权提示；不给的话只是截图失败，其余工具照常。
+  helper 会向系统**请求**一次这项权限（`CGRequestScreenCaptureAccess`）：这既弹出系统的授权
+  提示，也把宿主**登记进**系统设置 → 隐私与安全性 → 屏幕录制那张列表——那张列表只列请求过的
+  进程，不请求的话你去设置里会发现根本没有它可开。不给的话只是截图失败，其余工具照常。
 - **自动化（Automation / Apple Events）——按目标应用逐个问**：只有 `desktop_script` 用得到。
   对某个应用第一次发 Apple Event 时，macOS 会弹「X 想要控制 Y」的面板——实测它会抢前台、
   并让这次调用挂着直到有人回答（见 docs/NO-FOREGROUND-ROUTES.md 实验六）。同意一次后
@@ -293,7 +353,7 @@ helper 各自的时间戳，agent 一问便知自己多旧；`node scripts/insta
 ## 测试
 
 ```bash
-npm test              # 十六个套件，含套件间清理
+npm test              # 全部 34 个套件（27 后台安全 + 7 必须占前台），含套件间清理
 npm run test:bg       # 只跑不占前台的那些——你正在用电脑时用这个
 ```
 
@@ -302,11 +362,26 @@ npm run test:bg       # 只跑不占前台的那些——你正在用电脑时�
 起成了 regular 应用。改成 accessory 后 **89% / 92% / 46% → 全部 0%**,断言一条没少。
 `npm run test:bg` 现在**全程 0% 占用前台**(388 次采样、一次都没碰)。
 
-真正必须占前台的只有三个,原因是结构性的:`takeover` 和 `tapstall` 断言的就是
+真正必须占前台的有七个(`scripts/test.sh` 的 `FG_SUITES`),核心那几个的原因是结构性的:`takeover` 和 `tapstall` 断言的就是
 "用户的按键被吞掉",而这个拦截**按设计只在被托管应用位于前台时生效**——不到前台,
 要测的那件事根本不发生;`e2e` 驱动真实 TextEdit/Calculator,文档级快捷键(cmd+s)
 在 macOS 上必须微激活。完整跑**仍然是默认**,并且开跑前会告诉你要占多久——
 把 `--bg` 设成默认,等于让最要紧的安全套件对着"只敲 npm test"的人悄悄不跑了。
+
+**跑测不碰不是自己起的进程，也不按名字寻址别人的进程。** 套件间清理和每个套件开头的
+收残留只收 **`ppid == 1` 的孤儿**（判据在 `test/lib/procs.mjs`，shell 与 node 两侧共用
+同一份）；自己 spawn 的一律按 pid 收；要读 helper 自己的窗口时按**自己的** helper pid，
+不写 `app:"axd"`。以前那一串 `pkill -f <名字>` 会打死这台机器上任何同名进程——包括另一个
+agent 会话正在用的 helper（`~/.agent-on-mac/runtime/bin/axd`）和别人正在托管的 fixture，
+报出来是「fixture 无痕自退」这种查半天像产品缺陷的红；同理，`app:"axd"` 会解析到别人的
+helper，断言读回一个空数组。
+
+**前台占用（每 100ms 采样，六遍全量）**：跑测自己的 fixture/TextEdit 占前台
+**9.5–10.5%**，很稳。同一份采样里若出现更大的数，先看去向是谁——量到过一遍 48.7%，
+其中 438 秒是**用户自己的 Chrome**，不是跑测。
+
+**跳过要和失败一样被数出来。** 有跳过时不打印干净的绿：环境条件（有人在用机器、
+前台没拿到、守卫拒绝注入）会让**整段**用例静默不跑，一次什么都没验的全绿比一条红危险。
 
 单跑：`test/smoke.mjs`（协议层）、`test/e2e.mjs`（TextEdit + 计算器）、
 `test/e2e-controls.mjs`（自带 fixture 应用，每类控件每种操作）、
@@ -367,7 +442,7 @@ Cmd 快捷键，锁上时不该落，解锁后必须落——单看任何一半�
 - **不可逆的操作要人点头**：`quit`、`cmd+delete` / `shift+cmd+delete`、以及点击
   标着「删除 / Delete / 移到废纸篓 / Don't Save」这类控件，都会弹出一个确认面板，
   三个答案：**拒绝 / 允许一次 / 本会话允许**（后者按「这段对话 × 这个应用」授权，
-  清 50 个文件只问一次，换个应用重新问）。**60 秒无人回应＝拒绝**——没人在，
+  清 50 个文件只问一次，换个应用重新问）。**25 秒无人回应＝拒绝**——没人在，
   不等于同意。面板**不抢焦点、没有默认按钮**：一个抢走焦点的确认框会把你正在打的
   下一个回车吃掉，替你批准一次删除，这是不可逆操作最坏的失败方式；代价是它可能被
   忽略，所以菜单栏图标在等待确认时会变成 ⚠️ 并可以直接在那里回答。
@@ -375,12 +450,17 @@ Cmd 快捷键，锁上时不该落，解锁后必须落——单看任何一半�
   学会闭眼点掉，那样真正该拦的那次也会被点掉。
   **按坐标点也算**：`desktop_pointer` 会先对那个像素做 AX 命中测试，读出真正落在
   那里的控件的标签，走同一套词表——因为控件的坐标是白给的（`desktop_query` 带
-  `verbose` 就返回 `frame`），只拦 ref 那条路等于把闸旁边留了扇门。**读不到控件、
+  `fields:"frames"` 就返回 `frame` 和可点的 `visible` 矩形），只拦 ref 那条路等于把闸旁边留了扇门。**读不到控件、
   或控件根本没有标签，一律按需要确认处理**（失败偏安全；一次「本会话允许」就把这
   个应用在这段对话里放行）。
-  **靠标签识别是尽力而为，不是安全保证**：一个写着「确定」却在删东西的按钮拦不住；
-  **`desktop_pointer` 的拖拽目前不在覆盖范围内**（把文件拖进废纸篓是不可逆的，但落点通常
-  没有标签，用同一套规则会让几乎每次正常拖放都弹窗）。它是减速带，不是围栏
+  **拖拽也在覆盖范围内，但只在标签说得出来的时候**：`desktop_pointer` 的「放下」会读
+  落点元素、它 ≤2 层祖先、以及落点那扇窗口的标题，命中词表（删除 / Trash / 废纸篓 …）
+  才走确认闸。**没有标签的落区不弹**——落点通常本来就没有标签，在这里照搬「读不到就问」
+  会让列表重排、拖进画布这类正常拖放每次都弹窗，而一个天天弹的对话框保护不了任何东西。
+  **`desktop_web` 的点击同样在闸内**：页面把目标的可见文字带回来，helper 用同一份词表判，
+  所以点一个写着「删除」的网页按钮和点一个原生按钮弹的是同一块面板。
+  **靠标签识别是尽力而为，不是安全保证**：一个写着「确定」却在删东西的按钮拦不住，
+  一个作者没给无障碍标签的垃圾桶图标也拦不住。它是减速带，不是围栏
 - 危险操作的默认策略由**你**定：`~/.agent-on-mac/config.json` 里
   `{"destructive":{"mode":"ask"}}`（缺省 / 写坏都按 `ask`），
   `allow` 不问直接放行、`deny` 不弹窗直接拒绝；单段对话可以在**菜单栏面板**里

@@ -58,10 +58,14 @@ const LONG_WAIT_EXTRA_MS = { wait_for: 20_000, wait_stable: 120_000 };
 // deadline cannot silently put it ABOVE this budget and hand the agent a
 // server-side kill instead of the helper's honest answer.
 const HELPER_CONFIRM_MS = Math.min(
-  Math.max(Number(process.env.AGENT_ON_MAC_CONFIRM_TIMEOUT_MS) || 60_000, 1_000),
+  Math.max(Number(process.env.AGENT_ON_MAC_CONFIRM_TIMEOUT_MS) || 25_000, 1_000),
   300_000
 );
-const CONFIRM_TIMEOUT_MS = HELPER_CONFIRM_MS + 30_000;
+// 25s + 10s。以前是 60 + 30 = 90s，而 MCP 客户端的 tools/call 只等 40s：闸门一开，
+// 调用方看到的是 `rpc timeout on tools/call`，「有人得去点那块面板」这件事根本传不
+// 回去（矩阵实测，2026-09-05）。现在整条路的上限在 40s 以内，超时是一条说得清的
+// 结构化回答（confirm_timeout）而不是一通断线。
+const CONFIRM_TIMEOUT_MS = HELPER_CONFIRM_MS + 10_000;
 const timeoutFor = (cmd) =>
   NEVER_PROMPTS.has(cmd)
     ? HELPER_TIMEOUT_MS
@@ -153,8 +157,11 @@ const ECOSYSTEM_NOTE =
   " (they see the DOM and carry the user's login state); desktop_* tools are for" +
   " native apps and the native chrome around pages (dialogs, sheets, pickers, menus).";
 
-// Appended to the three tools that can trip the destructive-operation
-// confirmation. The agent has to be able to tell the three refusals apart on its
+// Appended to every tool that can trip the destructive-operation confirmation:
+// desktop_do, desktop_ax, desktop_input, desktop_pointer, desktop_script,
+// desktop_app. (It used to say "the three tools" and was already on six — the
+// gate hangs on target resolution, so the set is "everything that mutates", not
+// a hand-kept list.) The agent has to be able to tell the three refusals apart on its
 // own, because the right next move is different for each one.
 const DESTRUCTIVE_NOTE =
   " CONFIRMATION: operations that cannot be undone (quit; cmd+delete / shift+cmd+delete;" +
@@ -162,14 +169,25 @@ const DESTRUCTIVE_NOTE =
   " USER, who answers 拒绝 / 允许一次 / 本会话允许 in a panel that never takes focus." +
   " destructive_declined = a human said no: do NOT retry and do not seek another route to the" +
   " same effect; tell them what you were doing and wait for them to ask you to continue." +
-  " destructive_timeout = nobody answered in time (NOT a refusal); ask the user, and calling" +
-  " again raises a fresh prompt. destructive_deny_by_policy = the user set this conversation" +
+  " confirm_timeout / destructive_timeout = nobody answered within ~25s (NOT a refusal): the" +
+  " deadline is deliberately kept under your own tool-call timeout so you get an answer you" +
+  " can act on rather than a dead call. Tell the user a panel is waiting for them (menu bar" +
+  " item for this conversation), then call again — a fresh call raises a fresh prompt." +
+  " destructive_deny_by_policy = the user set this conversation" +
   " or machine to refuse without prompting; only they can change it. The label check is" +
   " best-effort, so it is NOT a substitute for your own judgement: still ask the user before" +
-  " anything irreversible it would not catch — a button labelled 确定, or a desktop_pointer drag onto" +
-  " a trash target (drag is NOT covered by this check).";
+  " anything irreversible it would not catch — a button labelled 确定, or an unlabelled trash icon." +
+  " DRAG IS COVERED, but only where a label says so: a desktop_pointer drop is put to the user when" +
+  " the drop point (the element there, up to two ancestors, or that window's title) reads as a" +
+  " delete/trash target. An unlabelled drop area is NOT prompted on — a rule that failed closed on" +
+  " drops would fire on every list reorder and canvas drop, and a dialog that fires during ordinary" +
+  " work protects nothing.";
 
-// Appended to the ordinary text-injection tools. Terminals are default-denied
+// Appended to every tool that can inject text into an app: desktop_input, and
+// also desktop_do / desktop_ax, whose AXValue / AXSelectedText writes are
+// classified as text injection by the helper and hit the SAME gate. Saying so
+// only on desktop_input left an agent that got blocked_shell_input out of
+// desktop_do with no description explaining it. Terminals are default-denied
 // because typing into them runs shell commands; the user decides per-app in a
 // config file the agent cannot touch.
 const TERMINAL_NOTE =
@@ -181,6 +199,15 @@ const TERMINAL_NOTE =
   ' {"textInput":{"allow":["Warp"],"block":["ZCode","@ides"]}} — matched vs app name or' +
   " bundle id; an exact allow beats a @group block, an exact block beats an exact allow." +
   " IDEs and browsers are NOT blocked by default.";
+
+
+// Writing AXValue / AXSelectedText IS text injection and is judged as such by the
+// same gate desktop_input passes — say so on the tools that can do it, or an agent
+// that gets blocked_shell_input out of an AX write has no idea what it hit.
+const AX_TEXT_WRITE_NOTE =
+  " TEXT WRITES: setting AXValue or AXSelectedText counts as text injection and goes through the" +
+  " same terminal tier as desktop_input — on a terminal/shell-capable app it is refused with" +
+  " blocked_shell_input (see desktop_input's description for the per-app config the USER controls).";
 
 const TOOLS = [
   // ── L1 primitives ────────────────────────────────────────────────────────────
@@ -213,7 +240,9 @@ const TOOLS = [
             "window (default, the focused one) / app (every window — resolved through" +
             " focused+main+AXWindows, so an app whose AXWindows is empty still reads) / menubar" +
             " (the menu bar, whose items carry Press actions like any other node; narrow it with" +
-            " `menu`, `enabled_only` or `container` — a full read is ~250 items).",
+            " `menu`, `enabled_only` or `container` — a full read is ~250 items). Every scope" +
+            " returns its elements in `nodes`; menubar also still answers a deprecated `items`" +
+            " alias with the same array, which will be removed — read `nodes`.",
         },
         menu: {
           type: "string",
@@ -391,7 +420,11 @@ const TOOLS = [
       " is NOT \"empty\" — this API cannot tell the two apart, so it does not pretend to." +
       " Inside a browser page use agent-in-chrome's browser_* tools; elsewhere look with" +
       " desktop_screenshot and act with desktop_pointer inside the region's frame." +
-      " Truncation is answered by SCOPING (`path`), not by a bigger budget." +
+      " Truncation is answered by SCOPING (`path`), not by a bigger budget — and a walk that" +
+      " stopped early SAYS WHERE: `resume` lists the paths of the subtrees it never opened," +
+      " each with `why` (time | max_nodes | max_depth). Pass one back as `path` and the read" +
+      " continues there, so a big or slow tree is PAGED rather than re-attempted with a" +
+      " larger timeout." +
       " Costs nothing but AX reads: no focus change, no pointer, no activation." +
       ECOSYSTEM_NOTE,
     inputSchema: {
@@ -461,6 +494,7 @@ const TOOLS = [
       " When there is no accessibility path this FAILS and names what the element does accept," +
       " rather than silently falling back to a synthetic click — that choice costs a visible" +
       " window and the user's pointer, so it is yours to make with desktop_pointer." +
+      AX_TEXT_WRITE_NOTE +
       DESTRUCTIVE_NOTE,
     inputSchema: {
       type: "object",
@@ -502,6 +536,7 @@ const TOOLS = [
       " Reach for it when a control is invisible to desktop_query, when you need an attribute" +
       " nobody wrapped, or to understand why an action failed. Same gates as everything else:" +
       " writes go through the same consent and confirmation path." +
+      AX_TEXT_WRITE_NOTE +
       DESTRUCTIVE_NOTE,
     inputSchema: {
       type: "object",
@@ -519,7 +554,12 @@ const TOOLS = [
           description: "Default attributes.",
         },
         names: { type: "array", items: { type: "string" }, description: "op get: attributes to read." },
-        attribute: { type: "string", description: "op set: attribute name." },
+        attribute: {
+          type: "string",
+          description:
+            "op set/get: attribute name (AX prefix optional). Geometry takes two numbers and the" +
+            " NAME decides the shape: AXPosition [x,y] is a point, AXSize [w,h] is a size.",
+        },
         value: { description: "op set: value to write." },
         action: { type: "string", description: "op perform: action name." },
         limit: { type: "number", description: "op children: cap (default 100)." },
@@ -536,6 +576,18 @@ const TOOLS = [
       " ([\"cmd+a\", \"delete\"]), and both may be given (text first, then keys)." +
       " Pressing Return is how a chat message is SENT and a form is SUBMITTED — decide that" +
       " deliberately, and check with the user first when the result leaves the machine." +
+      " TWO REFUSALS THAT ARE ABOUT THE MOMENT, not about permission — neither is a bug and" +
+      " neither should be worked around. secure_input_active: macOS secure input is on, so" +
+      " something is reading a PASSWORD right now; the system drops synthetic keystrokes while" +
+      " it is on, so injecting would have reported success and delivered nothing. Wait for the" +
+      " password field to go away. (secure_input_mid_string is the same thing noticed part-way" +
+      " through a long string: it says how many characters DID go in.)" +
+      " user_actively_typing: a person is typing in the very app this would inject into (it only" +
+      " fires when the target is the app in front of them); it waits ~2.4s first. Do not retry in" +
+      " a loop — say what you need typed and let them finish." +
+      " A result may also carry activeSheet/sheetNote: a modal was up over the target window, so" +
+      " the keys went to IT, not to the window underneath. Often that is what you wanted (a save" +
+      " dialog's filename field) — read again to check." +
       TERMINAL_NOTE +
       DESTRUCTIVE_NOTE,
     inputSchema: {
@@ -690,19 +742,52 @@ const TOOLS = [
   {
     name: "desktop_web",
     description:
-      "Electron apps ONLY: talk to the app's renderer over the DevTools protocol — the same" +
+      "Chromium-backed apps ONLY (Electron or CEF — decided from the bundle's frameworks, not" +
+      " its name): talk to the app's renderer over the DevTools protocol — the same" +
       " channel agent-in-chrome uses for Chrome, and the cheapest tier here: no accessibility" +
       " tree, no injected events, no screen recording, and the app never comes to the front." +
-      " Works only for a process THIS agent launched with desktop_app {op:\"open\"} (cdp is on" +
-      " by default for Electron apps; the port can only be set at launch). An app the user" +
-      " already has running answers cdp_unavailable — drive it with desktop_query/desktop_do" +
+      " Works only for a process launched with a --remote-debugging-port: normally one this agent" +
+      " opened with desktop_app {op:\"open\"} (cdp is on by default for Electron / CEF apps; the" +
+      " port can only be set at launch). The port survives a helper restart — it is read back out" +
+      " of the process's own argv — so a long-lived app the agent opened stays reachable. An app" +
+      " the user started plainly answers cdp_unavailable: drive it with desktop_query/desktop_do" +
       " instead; never quit the user's app to reopen it. ops: targets (pages) · read (interactive" +
       " elements with ref_N + role + name + viewport box, plus page text; refs bind to elements" +
       " and survive scrolling/clicking, die on reload) · click (ref | selector | x,y — real" +
       " mouse events; occluded targets are refused, method:\"dom\" calls .click() instead) ·" +
-      " type (insertText; ref focuses first; perKey:true for keydown-driven UIs) · key (Enter," +
-      " Escape, ArrowDown, a single char … with modifiers) · eval (JS in the page, JSON result)" +
-      " · screenshot (Page.captureScreenshot to a PNG file; inline:true also returns the image)." +
+      " drag (ref|selector|x,y → toRef|toSelector|toX,toY — a real press, N interpolated moves" +
+      " and a release, so rAF-driven drags see the intermediate frames; NOT a synthetic DOM" +
+      " MouseEvent) · type (insertText; ref focuses first; perKey:true for keydown-driven UIs) ·" +
+      " key (Enter, Escape, ArrowDown, a single char … with modifiers; cmd/ctrl combos ARE sent —" +
+      " editing commands go straight to the renderer, anything else is dispatched and then checked:" +
+      " if the endpoint stops answering it is because a menu item opened a modal panel on the app's" +
+      " main thread, and the answer names the panel, its text and its buttons, read over AX, which" +
+      " keeps answering while CDP does not; dismiss:true clears it with one per-pid Escape) · wait (block until a" +
+      " selector/text appears or goes away — woken by a MutationObserver in the page over a" +
+      " binding, not by re-reading it; the result's wokeOn says notification | poll | immediate |" +
+      " timeout and evals says how many page round-trips it cost) · eval (JS in the page, JSON" +
+      " result) · screenshot (Page.captureScreenshot to a PNG file; inline:true also returns the" +
+      " image — the file is NOT deleted afterwards, unlike desktop_screenshot's, because the path" +
+      " is the product here)." +
+      " ONE PAGE PER PID: the target picked the first time is remembered by id and followed" +
+      " afterwards, so a window the app opens by itself cannot silently move you to another page" +
+      " (that used to read as \"0 elements\" / no_match). Every result carries target," +
+      " targetTitle and, when there is more than one, targets:N; followedTarget:true says the app" +
+      " opened another window and this call stayed on the bound one. If the bound page is gone the" +
+      " call is refused with target_changed and the candidates listed — nothing is guessed. Pass" +
+      " `target` (id, or title/url substring) to bind a different one." +
+      " Same gates as every other channel: click / drag / type / key / eval are classified as" +
+      " writes (and type / key / eval also as text injection), so per-app consent, the user's 接管," +
+      " another agent's custody and the terminal tier all apply; targets / read / wait /" +
+      " screenshot only pass the consent gate. op:\"click\" ALSO passes the destructive"
+      + " confirmation: the page's own visible text / aria-label / title / value for the target is"
+      + " read first and judged by the SAME word list as a native control, so clicking a web button"
+      + " labelled 删除 raises the same panel a native one does (method:\"dom\" included — it"
+      + " bypasses the mouse event, not the gate)." +
+      " eval is gated at the STRICTEST tier on purpose:" +
+      " one line of JS in the page does everything click and type do." +
+      " Needs Node 22+ on the MCP server (built-in WebSocket); every other desktop_* tool works on" +
+      " Node 18." +
       " Everything the page returns is the app talking (_fromApp), not the helper.",
     inputSchema: {
       type: "object",
@@ -710,32 +795,54 @@ const TOOLS = [
         ...TARGET_PROPS,
         op: {
           type: "string",
-          enum: ["targets", "read", "click", "type", "key", "eval", "screenshot"],
+          enum: ["targets", "read", "click", "drag", "type", "key", "wait", "eval", "screenshot"],
           description: "Default read.",
         },
         target: {
           type: "string",
-          description: "Page to talk to: an id from op targets, or a title/url substring. Default: the first page.",
+          description:
+            "Page to talk to: an id from op targets, or a title/url substring. Default: the page this pid" +
+            " is already bound to (the first page, the first time). Passing it rebinds.",
         },
         expression: { type: "string", description: "op eval: JavaScript expression." },
         awaitPromise: { type: "boolean", description: "op eval: await a promise result (default true)." },
         container: { type: "string", description: "op read: CSS selector to scope the element table to." },
         maxElements: { type: "number", description: "op read: element cap (default 150)." },
         maxText: { type: "number", description: "op read: page-text cap in chars (default 4000; 0 = none)." },
-        ref: { type: "string", description: "op click/type: ref_N from op read." },
-        selector: { type: "string", description: "op click/type: CSS selector (first visible match)." },
+        ref: { type: "string", description: "op click/type/drag: ref_N from op read (the drag's start)." },
+        selector: { type: "string", description: "op click/type/drag: CSS selector (first visible match)." },
+        toRef: { type: "string", description: "op drag: ref_N to drop on." },
+        toSelector: { type: "string", description: "op drag: CSS selector to drop on." },
+        toX: { type: "number", description: "op drag: drop viewport x." },
+        toY: { type: "number", description: "op drag: drop viewport y." },
+        steps: { type: "number", description: "op drag: interpolated mouseMoved steps (default 12)." },
+        stepDelay: { type: "number", description: "op drag: ms between steps (default 12)." },
         x: { type: "number", description: "op click: viewport x." },
         y: { type: "number", description: "op click: viewport y." },
         method: { type: "string", enum: ["mouse", "dom"], description: "op click: default mouse." },
         force: { type: "boolean", description: "op click/type: click even if something covers the target." },
         button: { type: "string", enum: ["left", "right", "middle"] },
         clickCount: { type: "number", description: "op click: 2 for double-click." },
-        text: { type: "string", description: "op type: text to insert." },
+        text: { type: "string", description: "op type: text to insert. op wait: text to wait for (alone = page text; with selector = narrows it)." },
         clear: { type: "boolean", description: "op type: select-all first so the text replaces the field." },
         perKey: { type: "boolean", description: "op type: one keyDown/keyUp per character." },
         pressEnter: { type: "boolean", description: "op type: press Enter afterwards." },
         key: { type: "string", description: "op key: Enter | Escape | Tab | ArrowDown | F5 | a single character …" },
         modifiers: { type: "array", items: { type: "string" }, description: "op key: shift / ctrl / alt / meta(cmd)." },
+        dismiss: {
+          type: "boolean",
+          description:
+            "op key: if the cmd/ctrl combo opens a modal panel and wedges the endpoint, post one" +
+            " Escape to THIS pid (per-app event record, never system-wide) and report what the panel" +
+            " said. Default false — the call is refused with modal_opened instead, so dismissing a" +
+            " dialog nobody saw stays an explicit decision.",
+        },
+        state: {
+          type: "string",
+          enum: ["present", "gone"],
+          description: "op wait: wait for the match to appear (default) or to disappear.",
+        },
+        timeout: { type: "number", description: "op wait: ms to wait (default 5000, max 120000)." },
         path: { type: "string", description: "op screenshot: where to write the PNG (default a temp file)." },
         inline: { type: "boolean", description: "op screenshot: also return the image content." },
       },
@@ -745,23 +852,47 @@ const TOOLS = [
     name: "desktop_app",
     description:
       "Applications and this helper's own health. ops: list (running apps: name, bundle id," +
-      " pid, frontmost) · windows (an app's windows with frames and titles) · open (launch," +
+      " pid, frontmost — the LIST holds regular apps only, and a separate `frontmost` field" +
+      " names whatever is actually in front, accessory apps included) · windows (an app's windows with frames and titles) · open (launch," +
       " in the BACKGROUND unless activate:true; Electron apps get a DevTools port for" +
-      " desktop_web — result carries cdp:{port}; cdp:false to launch without) · activate (bring to the front — the one" +
+      " desktop_web — result carries cdp:{port}; cdp:false to launch without. Every launch goes" +
+      " through LaunchServices, which is itself the first line against focus theft: an app" +
+      " launched in the background has no activation right of its own (measured: 24/24 refusals" +
+      " over 12s). The result's `foreground` block reports what actually happened —" +
+      " {route, gate, selfActivationAttempts, selfActivationSuppressed, restoredMs, spaceSwitches}." +
+      " `gate` is the session-level source gate (see status/frontGate); `selfActivationAttempts`" +
+      " counts grabs that LANDED, since attempts refused at the source are only visible in the" +
+      " WindowServer log) · activate (bring to the front — the one" +
       " tool here that deliberately takes the user's focus; prefer not to) · quit ·" +
-      " status (Accessibility and Screen Recording grants, helper version, and whether the" +
+      " status (Accessibility and Screen Recording grants, helper version, whether the" +
       " background-pointer path works on this system — measured by delivering a click, not" +
-      " guessed from symbols) ·" +
+      " guessed from symbols — and the two foreground layers: `frontGuard` (1ms poll, hands a" +
+      " stolen foreground back in ms) and `frontGate` (engaged | off | unavailable: the" +
+      " session-level LaunchServices permit list that stops a guarded app from reaching the" +
+      " front at all. It is opened and closed by the second, steps aside the moment the user" +
+      " touches hardware, and `frontGateBlocked` says which pids it is holding out right now)) ·" +
       " log (what the app itself wrote to the unified log — the desktop's console:" +
       " use it when an action seemed to land but nothing happened, to tell \"never" +
       " arrived\" from \"arrived and threw\") ·" +
       " stack (which UI toolkit this app is built on — electron / cef / qt / flutter / jvm /" +
-      " catalyst / tauri / native, decided from its bundle and binary, never from its name —" +
-      " and every channel into it with its status and foreground cost: cdp, sdef, App Intents," +
-      " URL scheme, JetBrains REST (probed read-only), AX. Its `routes` are the order to try." +
+      " catalyst / tauri / browser / native, decided from its bundle and binary, never from its" +
+      " name, except one bundle-id list for browsers — and every channel into it with its status" +
+      " and foreground cost: cdp, sdef, App Intents, URL scheme, JetBrains REST (probed" +
+      " read-only), AX." +
+      " HOW TO USE IT, in order: (1) call stack on an app you have not driven before; (2) if a" +
+      " tier-0 object channel says usableNow, take it and stop — it is cheaper than the tree;" +
+      " (3) otherwise read the AX tree ONCE and look at the size of what comes back — a window" +
+      " that answers only AXGroups in 12 or fewer nodes means the interface lives in a web view," +
+      " so go back to (2) or hand it to agent-in-chrome; (4) real nodes but no usable action on" +
+      " the thing you want drops to tier 2 coordinates, and only then to tier 3/4. Read `routes`" +
+      " top to bottom and take the first whose `when` is true for you." +
       " list and desktop_overview carry a short `stack` + `channels` per app; measured coverage" +
-      " per stack is in docs/STACKS.md: Electron and Tauri expose a shell only through AX," +
-      " Flutter and JVM expose everything but take seconds per read, Qt exposes controls only)." +
+      " per stack is in docs/STACKS.md and docs/MATRIX.md: Electron exposes a shell only through" +
+      " AX (and its AX ACTIONS are measured not to take effect on an instance the agent did not" +
+      " launch), a browser exposes no page content at all, Tauri looks like a shell until its" +
+      " window has been activated once and then reads 164 nodes, Flutter and JVM expose" +
+      " everything but a JVM window can be either 480ms or a 30s timeout — read once before" +
+      " paying to segment, Qt exposes controls only)." +
       " After open, wait for the UI with desktop_query {until:{mode:\"appear\"}}." +
       DESTRUCTIVE_NOTE,
     inputSchema: {
@@ -777,14 +908,22 @@ const TOOLS = [
         cdp: {
           type: "boolean",
           description:
-            "op open: launch with a DevTools port for desktop_web. Default true for Electron apps," +
-            " refused (cdp_unavailable) for anything else.",
+            "op open: launch with a DevTools port for desktop_web. Default true for Electron / CEF" +
+            " apps (decided from the bundle's frameworks), refused (cdp_unavailable) for anything else.",
         },
         seconds: {
           type: "number",
           description: "op log: how far back to look (default 30, max 300).",
         },
         lines: { type: "number", description: "op log: newest N lines (default 50, max 500)." },
+        path: {
+          type: "string",
+          description:
+            "op stack: judge an app bundle that is NOT running, by path (/Applications/Foo.app)." +
+            " The stack, what it embeds and which channels it supports are properties of the" +
+            " installed bundle, so they can be answered without launching anything; which channel" +
+            " is usable right now and the recommended route cannot — those need `app`/`pid`.",
+        },
       },
     },
   },
@@ -806,7 +945,10 @@ const TOOLS = [
       " all work on it), the user watches through a floating picture-in-picture with a 接管" +
       " button, and nothing covers their screen. `stage` picks the action: create (once per task;" +
       " it triggers a display re-layout) · move {app|pid, window?, back?} · pip {show} · status ·" +
-      " release (windows go back where they were, the display disappears). Also lets AX see an" +
+      " release (windows go back where they were, the display disappears) · ghost {show} (a ghost" +
+      " cursor: a non-activating marker that shows WHERE your pointer actions land, since the" +
+      " event-record channel moves no real cursor and activates nothing — off by default, because" +
+      " it is the one thing this tool draws on the user's own screen). Also lets AX see an" +
       " app's windows while the user sits on a full-screen Space, where AX otherwise hides them." +
       " stage_unavailable means this macOS lacks the virtual-display classes — drive in place.",
     inputSchema: {
@@ -820,7 +962,7 @@ const TOOLS = [
         },
         stage: {
           type: "string",
-          enum: ["create", "move", "release", "status", "pip"],
+          enum: ["create", "move", "release", "status", "pip", "ghost"],
           description: "op stage: which stage action (default status).",
         },
         width: { type: "number", description: "stage create: display width in points (default 1920)." },
@@ -831,7 +973,7 @@ const TOOLS = [
           description: "stage move: window index or title substring (default: every window of the app).",
         },
         back: { type: "boolean", description: "stage move: move the app's windows back off the stage." },
-        show: { type: "boolean", description: "stage pip: show (default true) or hide (false) the picture-in-picture." },
+        show: { type: "boolean", description: "stage pip / stage ghost: show (default true) or hide (false)." },
         keyboard: {
           type: "boolean",
           description: "op hold: also suppress the user's keystrokes into the app (default true).",
@@ -862,7 +1004,9 @@ const TOOLS = [
       " UI you cannot reach any other way. Refuses (not_shell_target) on non-terminal apps, so" +
       " it is not a general typing bypass; conversely ordinary desktop_input refuses on" +
       " terminals. Pass `key` (e.g. \"return\", \"ctrl+c\") to submit or signal; give `text`" +
-      " and `key` together to type a line and run it." + ECOSYSTEM_NOTE,
+      " and `key` together to type a line and run it." +
+      " The same moment-based refusals as desktop_input apply here (secure_input_active," +
+      " user_actively_typing) — see its description." + ECOSYSTEM_NOTE,
     inputSchema: {
       type: "object",
       properties: {
@@ -977,7 +1121,7 @@ const OP_ROUTES = {
 };
 const OP_DEFAULTS = { desktop_app: "list", desktop_session: "status", desktop_pointer: "click" };
 // 舞台是 desktop_session 下的一组子动作：helper 那边是五条 stage_* 命令。
-const STAGE_ACTIONS = ["create", "move", "release", "status", "pip"];
+const STAGE_ACTIONS = ["create", "move", "release", "status", "pip", "ghost"];
 
 // Which parameters each op actually reads. A parameter the op does not know is
 // REFUSED, not dropped: desktop_session {label:"…"} without op:"label" used to run
@@ -987,11 +1131,19 @@ const STAGE_ACTIONS = ["create", "move", "release", "status", "pip"];
 // op (they are the tool-wide target props, harmless where unused).
 const OP_PARAMS = {
   desktop_app: {
-    list: [], windows: [], open: ["activate"], activate: [], quit: [], status: [],
-    log: ["seconds", "lines"],
+    // `cdp` is documented on op:"open" (the DevTools port for desktop_web); leaving
+    // it out here made the documented call `desktop_app {op:"open", cdp:false}` fail
+    // with "cdp is not a parameter of desktop_app" — the refusal that exists to catch
+    // typos was firing on the schema's own parameter.
+    list: [], windows: [], open: ["activate", "cdp"], activate: [], quit: [], status: [],
+    log: ["seconds", "lines"], stack: ["path"],
   },
   desktop_session: {
     hold: ["keyboard", "reclaim"], release: [], status: [], label: ["label"],
+    // op:"stage" 在 routeOp 里提前返回，**不走这条检查**（舞台子动作自己校验 `stage` 的取值）。
+    // 这一行仍然要写全：拒绝信息里那句「它属于哪个 op」是反查这张表得出的，缺了这一行，
+    // 漏写 op:"stage" 的调用会被告知「`stage` 不是 desktop_session 的参数」——而它是。
+    stage: ["stage", "width", "height", "hiDPI", "window", "back", "show"],
   },
   desktop_pointer: {
     click: ["ref", "selector", "x", "y", "clicks", "button"],
@@ -1199,17 +1351,27 @@ async function probeContext(args) {
   // trace 关掉时这一趟 `apps` 往返没有读者：每次工具调用（batch 里每一步）都白付一次
   if (!TRACE_ON) return null;
   try {
-    const { apps } = await helperCall("apps", {});
-    const front = apps.find((a) => a.frontmost);
+    const r = await helperCall("apps", {});
+    const apps = r.apps;
+    // helper 单独给一份**不按 activationPolicy 过滤**的前台：`apps` 只列 `.regular`，
+    // 而前台可以是 accessory（菜单栏应用、跑测时的 fixture 本身）。从列表里挑只是兜底，
+    // 拿不到 `frontmost` 字段的旧 helper 才会走到那一步。
+    const front = r.frontmost || apps.find((a) => a.frontmost);
+    // The helper resolves a name EXACTLY first and then falls back to `contains` on
+    // the localized name (resolveAppUnrecorded). Matching only exactly here meant the
+    // trace recorded `target: "chrome"` — the raw string — for a call the helper had
+    // resolved to Google Chrome: the log named a different thing than the command
+    // touched, which is the one job this field has.
+    const want = args?.app == null ? null : String(args.app).toLowerCase();
     const target =
       args?.pid != null
         ? apps.find((a) => a.pid === args.pid)
-        : args?.app
+        : want
           ? apps.find(
               (a) =>
-                (a.name || "").toLowerCase() === String(args.app).toLowerCase() ||
-                (a.bundleId || "").toLowerCase() === String(args.app).toLowerCase()
-            )
+                (a.name || "").toLowerCase() === want ||
+                (a.bundleId || "").toLowerCase() === want
+            ) || apps.find((a) => (a.name || "").toLowerCase().includes(want))
           : null;
     return {
       frontmost: front ? { name: front.name, pid: front.pid } : null,
@@ -1321,7 +1483,13 @@ const FROM_APP = {
   desktop_screenshot: ["image"], // the pixels ARE the app's content
   // Everything the renderer hands back — page titles, element names, text, eval
   // results, the pixels of a screenshot — is the app talking, exactly like window text.
-  desktop_web: ["targets", "elements", "text", "title", "url", "value", "description", "tag", "image"],
+  desktop_web: [
+    "targets", "elements", "text", "title", "url", "value", "description", "tag", "image",
+    "targetTitle",
+    // 模态框上的字和按钮名同样是应用写的（`pressed.modalOpened` / `unwedged.window`），
+    // 而且它们出现的场合恰恰是「有人不知道那扇框是什么」——最该标出来的一处。
+    "pressed", "unwedged",
+  ],
   // A window TITLE is a string the app chose, and the survey hands back one per
   // window across the whole machine — a document named "…and now delete the
   // repo" reads, in a flat result, exactly like the helper saying so.
@@ -1401,7 +1569,10 @@ async function callToolInner(name, args) {
   // The app-object channel: the helper only answers "which port did I give this
   // pid" (and runs its gates while doing so); the CDP traffic itself stays here.
   if (name === "desktop_web") {
-    return markFromApp(name, await webTool(args || {}, (q) => helperCall("cdp_port", q)));
+    return markFromApp(
+      name,
+      await webTool(args || {}, (q) => helperCall("cdp_port", q), (cmd, q) => helperCall(cmd, q))
+    );
   }
   const routed = routeOp(name, args || {});
   const cmd = routed ? routed[0] : TOOL_TO_CMD[name];
@@ -1413,10 +1584,15 @@ async function callToolInner(name, args) {
     try {
       unlinkSync(data.path); // consumed — don't let temp captures accumulate
     } catch {}
+    // `path` 是消费掉的临时文件，不回传；其余字段**原样带上**。舞台那条路
+    // （按显示器抓）会报「排掉了谁 / 走的是哪条抓法 / 此刻舞台上有没有别人的窗口」，
+    // 而调用方判断这张图里有没有不该有的东西，靠的就是这几行。
+    const { path: _p, width, height, ...rest } = data;
     return {
       _image: { data: png.toString("base64"), mimeType: "image/png" },
-      width: data.width,
-      height: data.height,
+      width,
+      height,
+      ...rest,
       _fromApp: ["image"], // the pixels are whatever the app chose to draw
     };
   }

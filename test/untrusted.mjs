@@ -20,6 +20,7 @@ import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, check, failures, sleep, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 function ensureBuilt(binName, srcRel) {
   const bin = join(ROOT, "bin", binName);
@@ -32,7 +33,7 @@ function ensureBuilt(binName, srcRel) {
   return bin;
 }
 const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
-try { execSync("pkill -x aom-fixture"); } catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], { stdio: "ignore" }); // accessory: never takes the front
 await sleep(1600);
 
@@ -51,7 +52,10 @@ check(
   instructions.slice(0, 120)
 );
 
-const APP = { app: "aom-fixture" };
+// 按**自己 spawn 的 pid** 寻址，不按名字：`aom-fixture` 在这台机器上有歧义（几个 agent
+// 会话、几份检出、实验脚本各有一个实例），名字解析拿到的是进程表先给出来的那一个。
+// 和「按名字 pkill」「按名字寻址 axd」是同一类错，见 test/fixture/README.md 的命名规矩。
+const APP = { pid: fixture.pid };
 
 // ---- 1: read-family results carry the mark, honestly scoped ----
 async function marked(tool, args, mustInclude) {

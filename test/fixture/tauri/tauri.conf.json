@@ -1,0 +1,31 @@
+{
+  "productName": "aom-mx-tauri",
+  "version": "1.0.0",
+  "identifier": "org.liangai.aom-mx-tauri",
+  "build": {
+    "frontendDist": "dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "MX Tauri",
+        "width": 700,
+        "height": 900,
+        "x": 700,
+        "y": 60,
+        "focus": false,
+        "visible": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}

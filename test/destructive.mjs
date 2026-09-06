@@ -35,6 +35,7 @@ import {
   startClient, check, checkHid, skipHid, failures, skips, sleep, ROOT, waitMachineIdle,
   humanIdleSeconds,
 } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 /// Build when the binary is missing OR older than its source. The plain
 /// existsSync check keeps a stale fixture running after every edit, and the
@@ -59,9 +60,7 @@ const FIXTURE = ensureBuilt("aom-fixture", "test/fixture/FixtureApp.swift");
 const FIXTURE_B = join(ROOT, "bin", "aom-fixture-b");
 execSync(`cp -f "${FIXTURE}" "${FIXTURE_B}"`);
 
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture", "aom-fixture-b", "aom-fixture-c"]);
 const ENV_FIXTURE = { ...process.env, AOM_FIXTURE_DESTRUCTIVE: "1" };
 const fixture = spawn(FIXTURE, [], { stdio: "ignore", env: ENV_FIXTURE });
 let fixtureB = spawn(FIXTURE_B, [], { stdio: "ignore", env: ENV_FIXTURE });
@@ -89,7 +88,12 @@ async function ensureFixtureB() {
   await sleep(1500);
 }
 
-const APP = { app: "aom-fixture" };
+// **按自己 spawn 的 pid 寻址，不按名字。** `aom-fixture` 这个名字在这台机器上有歧义：
+// 可以同时跑好几个 agent 会话、好几份检出，还有实验脚本会拉起自己的 fixture 实例。
+// 名字解析拿到的是进程表先给出来的那一个——读到别人的实例，断言读回的就是别人的状态
+// （2026-09-06 实测：一个并行会话的复现脚本拉起了第二个同名 fixture，reach 因此红了两次）。
+// 这和「按名字 pkill」是同一类错：按名字寻址别人的进程。
+const APP = { pid: fixture.pid };
 const APP_B = { app: "aom-fixture-b" };
 const stateDirs = [];
 
@@ -248,6 +252,20 @@ if (!h.axTrusted) {
     check(
       "ask + 超时: the error says calling again raises a FRESH prompt",
       /fresh|again/i.test(r.error || ""),
+      (r.error || "").slice(0, 400)
+    );
+    // 矩阵实测（2026-09-05）：60 秒的等待上限比 MCP 客户端的 tools/call 超时（40s）
+    // 还长，于是「有人得去点那块面板」这件事根本传不回调用方——agent 看到的只是
+    // `rpc timeout on tools/call`。超时必须是一条**说得清**的回答，而且要赶在
+    // 调用方断线之前答出来。
+    check(
+      "ask + 超时: 结构化的 confirm_timeout，而不是一通断线",
+      /confirm_timeout/.test(r.error || ""),
+      (r.error || "").slice(0, 400)
+    );
+    check(
+      "ask + 超时: 文案说了用户没应答之后能怎么办（去点面板 / 再调一次）",
+      /panel is waiting|menu bar/i.test(r.error || ""),
       (r.error || "").slice(0, 400)
     );
     check(
@@ -516,7 +534,7 @@ if (!h.axTrusted) {
     AGENT_ON_MAC_TEST_CONFIRM: "deny",
   });
   const menu = await c.tool("desktop_query", { scope: "menubar", ...(APP) });
-  const item = (menu.items || []).find((i) => /Delete Thing/.test(i.path || ""));
+  const item = (menu.nodes || menu.items || []).find((i) => /Delete Thing/.test(i.path || ""));
   if (!item) {
     skipHid("destructive menu item — setup failed: 'Delete Thing' not in the fixture's menu");
   } else {
@@ -710,6 +728,34 @@ if (!h.axTrusted) {
     );
   }
 
+  // 一行不是「读不到标签的控件」。AppKit 的 AXRow 自己没有 title / desc（字在里面的
+  // 格子上），于是「没标签就问」这条规矩曾经把**在列表里选一行**也判成不可逆操作，
+  // 弹面板、没人答、调用方只看到 rpc timeout（矩阵实测 2026-09-05）。证据就在下一层，
+  // 读出来按同一张词表判就行；真的一个字都没有才继续 fail closed。
+  {
+    const q = await c.tool("desktop_query", { ...APP, fields: "frames", max: 3000 });
+    const row = (q.nodes || []).find((n) => n.role === "AXRow" && /^Long-0$/.test(String(n.text ?? "")) && n.visible);
+    if (!row) {
+      skipHid("click_at on a labelled row — setup failed: 'Long-0' 没有可见的 frame");
+    } else {
+      await resetStatus(c);
+      const r = await c.toolErr("desktop_pointer", {
+        ...APP, x: row.visible[0] + row.visible[2] / 2, y: row.visible[1] + row.visible[3] / 2,
+      });
+      await sleep(500);
+      check(
+        "click_at 在一个有字的列表行上不弹确认面板（行的标签在格子里，读得到）",
+        !/destructive_declined|confirm_timeout/.test(r.error || ""),
+        JSON.stringify(r).slice(0, 220)
+      );
+      check(
+        "…而且那一下真的选中了行",
+        (await statusOf(c)).includes("long:row0"),
+        await statusOf(c)
+      );
+    }
+  }
+
   // FAIL CLOSED, case 2: the hit-test finds nothing at all at that point.
   const nowhere = await c.toolErr("desktop_pointer", { ...APP, x: 99999, y: 99999 });
   check(
@@ -725,9 +771,7 @@ if (!h.axTrusted) {
   // 闸门对着一个点击永远到不了的控件做判断。那比什么都没读到更糟：它会自信地答错。
   // 读不到就问，是这条路上早就定好的规矩，这一格只是把它补齐。
   const blindBin = ensureBuilt("aom-blindwindows", "test/fixture/blindwindows.swift");
-  try {
-    execSync("pkill -f aom-blindwindows");
-  } catch {}
+  reapOrphans(["aom-blindwindows"]);
   const overlay = spawn(blindBin, ["overlay"], { stdio: "ignore" });
   await sleep(1500);
   const OV = { app: "aom-blindwindows" };
@@ -1033,6 +1077,108 @@ if (!h.axTrusted) {
     }
   }
   c.kill();
+}
+
+// ---------------------------------------------------------------------------
+// 拖拽的「放下」这一档（审计 A-8 / docs/TODO.md 第 15 条）
+//
+// 这条以前不在闸内，三处文档如实声明过。缺的是一条**对放下成立**的规则：落点通常没有
+// 标签，照搬按坐标点击那一档的 fail-closed 会让每一次正常拖放都弹窗，而天天弹的对话框
+// 保护不了任何东西。现在的规则只在**词表命中**时弹（落点元素及其 ≤2 层祖先的 title /
+// desc / roleDescription，外加落点那扇窗口的标题），所以这里要两条对照：
+//   · 拖到一块普通落区（MX DropTarget）——不弹，正常拖放不受影响
+//   · 拖到一块标着「删除」的落区——弹，deny 缝下返回 destructive_declined，而且**没有放下**
+{
+  const MXAPPKIT = join(ROOT, "bin", "aom-mx-appkit");
+  const MXSRC = join(ROOT, "test/fixture/appkit/MXAppKit.swift");
+  if (!(existsSync(MXAPPKIT) && statSync(MXAPPKIT).mtimeMs >= statSync(MXSRC).mtimeMs)) {
+    execSync(`bash "${join(ROOT, "test/fixture/appkit/build.sh")}"`, { stdio: "inherit" });
+  }
+  const mx = spawn(MXAPPKIT, [], { stdio: ["ignore", "ignore", "inherit"] });
+  await sleep(1600);
+  const MX = { app: "aom-mx-appkit" };
+  const dir = stateDir();
+  const c = await client({
+    AGENT_ON_MAC_STATE_DIR: dir,
+    AGENT_ON_MAC_TEST_CONFIRM: "deny",
+    AGENT_ON_MAC_TEST_CONSENT: "session",
+  });
+  // 先读焦点窗口，读不到再读整个应用——这个 fixture 会弹自己的小窗口，那一刻焦点窗口
+  // 不是主窗，默认镜头下整棵主窗树凭空消失（matrix.mjs 里踩过同一条）。
+  const mxQuery = async (extra) => {
+    let r = await c.tool("desktop_query", { ...MX, fields: "frames", max: 2000, ...extra });
+    if (!(r.nodes || []).length) {
+      r = await c.tool("desktop_query", { ...MX, scope: "app", fields: "frames", max: 2000, ...extra });
+    }
+    return r;
+  };
+  const mxRef = async (label) => {
+    const r = await mxQuery({ filter: { text: label, actionable: false } });
+    return ((r.nodes || []).find((e) => (e.name || e.title || "") === label) || (r.nodes || [])[0])?.ref;
+  };
+  const mxStatus = async () => {
+    const r = await mxQuery({ filter: { text: "status:", actionable: false }, max_texts: 300 });
+    return (r.nodes || []).find((e) => /^status:/.test(e.value || ""))?.value
+      ?? (r.nodes || []).map((e) => e.name || e.value || "").find((t) => /^status:/.test(t))
+      ?? (r.texts || []).find((t) => /^status:/.test(t)) ?? "";
+  };
+  const src = await mxRef("MX DragSrc");
+  const plain = await mxRef("MX DropTarget");
+  const del = await mxRef("删除");
+  check(
+    "precondition: 三块区都找得到（拖源、普通落区、删除落区）",
+    !!src && !!plain && !!del, `src=${src} plain=${plain} del=${del}`
+  );
+
+  if (src && plain && del) {
+    // (1) 普通落区：不弹。这一条是这条规则的**代价上限**——它一红，就说明规则把正常
+    //     拖放也拦下了，那比不做还糟。
+    const okDrop = unwrap(
+      await c.toolErr("desktop_pointer", { op: "drag", from_ref: src, to_ref: plain })
+    );
+    await sleep(350);
+    const s1 = await mxStatus();
+    checkHid(
+      "拖到普通落区：不弹确认，放下真的发生了",
+      !okDrop.error && /drop:ok/.test(s1), okDrop,
+      `${JSON.stringify(okDrop).slice(0, 120)} · ${s1}`
+    );
+
+    // (2) 删除落区：弹，而且 deny 缝下拒掉。断言两半——回的是 destructive_declined，
+    //     以及 DOM 侧（这里是 fixture 的 status）**没有变成 drop:deleted**：只看错误文案
+    //     不看副作用，等于没验「什么都没做」。
+    const before = await mxStatus();
+    const denied = unwrap(
+      await c.toolErr("desktop_pointer", { op: "drag", from_ref: src, to_ref: del })
+    );
+    await sleep(350);
+    const s2 = await mxStatus();
+    check(
+      "拖到标着「删除」的落区：走确认闸，deny 缝下回 destructive_declined",
+      /destructive_declined/.test(denied.error || ""),
+      (denied.error || JSON.stringify(denied)).slice(0, 180)
+    );
+    check(
+      "被拒的那一次什么都没放下（status 没变成 drop:deleted）",
+      !/drop:deleted/.test(s2), `之前=${before} 之后=${s2}`
+    );
+
+    // (3) 人点了「允许一次」：同一发拖拽就该真的发生——闸是一道问，不是一条禁令。
+    answer(dir, "once");
+    const allowed = unwrap(
+      await c.toolErr("desktop_pointer", { op: "drag", from_ref: src, to_ref: del })
+    );
+    await sleep(350);
+    const s3 = await mxStatus();
+    checkHid(
+      "人答了「允许一次」之后，同一发拖拽真的放下了",
+      !allowed.error && /drop:deleted/.test(s3), allowed,
+      `${JSON.stringify(allowed).slice(0, 120)} · ${s3}`
+    );
+  }
+  c.kill();
+  mx.kill();  // 自己起的按 pid 收
+  await sleep(300);
 }
 
 fixture.kill();

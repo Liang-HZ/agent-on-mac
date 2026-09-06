@@ -91,6 +91,47 @@ if (h.axTrusted) {
     arguments: { ref: "ref_9999" },
   });
   check("stale ref is a clean error", bad.result.isError === true, bad.result.content[0].text);
+
+  // 带 op 的工具：这个 op 不认识的参数必须**报错**，不能静默当成默认 op 跑掉
+  // （`rejectUnknownParams`）。现场是真机试用里的 `desktop_session {label:"…"}`（漏了
+  // op:"label"）：它当成默认的 status 成功返回，label 没设上，也没说一个字，于是 agent
+  // 以为自己已经给任务起好名字了（docs/FIELD-TEST.md 第 4 条）。这条机制一直没有断言
+  // 看着，下面三条把它钉住。
+  const strayLabel = await rpc("tools/call", {
+    name: "desktop_session",
+    arguments: { label: "aom-smoke-should-not-run" },
+  });
+  check(
+    "a param the op does not take is refused, not silently ignored",
+    strayLabel.result.isError === true &&
+      /does not take "label"/.test(strayLabel.result.content[0].text) &&
+      /op:"label"/.test(strayLabel.result.content[0].text),
+    strayLabel.result.content[0].text?.slice(0, 220)
+  );
+  // 拒绝信息要说得出「它属于哪个 op」。舞台那一组子参数原来不在表里，于是漏写
+  // op:"stage" 的调用被告知「`stage` 不是 desktop_session 的参数」——而它是。
+  const strayStage = await rpc("tools/call", {
+    name: "desktop_session",
+    arguments: { stage: "status" },
+  });
+  check(
+    "the refusal names the op the param DOES belong to",
+    strayStage.result.isError === true &&
+      /"stage" belongs to op:"stage"/.test(strayStage.result.content[0].text),
+    strayStage.result.content[0].text?.slice(0, 220)
+  );
+  // 而正确的那些照常工作——检查不能把合法调用也拦下来（零误报是它的全部价值）。
+  const okStatus = await rpc("tools/call", {
+    name: "desktop_session",
+    arguments: { op: "status" },
+  });
+  check("the same tool without that param still works", okStatus.result.isError !== true);
+  const okList = await rpc("tools/call", {
+    name: "desktop_app",
+    arguments: { op: "stack", path: "/System/Applications/Calculator.app" },
+  });
+  check("a param used with ITS op is accepted", okList.result.isError !== true,
+    okList.result.content[0].text?.slice(0, 120));
 } else {
   console.log("skip read/batch tests — Accessibility not granted");
 }

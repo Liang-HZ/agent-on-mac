@@ -10,6 +10,7 @@ import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, sleep, check, failures, skips, ROOT } from "./lib/client.mjs";
+import { reapOrphans } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 const FIXTURE_SRC = join(ROOT, "test/fixture/FixtureApp.swift");
@@ -18,15 +19,16 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 const fixture = spawn(FIXTURE, [], { stdio: "ignore", detached: false });
 await sleep(1500);
 
 const c = startClient();
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
-const APP = { app: "aom-fixture" };
+// 按**自己 spawn 的 pid** 寻址，不按名字：`aom-fixture` 在这台机器上有歧义（几个 agent
+// 会话、几份检出、实验脚本各有一个实例），名字解析拿到的是进程表先给出来的那一个。
+// 和「按名字 pkill」「按名字寻址 axd」是同一类错，见 test/fixture/README.md 的命名规矩。
+const APP = { pid: fixture.pid };
 /// The client throws on an error result; these assertions are ABOUT the error.
 const fails = async (body) => {
   try {

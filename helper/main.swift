@@ -11,6 +11,7 @@
 
 import AppKit
 import ApplicationServices
+import Carbon  // IsSecureEventInputEnabled —— 投递前围栏的第一条，见 secureInputActive
 import Foundation
 import MachO
 import QuartzCore
@@ -20,6 +21,13 @@ import QuartzCore
 // （状态目录、面板、守卫线程……），宿主一个都不该碰。
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--stage-host" {
   stageHostMain(CommandLine.arguments)
+}
+// 闸门宿主：同一个二进制以 --front-gate-host 起一个子进程，只负责持有 LSPermittedFrontASNs
+// 名单（helper/frontgate.swift）。和舞台宿主同样的理由——名单是**会话级**的，helper 被
+// kill -9 之后没人撤就等于用户切不动应用；宿主每 200ms 看 getppid() 是不是变成了 1。
+// 同样放在所有顶层语句之前：宿主一个全局量都不该碰。
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--front-gate-host" {
+  frontGateHostMain(CommandLine.arguments)
 }
 
 let VERSION = "0.1.0"
@@ -190,17 +198,28 @@ struct AXBatch {
   func string(_ n: String) -> String? { vals[n].flatMap(axStringValue) }
   func bool(_ n: String) -> Bool? { (vals[n] as? NSNumber)?.boolValue }
   func elements(_ n: String) -> [AXUIElement] { (vals[n] as? [AXUIElement]) ?? [] }
+  /// 与 `axPoint` 同一条规则，`axCoordUsable` 那一关也在。**这一关原来漏在批读这条路上**：
+  /// Weather 那次打崩 helper 的根因是 `AXPosition` 答 `(+inf, -inf)` 之后 `Int(f.minX)`
+  /// 触发 Swift 运行时陷阱（docs/STACKS.md catalyst 一行），修法写的是「AX 几何只有
+  /// `axPoint` / `axSize` 两个读口，在那里拒掉」——可 `AXBatch` 是第三个读口，而
+  /// `describeNode` / `rwDescribe` 的 frame 全走它。补上，让那句话重新成立。
   func point(_ n: String) -> CGPoint? {
     guard let v = vals[n], CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
     var pt = CGPoint.zero
-    return AXValueGetValue((v as! AXValue), .cgPoint, &pt) ? pt : nil
+    guard AXValueGetValue((v as! AXValue), .cgPoint, &pt),
+      axCoordUsable(pt.x), axCoordUsable(pt.y)
+    else { return nil }
+    return pt
   }
   func size(_ n: String) -> CGSize? {
     guard let v = vals[n], CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
     var sz = CGSize.zero
-    return AXValueGetValue((v as! AXValue), .cgSize, &sz) ? sz : nil
+    guard AXValueGetValue((v as! AXValue), .cgSize, &sz),
+      axCoordUsable(sz.width), axCoordUsable(sz.height)
+    else { return nil }
+    return sz
   }
-  /// AXPosition + AXSize，与 elementFrame 同一个定义。
+  /// AXPosition + AXSize，与 elementFrame 同一个定义（同样的 axCoordUsable 关口）。
   var frame: CGRect? {
     guard let p = point(kAXPositionAttribute as String), let s = size(kAXSizeAttribute as String)
     else { return nil }
@@ -626,10 +645,35 @@ enum BackgroundPointer {
 // lands 2000pt below the display. Clicking there is not a near miss — it is a
 // click on whatever else lives at that coordinate.
 
+/// Cocoa（左下原点）与 CG / AX（左上原点）之间翻 y 用的那个高度：**原点屏**的高度。
+///
+/// 只有一处定义，因为它被写错过。`NSScreen.screens.first` 不是原点屏——那个下标只是
+/// 数组顺序；要的是 `frame.origin == .zero` 的那一块。原来 `displayUsableTop` 用的是
+/// `.first`，于是在原点屏不排第一的多屏摆法上，它算出来的 `cgY` 对每块屏都对不上
+/// `CGDisplayBounds`，函数静默落到写死的 `+ 25`——而 `setWindowOrigin` 的注释里量到过
+/// 38pt 的菜单栏。别的四处（screenRectsAX / displaysAX / 遮罩 / 画中画）都是找零原点的
+/// 那一份，写法正确但各抄了一遍。
+/// 规则本身，抽成纯函数：**只吃一组 frame**，不碰 NSScreen。
+///
+/// 抽出来是为了能验。这条规则错在哪，只有在「原点屏不排第一」的摆法上才看得见，而那
+/// 是一种**屏幕摆法**，不是一段代码路径——本机实测（2026-09-05，`desktop_overview`）两块屏
+/// 是 `DELL S2725QS [0,0,1920,1080]` 与 `Built-in Retina Display [1920,0,1512,982]`，原点屏
+/// 恰好就是数组第一块，于是 `screens.first` 和「找零原点」给出同一个答案，差别在这台机器上
+/// 不可能被跑出来。把规则和数据源切开之后，乱序的那组 frame 可以直接喂进来（测试钩子
+/// `test_screen_height`），「乱序时也对」就成了一条跑得起来的断言，而不是一句声称。
+func primaryHeight(frames: [CGRect], mainHeight: CGFloat?) -> CGFloat {
+  if let zero = frames.first(where: { $0.origin == .zero }) { return zero.height }
+  return mainHeight ?? 0
+}
+
+func primaryScreenHeight() -> CGFloat {
+  primaryHeight(
+    frames: NSScreen.screens.map { $0.frame }, mainHeight: NSScreen.main?.frame.height)
+}
+
 /// Screen frames in the AX coordinate space (origin top-left of the zero screen).
 func screenRectsAX() -> [CGRect] {
-  let zero = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
-  let H = zero?.frame.height ?? 0
+  let H = primaryScreenHeight()
   return NSScreen.screens.map {
     CGRect(x: $0.frame.minX, y: H - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height)
   }
@@ -654,6 +698,51 @@ func ancestorWindow(_ el: AXUIElement) -> AXUIElement? {
   return nil
 }
 
+/// 会裁剪自己内容的容器角色。往上走的时候，每遇到一个就把可见区再收一次。
+/// 只列 AXScrollArea：它是 AppKit / SwiftUI 里唯一一个「子元素的 AXPosition 答的是
+/// 文档坐标、和屏幕上看得见的那块不是一回事」的标准角色。AXTable / AXOutline 自己
+/// 不裁剪——它们是被外面那层 AXScrollArea 裁的。
+let CLIP_ROLES: Set<String> = ["AXScrollArea"]
+
+/// 从 el 往上走到它的 AXWindow，途中与每个裁剪容器求交，最后与窗口 frame 求交。
+///
+/// 为什么只跟窗口求交不够（实测，`bin/aom-mx-appkit`）：列表滚到底之后
+/// `MX Row 49` 的 AXPosition 答 `[70,255,232,24]`，而它所在滚动区是 `[70,371,220,90]`
+/// ——行在视口**上方 116pt**，却整个落在窗口里，于是被报成 visible。照那个坐标点下去
+/// 点到的是窗口顶部的另一个控件（实测点开了一个下拉菜单）。
+func ancestorClip(_ el: AXUIElement) -> CGRect? {
+  var clip: CGRect? = nil
+  var cursor = el
+  for _ in 0..<40 {
+    guard let parentAny = axAttr(cursor, kAXParentAttribute as String) else { break }
+    let parent = parentAny as! AXUIElement
+    let role = axString(parent, kAXRoleAttribute as String) ?? ""
+    if role == (kAXWindowRole as String) {
+      if let wf = elementFrame(parent) { clip = clip.map { $0.intersection(wf) } ?? wf }
+      break
+    }
+    if CLIP_ROLES.contains(role), let cf = elementFrame(parent) {
+      clip = clip.map { $0.intersection(cf) } ?? cf
+    }
+    cursor = parent
+  }
+  return clip
+}
+
+/// 这个元素本身是不是一行，或者它是不是某一行里的格子——最多往上找三层。
+/// 「点一行」在 AX 里的原生说法是选中它，坐标路径和 ref 路径共用这一个判据。
+func rowAncestor(_ el: AXUIElement, role: String? = nil) -> AXUIElement? {
+  let r = role ?? axString(el, kAXRoleAttribute as String) ?? ""
+  if r == "AXRow" { return el }
+  var cursor = el
+  for _ in 0..<3 {
+    guard let parent = axAttr(cursor, kAXParentAttribute as String) else { return nil }
+    cursor = parent as! AXUIElement
+    if axString(cursor, kAXRoleAttribute as String) == "AXRow" { return cursor }
+  }
+  return nil
+}
+
 /// Where to click an element when delivery does not go through the screen.
 ///
 /// The visible-geometry rule exists because a synthetic click travels through the
@@ -661,12 +750,15 @@ func ancestorWindow(_ el: AXUIElement) -> AXUIElement? {
 /// to be true is that the point is inside the element's own WINDOW — otherwise the
 /// window-relative coordinates would name a spot the element is not at. A row
 /// scrolled out of its list fails here, as it should: its pixels are not there.
+/// 「as it should」以前只对窗口成立：滚动区里滚出视口的行照样落在窗口内。裁剪走
+/// `ancestorClip`，滚动区也算一层。
 func windowLocalTarget(_ el: AXUIElement) -> (point: CGPoint, window: CGWindowID, origin: CGPoint)?
 {
   guard let frame = elementFrame(el), frame.width > 0, frame.height > 0,
     let win = ancestorWindow(el), let wf = elementFrame(win), let wid = axWindowID(win)
   else { return nil }
-  let hit = frame.intersection(wf)
+  var hit = frame.intersection(wf)
+  if let clip = ancestorClip(el) { hit = hit.intersection(clip) }
   guard !hit.isEmpty else { return nil }
   return (CGPoint(x: hit.midX, y: hit.midY), wid, wf.origin)
 }
@@ -695,16 +787,17 @@ func pointerPoint(_ el: AXUIElement, ref: String) throws -> CGPoint {
 /// out of view or off-screen, and NO coordinate operation on it is meaningful.
 func visibleRect(_ el: AXUIElement) -> CGRect? {
   guard let f = elementFrame(el) else { return nil }
-  return visibleRect(el, frame: f, windowFrame: nil)
+  return visibleRect(el, frame: f, clip: nil)
 }
 
-/// 同一条规则，但 frame 已经批读到手、窗口 frame 也可能已知（走树时从 AXWindow 节点带
-/// 下来）：省掉每个节点各自的两次几何读和一趟 AXParent 上溯——那趟上溯是 O(深度) 次
-/// IPC，fields:"frames" 下每个节点都要付一次。
-func visibleRect(_ el: AXUIElement, frame: CGRect, windowFrame: CGRect?) -> CGRect? {
+/// 同一条规则，但 frame 已经批读到手、裁剪矩形也可能已知（走树时从 AXWindow 和沿途的
+/// AXScrollArea 一路交下来）：省掉每个节点各自的两次几何读和一趟 AXParent 上溯——那趟
+/// 上溯是 O(深度) 次 IPC，fields:"frames" 下每个节点都要付一次。
+/// `clip` 为 nil 时就地走一趟 `ancestorClip`（窗口 + 沿途滚动区），不是只取窗口。
+func visibleRect(_ el: AXUIElement, frame: CGRect, clip: CGRect?) -> CGRect? {
   guard frame.width > 0, frame.height > 0 else { return nil }
   var r = frame
-  if let wf = windowFrame ?? ancestorWindow(el).flatMap(elementFrame) {
+  if let wf = clip ?? ancestorClip(el) {
     r = r.intersection(wf)
     if r.isEmpty { return nil }
   }
@@ -844,14 +937,26 @@ final class RefRegistry {
 /// 好让"进程表失手时，活着的应用不掉锁、ref 也不报 app_gone"成为一条跑得起来的断言。
 /// 和别的缝同规矩：只认 env 变量，任何 MCP 命令都设不了，并在 health.testSeams 里报
 /// 出来，带缝的一跑不会被当成真的。
-let TEST_SEAM_WORKSPACE_BLIND: Bool = {
-  let v = ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_WORKSPACE_BLIND"] ?? ""
-  return !v.isEmpty
+///
+/// 取值两种：`1` / `all` 是整台机器都查不到（原来只有这一种）；一串 pid（逗号分隔）
+/// 是**只对这几个 pid** 查不到。后者是为了托管锁那两条断言加的：真实的失手是
+/// 「进程表对某一个进程答不上来」，而整机失明会把同一跑里别的判断（是不是同一个应用、
+/// 叫什么名字）一起打掉，验不出「别的都正常、只有这个 pid 查不到」时锁该怎么办。
+let TEST_SEAM_WORKSPACE_BLIND_PIDS: Set<pid_t>? = {
+  let v = (ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_WORKSPACE_BLIND"] ?? "")
+    .trimmingCharacters(in: .whitespaces)
+  if v.isEmpty { return nil }
+  if v == "1" || v.lowercased() == "all" { return [] }  // 空集 = 全部失明
+  let pids = v.split(separator: ",").compactMap { pid_t($0.trimmingCharacters(in: .whitespaces)) }
+  return pids.isEmpty ? [] : Set(pids)
 }()
+let TEST_SEAM_WORKSPACE_BLIND: Bool = TEST_SEAM_WORKSPACE_BLIND_PIDS != nil
 
 /// 凡是拿进程表回答"这个进程还在吗"的地方，都从这里走。
 func workspaceApp(_ pid: pid_t) -> NSRunningApplication? {
-  if TEST_SEAM_WORKSPACE_BLIND { return nil }
+  if let blind = TEST_SEAM_WORKSPACE_BLIND_PIDS, blind.isEmpty || blind.contains(pid) {
+    return nil
+  }
   return NSRunningApplication(processIdentifier: pid)
 }
 
@@ -868,9 +973,44 @@ func workspaceApp(_ pid: pid_t) -> NSRunningApplication? {
 /// 已经不在运行"送给一个就在屏幕上的窗口。
 ///
 /// 注意 EPERM：那是进程在、只是不归我们管，同样不叫"没了"。
+///
+/// **第二判据**（`kill` 说"在"的时候再问一次内核的进程表）。`kill(pid, 0)` 的失手方向
+/// 只有一个：进程**已经不能再执行任何代码**，但 pid 还在，于是它被判成"还在"。两种形状
+/// 都在本机见过——
+///   · **僵尸**（`SZOMB`）：已经退出、父进程还没 `wait`。`test/lib/procs.mjs` 里
+///     「僵尸对 `kill(pid,0)` 照样返回 0」那条注释就是它。
+///   · **卡在退出半路**（`ps` 的 `UE`）：已经进了 `exit()`、卡在不可中断的内核等待。
+///     本机实测存在过（七个，卡了 26 小时），`SIGKILL` 对它们无效。
+/// 两者内核里都有标记：`proc_pidinfo(PROC_PIDT_SHORTBSDINFO)` 的 `pbsi_status == SZOMB`，
+/// 和 `pbsi_flags & PROC_FLAG_INEXIT`（4，"process is working its way in exit()"，也就是
+/// `ps` 那个 `E`）。命中任意一条就是"没了"——它不会再画窗口、不会再收事件、不会再回答 AX。
+///
+/// 方向仍然是安全的：这一条只让判据**更容易说"没了"**，而且只在内核明确说它在退出时。
+/// 查不出来（`proc_pidinfo` 失败、权限不够）就退回 `kill` 的答案，也就是今天的行为。
 func processIsGone(_ pid: pid_t) -> Bool {
-  if kill(pid, 0) == 0 { return false }
-  return errno != EPERM
+  if kill(pid, 0) != 0 { return errno != EPERM }
+  return processIsExiting(pid) != nil
+}
+
+/// 进程在退出流程里吗。返回原因短码（`zombie` / `exiting`），不是就 nil。
+/// `processIsGone` 的第二判据，测试钩子也读它。
+func processIsExiting(_ pid: pid_t) -> String? {
+  var info = proc_bsdshortinfo()
+  errno = 0
+  let n = proc_pidinfo(
+    pid, PROC_PIDT_SHORTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdshortinfo>.size))
+  if n != Int32(MemoryLayout<proc_bsdshortinfo>.size) {
+    // 僵尸走的是这一条，实测（`docs/experiments/no-foreground/20260906-zombie.c`）：
+    // fork 出的子进程 `_exit(0)` 之后没人 wait，`kill(pid,0)` 返回 0，而
+    // `proc_pidinfo` 返回 **0 且 errno=ESRCH**——proc 表已经不认它了。
+    // 别的失败（权限、接口变了）不当作"没了"：那是查不出来，不是答案。
+    return errno == ESRCH ? "zombie" : nil
+  }
+  if info.pbsi_status == UInt32(SZOMB) { return "zombie" }
+  // `ps` 的那个 `E`。卡在退出半路的进程（本机见过 UE 卡 26 小时）proc 表里还在，
+  // 但这一位已经立起来了：它进了 exit()，不会再画窗口、不会再收事件、不会再答 AX。
+  if info.pbsi_flags & UInt32(PROC_FLAG_INEXIT) != 0 { return "exiting" }
+  return nil
 }
 
 let refs = RefRegistry()
@@ -927,7 +1067,17 @@ func appInfo(_ app: NSRunningApplication) -> [String: Any] {
   if let b = app.bundleIdentifier { d["bundleId"] = b }
   if app.isActive { d["frontmost"] = true }
   // 带调试端口拉起的 Electron 进程：列表里就能看出哪些走得了 desktop_web
-  if let port = cdpPorts[app.processIdentifier] { d["cdpPort"] = port }
+  // 端口只对 Chromium 内核的应用才可能存在，所以 argv 恢复（一次 sysctl + 一次 connect）
+  // 也只对它们付：`apps` / `overview` 会为几十个应用各调一次 appInfo，对非 Chromium 的
+  // 应用去读 argv 是白花的。
+  if let port = cdpPorts[app.processIdentifier] {
+    d["cdpPort"] = port
+  } else if app.bundleURL.flatMap(chromiumBundleKind) != nil,
+    let found = cdpPortFor(app.processIdentifier)
+  {
+    d["cdpPort"] = found.port
+    d["cdpPortSource"] = found.source
+  }
   return d
 }
 
@@ -962,7 +1112,7 @@ var currentParams: [String: Any] = [:]
 func actionVerb(_ cmd: String) -> String? {
   switch cmd {
   case "read", "query", "ax", "find", "wait_for", "wait_stable", "windows", "menu", "screenshot",
-    "read_window":
+    "read_window", "cdp_modal":
     return "查看"
   case "do": return "操作"
   case "click", "click_at": return "点击"
@@ -988,6 +1138,69 @@ func noteAction(pid: pid_t) {
   DispatchQueue.main.async { lastActionByPid[pid] = (verb, at) }
 }
 
+/// 按名字找一个在跑的应用。**四档，越松的档越晚**，而且松档必须唯一。
+///
+/// 原来是两档：大小写不敏感的精确匹配，然后 `contains` 兜底取**第一个**。两个毛病都是
+/// 实证过的形状——`open "Note"` 在装了 Sticky Notes 的机器上命中的是 Sticky Notes（`contains`
+/// 命中多个时「第一个」由进程表的顺序决定，不由用户的意图决定），而且调用方**看不出**
+/// 自己被兜底了：返回体和精确命中一模一样。
+///
+/// 现在：
+///   1. 大小写敏感的精确（localizedName 或 bundleIdentifier）——用户照抄的名字走这一档；
+///   2. 大小写不敏感的精确；
+///   3. 大小写不敏感的前缀；
+///   4. 大小写不敏感的 `contains`。
+/// 前两档取第一个是安全的（同一个应用可能有多个实例，名字一样就是同一个应用）。
+/// **后两档要求答案唯一**：按 bundleIdentifier（没有就用 localizedName）去重之后多于一个
+/// 就抛 `ambiguous_app` 并列出候选，让调用方自己指名——猜错的代价是操作错一个应用。
+func resolveAppByName(_ name: String) throws -> NSRunningApplication {
+  let lower = name.lowercased()
+  // regular apps first; accessory apps (menu-bar utilities, agents) still reachable
+  let all = runningApps().filter { $0.activationPolicy != .prohibited }
+  let apps =
+    all.filter { $0.activationPolicy == .regular } + all.filter { $0.activationPolicy == .accessory }
+  func nm(_ a: NSRunningApplication) -> String { a.localizedName ?? "" }
+  func bid(_ a: NSRunningApplication) -> String { a.bundleIdentifier ?? "" }
+  /// 同一个应用的多个实例算一个候选。
+  func identity(_ a: NSRunningApplication) -> String {
+    let b = bid(a)
+    return b.isEmpty ? nm(a).lowercased() : b.lowercased()
+  }
+  // 1 / 2：精确。大小写敏感优先——用户敲的就是那个名字时不该被别的大小写变体截胡。
+  if let hit = apps.first(where: { nm($0) == name || bid($0) == name }) { return hit }
+  if let hit = apps.first(where: { nm($0).lowercased() == lower || bid($0).lowercased() == lower }) {
+    return hit
+  }
+  // 3 / 4：前缀，然后 contains。每一档都要唯一。
+  func uniqueOrThrow(_ hits: [NSRunningApplication], _ how: String) throws -> NSRunningApplication? {
+    guard !hits.isEmpty else { return nil }
+    var seen: Set<String> = []
+    var distinct: [NSRunningApplication] = []
+    for a in hits where seen.insert(identity(a)).inserted { distinct.append(a) }
+    if distinct.count == 1 { return distinct[0] }
+    let list = distinct.prefix(8).map { a -> String in
+      let b = bid(a)
+      return b.isEmpty ? "\(nm(a)) (pid \(a.processIdentifier))" : "\(nm(a)) [\(b)]"
+    }.joined(separator: ", ")
+    throw HelperError(
+      "ambiguous_app: \"\(name)\" \(how) \(distinct.count) different running applications — "
+        + "\(list)\(distinct.count > 8 ? ", …" : ""). A substring was NOT resolved to whichever "
+        + "one the process table happened to list first, because that choice is not yours and "
+        + "operating the wrong app is not recoverable by retrying. Call again with the exact "
+        + "name or the bundle id (both are accepted in `app`), or pass `pid`. `apps` lists them.")
+  }
+  if let hit = try uniqueOrThrow(apps.filter { nm($0).lowercased().hasPrefix(lower) }, "is a prefix of") {
+    return hit
+  }
+  if let hit = try uniqueOrThrow(
+    apps.filter { nm($0).lowercased().contains(lower) || bid($0).lowercased().contains(lower) },
+    "appears inside the name of")
+  {
+    return hit
+  }
+  throw HelperError("no running application matching \"\(name)\"; use `apps` to list")
+}
+
 func resolveApp(_ params: [String: Any]) throws -> NSRunningApplication {
   let app = try resolveAppUnrecorded(params)
   noteAction(pid: app.processIdentifier)  // every app-addressed command lands here
@@ -1002,26 +1215,60 @@ func resolveAppUnrecorded(_ params: [String: Any]) throws -> NSRunningApplicatio
       // 事共用一句话。实测：启停密集时查表会对活着的进程返回 nil，于是一句"没有
       // 这个 pid 的应用"送给一个就在屏幕上的窗口，调用方无从知道该不该重试。
       if !processIsGone(pid_t(pid)) {
+        // 到这里只知道「进程活着、进程表答不上来」，而这是**两件**读起来一模一样、
+        // 但该做的事完全相反的事：
+        //
+        //   a) 真抖动——应用注册过，只是这一刻查表失手（实测 1436 次里 23 次）。
+        //      重试就好，而且多半下一次就成。
+        //   b) 进程起来了但还没跑 NSApplication——`open` 刚拉起、或者像 fixture 那样
+        //      卡在同名实例守卫里。重试**永远**不会成，直到它自己跑起来为止；
+        //      矩阵实测里连续 5 次调用全部答 app_lookup_failed，第 6 次变成
+        //      「no running application with pid」，而文案一直在说「重试即可」。
+        //
+        // 判据是量出来的（2026-09-05，两个同名 fixture 并发）：还没跑 NSApplication
+        // 的活进程，对 AXUIElementCreateApplication 的一次 AXRole 读稳定答
+        // **-25204 kAXErrorCannotComplete**，NSRunningApplication 同时是 nil；
+        // 而 (a) 那一类的 AX 侧是通的——应用本来就在跑。
+        //
+        // 先把 (a) 自己吸收掉：查表最多再等 2.5s，成了就当无事发生。这条路只在
+        // 已经失手一次之后才走，绿路一分钱不付。
+        let waitUntil = Date().addingTimeInterval(2.5)
+        while Date() < waitUntil {
+          usleep(120_000)
+          if let app = workspaceApp(pid_t(pid)) { return app }
+          if processIsGone(pid_t(pid)) { break }
+        }
+        if processIsGone(pid_t(pid)) {
+          throw HelperError("no running application with pid \(pid)")
+        }
+        var role: CFTypeRef?
+        let axErr = AXUIElementCopyAttributeValue(
+          AXUIElementCreateApplication(pid_t(pid)), kAXRoleAttribute as CFString, &role)
+        if axErr != .success {
+          throw HelperError(
+            "app_not_ready: pid \(pid) is running, but it has not started its NSApplication yet, "
+              + "so neither the process table nor the accessibility API has anything to answer "
+              + "with (AXError \(axErr.rawValue) on its role). This is NOT the transient "
+              + "process-table failure and retrying in a tight loop will not fix it — the "
+              + "process has to finish launching first. Already waited 2.5s here. Give it a "
+              + "moment (a GUI app usually needs 1–3s from exec to a usable tree; one that "
+              + "waits on something — a same-name instance guard, a login prompt, a slow "
+              + "framework — can take much longer or never get there), then call again. If it "
+              + "never becomes readable, the process is alive but is not a GUI application: "
+              + "check that you launched the right binary.")
+        }
         throw HelperError(
-          "app_lookup_failed: pid \(pid) IS running, but the system's process table did not "
-            + "answer for it just now — this is transient (it happens while apps are launching "
-            + "and quitting in bursts), not a statement about the app. Retry the same call.")
+          "app_lookup_failed: pid \(pid) IS running and its accessibility tree answers, but the "
+            + "system's process table did not answer for it — this is the transient failure (it "
+            + "happens while apps are launching and quitting in bursts), not a statement about "
+            + "the app, and it survived a 2.5s wait here. Retry the same call.")
       }
       throw HelperError("no running application with pid \(pid)")
     }
     return app
   }
   if let name = params["app"] as? String {
-    let lower = name.lowercased()
-    // regular apps first; accessory apps (menu-bar utilities, agents) still reachable
-    let all = runningApps().filter { $0.activationPolicy != .prohibited }
-    let apps = all.filter { $0.activationPolicy == .regular } + all.filter { $0.activationPolicy == .accessory }
-    if let hit = apps.first(where: {
-      $0.localizedName?.lowercased() == lower || $0.bundleIdentifier?.lowercased() == lower
-    }) ?? apps.first(where: { $0.localizedName?.lowercased().contains(lower) == true }) {
-      return hit
-    }
-    throw HelperError("no running application matching \"\(name)\"; use `apps` to list")
+    return try resolveAppByName(name)
   }
   guard let front = frontmostApp() else {
     throw HelperError("no frontmost application")
@@ -1203,6 +1450,61 @@ func envSnapshotText(pid: pid_t? = nil, name: String? = nil) -> String {
 
 // MARK: - commands
 
+/// 改变行为的测试缝，逐条列名。拆成一个函数而不是 health 里的一串 `+`：那个表达式
+/// 加到第六项时 Swift 的类型检查器就超时了（编译错误 "unable to type-check this
+/// expression in reasonable time"），而这张表还会继续长。
+func activeTestSeams() -> [String] {
+  var out: [String] = []
+  if TEST_SEAM_NO_TIER1 { out.append("seam_no_tier1") }
+  if let s = TEST_SEAM_SESSION { out.append("seam_session=\(s)") }
+  if TEST_SEAM_WORKSPACE_BLIND { out.append("seam_workspace_blind") }
+  if TEST_SEAM_SECURE_INPUT { out.append("seam_secure_input") }
+  if TEST_SEAM_FRONT_GATE_OFF { out.append("seam_front_gate_off") }
+  if TEST_SEAM_TYPING { out.append("seam_typing") }
+  if TEST_SEAM_EAT_ESCAPE { out.append("seam_eat_escape") }
+  return out
+}
+
+// MARK: - 屏幕录制授权：先登记，再让用户去设置里找
+
+/// 这个进程调过几次 `CGRequestScreenCaptureAccess`。0 = 没走过那条路。
+/// health 报它——本机已授权，所以断言看到的必须是 0（见 `requestScreenRecordingOnce`）。
+var screenRecordingRequests = 0
+private var screenRecordingRequestedInThisProcess = false
+private let screenRecordingRequestLock = NSLock()
+
+/// 没有屏幕录制授权时**登记一次**。
+///
+/// 为什么必须有这一下：TCC 的「屏幕录制」列表里只列**请求过**这项权限的进程。
+/// 只查 `CGPreflightScreenCaptureAccess`（我们原来就只做这一件事）从不请求，于是在一台
+/// 从没授权过的 Mac 上宿主**根本不会出现在那张列表里**——用户照着 README 打开
+/// 系统设置 > 隐私与安全性 > 屏幕录制，看到的是一张没有我们的名单，没有任何开关可开。
+/// 一次 `CGRequestScreenCaptureAccess` 既把宿主登记进去，又（在还没被问过时）弹一次
+/// 系统的授权面板。
+///
+/// 三条边界：
+///   · **只在 preflight 为 false 时调**。已授权的机器上这条路一次都不走——本机就是
+///     这种情况，所以 `screenRecordingRequests` 恒为 0，断言守的就是这一点。
+///   · **一个进程只调一次**。面板抢前台；反复弹比不弹更糟。
+///   · 调用方拿到的仍然是拒绝（返回值只做记录）。这一下是为了让**下一次**有得可开，
+///     不是为了让这一次成功——面板是异步的，用户还没回答。
+///
+/// **本机验不到的那一半，写清楚**：这台机器已经授权（`CGPreflightScreenCaptureAccess()`
+/// 为 true），所以「调用之后宿主出现在设置列表里」在这里**没有办法实测**——唯一的验法是
+/// 一台从未授权过的 Mac，或 `tccutil reset ScreenCapture`，而后者是改本机的安全设置，
+/// 这个项目的规矩里不做。能验的是另一半，而且验了：授权状态下这条路径**不被走到**。
+@discardableResult
+func requestScreenRecordingOnce() -> Bool {
+  guard !CGPreflightScreenCaptureAccess() else { return false }
+  screenRecordingRequestLock.lock()
+  defer { screenRecordingRequestLock.unlock() }
+  guard !screenRecordingRequestedInThisProcess else { return false }
+  screenRecordingRequestedInThisProcess = true
+  screenRecordingRequests += 1
+  _ = CGRequestScreenCaptureAccess()
+  return true
+}
+
 func cmdHealth(_ params: [String: Any]) -> [String: Any] {
   let bg: (available: Bool, note: String) =
     AXIsProcessTrusted()
@@ -1211,6 +1513,9 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
     "version": VERSION,
     "axTrusted": AXIsProcessTrusted(),
     "screenCapture": CGPreflightScreenCaptureAccess(),
+    // 这个进程往 TCC 登记过几次屏幕录制（见 requestScreenRecordingOnce）。已授权的机器上
+    // 恒为 0；不为 0 就说明这台机器没授权，而宿主已经把自己登记进设置里那张列表了。
+    "screenCaptureRequests": screenRecordingRequests,
     "pid": ProcessInfo.processInfo.processIdentifier,
     // Measured, not assumed: a click is actually delivered to a window this helper
     // owns, and the answer is whether it arrived. See BackgroundPointer.
@@ -1231,10 +1536,20 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
     // Env-gated test seams that CHANGE BEHAVIOUR must be visible wherever health
     // is read: a run with one active must never be mistaken for production
     // behaviour (each affected result also marks itself, e.g. seamsBlocked.why).
-    "testSeams": (TEST_SEAM_NO_TIER1 ? ["seam_no_tier1"] : [])
-      + (TEST_SEAM_SESSION.map { ["seam_session=\($0)"] } ?? [])
-      + (TEST_SEAM_WORKSPACE_BLIND ? ["seam_workspace_blind"] : []),
+    "testSeams": activeTestSeams(),
+    // 投递前围栏（键盘投递）：此刻会不会拒。测量的是**现在**，不是承诺——读它的人要
+    // 知道这两条是活的状态，不是配置。
+    "secureInput": secureInputActive(),
+    // 空闲：三个数一起给，因为它们回答的是三个不同的问题，而只给一个的那个版本
+    // 正是跑测里「上一个套件自己打的事件让下一个套件以为人回来了」的来源。
+    // hidSeconds 是原始读数（我们自己的注入也顶得动它），userIdleSeconds 是扣掉
+    // 自己注入之后的空闲 —— 跑测的空闲门槛读后者。见 InjectMarker。
+    "idle": InjectMarker.idleFields(),
   ]
+  // 源头闸门（LSPermittedFrontASNs）：立着的时候被保护的应用**抢不成**前台，而不是
+  // 抢了再还。它是会话级的，所以 status 必须能回答「此刻立着没有、挡的是谁、多久了」
+  // ——闸门残留是这个功能唯一的严重失效方式，看不见的状态没法被发现。
+  for (k, v) in frontGate.statusFields() { out[k] = v }
   // The session the AX tree lives in. Reported ALWAYS, not only when it is bad:
   // this is the field a caller polls to decide whether an empty read means
   // anything, and a field that only appears sometimes cannot be polled.
@@ -1267,7 +1582,25 @@ func cmdApps(_ params: [String: Any]) -> [String: Any] {
       }
       return d
     }
-  return ["apps": apps]
+  var out: [String: Any] = ["apps": apps]
+  // 前台**单独给一份，不按 activationPolicy 过滤**。
+  //
+  // `apps` 只列 `.regular` 的应用，这是列表本身的契约（好几个套件对它有断言）。但前台
+  // 可以是一个 accessory 应用——菜单栏应用，以及跑测时的 fixture 本身。调用方从 `apps`
+  // 里 `find(a => a.frontmost)` 时，那种时刻拿到的是 `undefined`，而 `desktop_trace` 把它
+  // 记成 `frontmost: null`：读的人看到的不是「不知道前台是谁」，是「没人在前台」——
+  // 而这一栏存在的全部意义正是「点击落到别人窗口上了吗」。
+  // 实测现场：`test/trace.mjs` 的「trace: records who was in front」红过一次
+  //（`typed.frontmost` 为 undefined），紧接着重跑两次都绿，差别只在那一刻前台是谁。
+  if let f = frontmostApp() {
+    var fd = appInfo(f)
+    fd["frontmost"] = true
+    fd["activationPolicy"] =
+      f.activationPolicy == .regular
+      ? "regular" : (f.activationPolicy == .accessory ? "accessory" : "prohibited")
+    out["frontmost"] = fd
+  }
+  return out
 }
 
 func requireTrust() throws {
@@ -1834,7 +2167,7 @@ func setWindowOrigin(_ win: AXUIElement, to origin: CGPoint, exact: Bool = true)
 /// The top of a display's usable area, in CG (top-left origin) coordinates —
 /// i.e. below its menu bar, which is NOT a fixed height across displays.
 func displayUsableTop(_ bounds: CGRect) -> CGFloat {
-  let primaryHeight = NSScreen.screens.first?.frame.height ?? bounds.maxY
+  let primaryHeight = primaryScreenHeight()
   for s in NSScreen.screens {
     // NSScreen is Cocoa (bottom-left origin, y up); CGDisplayBounds is top-left.
     let cgY = primaryHeight - s.frame.maxY
@@ -1862,7 +2195,106 @@ var lastOwnInjection = Date.distantPast
 /// Call immediately before any post to `.cghidEventTap`. Posts to a specific pid
 /// do not need it: they never reach the HID stream and so cannot be mistaken for
 /// a person.
-func noteOwnInjection() { lastOwnInjection = Date() }
+func noteOwnInjection() {
+  InjectMarker.fold()
+  lastOwnInjection = Date()
+}
+
+// MARK: - 「扣掉自己注入之后的空闲」（InjectMarker）
+//
+// `secondsSinceLastEventType(.hidSystemState, …)` 数的是**事件**，不是**人**：我们自己
+// 经 `.cghidEventTap` 投出去的键鼠是真实事件类型，来源和类型都和一只真手分不出来。
+// 产品侧的 `humanActiveRecently` 用「真实输入比我们最后一次注入更新」把这两者分开，
+// 但那只在**一个进程的内存里**成立——跑测时注入来自另外一个二进制（`aom-hidkey`），
+// 于是上一个套件自己打的合成事件让下一个套件以为「人回来了」，整段用例静默不跑
+// （实测：连续跑 intercept 严格隔轮跳过 8/8）。
+//
+// 这里把那一条记录挪到一个**跨进程共享**的地方，让任何一方都能算出同一个数：
+//
+//   at       我们（任何一个 agent-on-mac 进程）最后一次往 HID 流投事件的时刻
+//   humanAt  据此推算的、**人**最后一次输入的时刻
+//
+// 折叠规则（写之前跑一次，读的时候再跑一次，两边同一段逻辑）：
+//   inputAt = now − hidSeconds                 最新一个 HID 事件的时刻
+//   inputAt > at + 0.25  → 这个事件不是我们投的 → humanAt = inputAt
+//   否则                  → 看不穿我们自己的事件 → humanAt 沿用上一次的值
+// 0.25s 是投递到计数器反映之间的滞后（与 `humanActiveRecently` 同一个数）。
+// 沿用而不是「不知道就当人在」，是这条记录存在的意义：人上一次真的动是什么时候，
+// 只有连续记着才知道。
+//
+// 路径固定在 **home 下**，不跟 `AGENT_ON_MAC_STATE_DIR` 走：takeover 这类套件会把自己的
+// 状态目录隔离掉，而这条记录要解决的恰恰是**跨套件**的串味——跟着隔离走就等于没记。
+// 文件 0600，内容只有两个时间戳，没有任何应用名或会话信息。
+//
+// 谁读它：`health.idle`（只读）与 `aom-hidkey useridle`。**没有任何闸门读它**——
+// 产品的判定仍然只用进程内的 `lastOwnInjection`，所以这个文件被谁改了也不会让闸门放行。
+enum InjectMarker {
+  static let url: URL = {
+    let dir = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(".agent-on-mac")
+    try? FileManager.default.createDirectory(
+      at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    return dir.appendingPathComponent("last-inject.json")
+  }()
+
+  /// 上一次落盘的时刻。一次 `type` 会连投几十个事件，每个都写一次文件是白花钱——
+  /// 而一串注入里**第一次**写下的那个读数才是我们要的（那时人的事件还没被我们盖住）。
+  private static var lastWrite = Date.distantPast
+  private static let lock = NSLock()
+
+  static func read() -> (at: Date, humanAt: Date)? {
+    guard let data = try? Data(contentsOf: url),
+      let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let at = o["at"] as? Double, let human = o["humanAt"] as? Double
+    else { return nil }
+    return (Date(timeIntervalSince1970: at), Date(timeIntervalSince1970: human))
+  }
+
+  /// 现在这一刻，人最后一次输入是什么时候（读侧，不写）。
+  /// `selfAt` 传进程内自己的 `lastOwnInjection`，和文件里的取更新的那个。
+  static func humanLastInput(selfAt: Date, hidSeconds: Double) -> Date {
+    let inputAt = Date().addingTimeInterval(-hidSeconds)
+    let prev = read()
+    let lastInject = max(selfAt, prev?.at ?? .distantPast)
+    if inputAt > lastInject.addingTimeInterval(0.25) { return inputAt }
+    return prev?.humanAt ?? inputAt
+  }
+
+  /// 投递之前调用：把「此刻看到的这个事件是谁的」结论折进文件，再把注入时刻推到现在。
+  static func fold(force: Bool = false) {
+    lock.lock(); defer { lock.unlock() }
+    let now = Date()
+    guard force || now.timeIntervalSince(lastWrite) > 0.1 else { return }
+    lastWrite = now
+    let anyEvent = CGEventType(rawValue: ~0) ?? .null
+    let hid = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyEvent)
+    let humanAt = humanLastInput(selfAt: lastOwnInjection, hidSeconds: hid)
+    let payload: [String: Any] = [
+      "at": now.timeIntervalSince1970, "humanAt": humanAt.timeIntervalSince1970,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    writePrivate(data, to: url)
+  }
+
+  /// `health.idle` 的三个数。userIdleSeconds 就是「扣掉自己注入之后的空闲」。
+  static func idleFields() -> [String: Any] {
+    let anyEvent = CGEventType(rawValue: ~0) ?? .null
+    let hid = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyEvent)
+    let lastInject = max(lastOwnInjection, read()?.at ?? .distantPast)
+    let humanAt = humanLastInput(selfAt: lastOwnInjection, hidSeconds: hid)
+    let round = { (d: Double) in (d * 10).rounded() / 10 }
+    return [
+      // 原始 HID 空闲：我们自己的注入也会把它顶到 0。
+      "hidSeconds": round(hid),
+      // 距离**任何一个** agent-on-mac 进程最后一次往 HID 流投事件多久；
+      // 从来没有过就是 null（不是 0，也不是一个假装很大的数）。
+      "sinceSelfInjectSeconds": lastInject == .distantPast
+        ? NSNull() : round(Date().timeIntervalSince(lastInject)),
+      // 人最后一次输入距今多久。跑测的空闲门槛读这个。
+      "userIdleSeconds": round(Date().timeIntervalSince(humanAt)),
+    ]
+  }
+}
 
 /// Was a PERSON at the keyboard within the last `window` seconds?
 ///
@@ -1878,14 +2310,19 @@ func noteOwnInjection() { lastOwnInjection = Date() }
 /// event types a real hand produces — indistinguishable by source or type. The
 /// only thing that CAN tell them apart is our own record of what we sent, so the
 /// test is: real input newer than our last injection.
-func humanActiveRecently(window: Double = 1.2) -> Bool {
-  let types: [CGEventType] = [
-    .keyDown, .keyUp, .flagsChanged,
-    .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
-    .otherMouseDown, .otherMouseUp,
-    .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-    .scrollWheel,
-  ]
+/// `keyboardOnly` 只数键盘事件：投递前围栏问的是「人正在**打字**吗」，鼠标划过屏幕
+/// 不该把一次输入拦下来。一个实现两个问法，免得两份阈值各自漂。
+func humanActiveRecently(window: Double = 1.2, keyboardOnly: Bool = false) -> Bool {
+  let keyboard: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
+  let types: [CGEventType] =
+    keyboardOnly
+    ? keyboard
+    : keyboard + [
+      .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+      .otherMouseDown, .otherMouseUp,
+      .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+      .scrollWheel,
+    ]
   let since =
     types
     .compactMap { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }
@@ -2052,10 +2489,11 @@ func nodeName(from b: AXBatch) -> String? {
 }
 
 /// `batch` 是这个元素的一次批读（NODE_BATCH_ATTRS），描述只从它取值，不再逐个 IPC；
-/// `windowFrame` 是走树时从最近的 AXWindow 节点带下来的窗口 frame，给 visible 用。
+/// `clipFrame` 是走树时一路交下来的可见裁剪矩形（最近的 AXWindow，再与沿途每一层
+/// AXScrollArea 求交），给 visible 用。
 func describeNode(
   _ el: AXUIElement, pid: pid_t, role: String, cap: NodeCapability, text: [String],
-  opts: QueryOpts, batch b: AXBatch, windowFrame: CGRect? = nil
+  opts: QueryOpts, batch b: AXBatch, clipFrame: CGRect? = nil
 ) -> [String: Any] {
   var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role]
   // Registration is under the pid the user ASKED about (the host app), because
@@ -2097,8 +2535,10 @@ func describeNode(
       d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
     }
     // The honest answer to "can I point at this": not the AX frame, the part of it
-    // that survives clipping to the window and to a display.
-    if let f, let v = visibleRect(el, frame: f, windowFrame: windowFrame) {
+    // that survives clipping to its scroll areas, to the window, and to a display.
+    // frame 与 visible 是两个不同的事实：frame 是元素在文档坐标里的位置（滚出视口
+    // 也照答），visible 是此刻真能点到的那块。没有交集就只有 offscreen，没有 visible。
+    if let f, let v = visibleRect(el, frame: f, clip: clipFrame) {
       d["visible"] = [Int(v.minX), Int(v.minY), Int(v.width), Int(v.height)]
     } else {
       d["offscreen"] = true
@@ -2121,11 +2561,12 @@ func passesFilter(_ d: [String: Any], role: String, opts: QueryOpts) -> Bool {
 
 /// Returns the text of this subtree that no node inside it claimed.
 @discardableResult
-/// `windowFrame`：最近一个 AXWindow 祖先的 frame，走到窗口节点时取一次、往下传，
-/// 给 fields:"frames" 的 visible 裁剪用；容器作用域的读取没有它，退回逐节点上溯。
+/// `clipFrame`：可见裁剪矩形，走到 AXWindow 节点时取一次、之后每经过一层
+/// AXScrollArea 再与它求一次交，往下传，给 fields:"frames" 的 visible 用；
+/// 容器作用域的读取没有它，退回逐节点走 `ancestorClip` 上溯。
 func queryWalk(
   _ el: AXUIElement, pid: pid_t, depth: Int, container: String?, opts: QueryOpts,
-  state: inout QueryState, windowFrame: CGRect? = nil
+  state: inout QueryState, clipFrame: CGRect? = nil
 ) -> [String] {
   if state.truncated { return [] }
   state.visited += 1
@@ -2163,10 +2604,19 @@ func queryWalk(
       ]
     }
   }
-  var windowFrame = windowFrame
-  if role == (kAXWindowRole as String) {
+  var clipFrame = clipFrame
+  // 只有真要出几何的读取才付这一次 TIER2（compact 且不按 visible 过滤时不需要 frame）。
+  if opts.fields != "compact" || opts.visibleOnly {
+    if role == (kAXWindowRole as String) {
+      b.fetch(el, NODE_BATCH_TIER2)
+      if let f = b.frame { clipFrame = f }
+    } else if CLIP_ROLES.contains(role) {
+      b.fetch(el, NODE_BATCH_TIER2)
+      if let f = b.frame { clipFrame = clipFrame.map { $0.intersection(f) } ?? f }
+    }
+  } else if role == (kAXWindowRole as String) {
     b.fetch(el, NODE_BATCH_TIER2)
-    if let f = b.frame { windowFrame = f }
+    if let f = b.frame { clipFrame = f }
   }
 
   var children = b.elements(kAXChildrenAttribute as String)
@@ -2218,7 +2668,7 @@ func queryWalk(
   for child in children {
     childText += queryWalk(
       child, pid: pid, depth: depth + 1, container: childContainer, opts: opts, state: &state,
-      windowFrame: windowFrame)
+      clipFrame: clipFrame)
   }
   guard isNode else { return childText }
 
@@ -2240,7 +2690,7 @@ func queryWalk(
   b.fetch(el, NODE_BATCH_TIER2)  // 到这里才确定要描述它
   let d = describeNode(
     el, pid: pid, role: role, cap: cap, text: claimsText ? childText : [], opts: opts,
-    batch: b, windowFrame: windowFrame)
+    batch: b, clipFrame: clipFrame)
   if passesFilter(d, role: role, opts: opts) {
     // The budget is also checked HERE, not only on the way in: a node reserved its
     // slot before walking its children, so an entry-only check overshoots by the
@@ -2945,7 +3395,13 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
 // user's focus, a race with their mouse) and that is the caller's call to make,
 // not a silent fallback's. desktop_pointer is the other channel, asked for by name.
 
-func coerceAXValue(_ v: Any) throws -> CFTypeRef {
+/// `attr`：属性名参与判形。**没有它就写不了 AXSize**——一个两元素数组既可能是点也可能
+/// 是尺寸，原来一律做成 `AXValueCreate(.cgPoint,…)`，于是
+/// `desktop_ax {op:"set", attribute:"AXSize", value:[w,h]}` 永远回
+/// `AXError -25201 (illegal argument)`，而错误里还写着 `settable: true`——看起来像应用
+/// 拒绝，其实是我们送错了类型。实测：对企业微信的窗口写 AXSize 失败、写 AXPosition 成功，
+/// 于是「把一扇被搬动过的窗口还回原样」这件事做不完整（2026-09-06）。
+func coerceAXValue(_ v: Any, attr: String = "") throws -> CFTypeRef {
   if let s = v as? String {
     if s.hasPrefix("ref_") {
       guard let (el, _) = try refs.lookup(s) else { throw HelperError("stale_ref: \(s)") }
@@ -2966,6 +3422,12 @@ func coerceAXValue(_ v: Any) throws -> CFTypeRef {
     }
     let nums = arr.compactMap { ($0 as? NSNumber)?.doubleValue }
     if nums.count == 2 {
+      // AXSize / AXMinValue-Size 一类要的是 CGSize；AXPosition 一类要的是 CGPoint。
+      // 属性名认不出来时按点走（历史行为，AXPosition 是最常写的那个）。
+      if attr.lowercased().hasSuffix("size") {
+        var sz = CGSize(width: nums[0], height: nums[1])
+        if let av = AXValueCreate(.cgSize, &sz) { return av }
+      }
       var p = CGPoint(x: nums[0], y: nums[1])
       if let av = AXValueCreate(.cgPoint, &p) { return av }
     }
@@ -3104,7 +3566,7 @@ func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
     applied.append(["action": action])
   }
   for (name, raw) in writes {
-    let value = try coerceAXValue(raw)
+    let value = try coerceAXValue(raw, attr: name)
     let err = AXUIElementSetAttributeValue(el, name as CFString, value)
     if err == .success, name == (kAXValueAttribute as String) {
       // AX reports success even on elements that silently DROP the write — a
@@ -3274,7 +3736,7 @@ func cmdAx(_ params: [String: Any]) throws -> [String: Any] {
       throw HelperError("op set needs `attribute`")
     }
     guard params.index(forKey: "value") != nil else { throw HelperError("op set needs `value`") }
-    let err = AXUIElementSetAttributeValue(el, attr as CFString, try coerceAXValue(params["value"]!))
+    let err = AXUIElementSetAttributeValue(el, attr as CFString, try coerceAXValue(params["value"]!, attr: attr))
     guard err == .success else {
       throw HelperError(
         "ax_set_failed: \(attr) returned AXError \(err.rawValue) "
@@ -3410,7 +3872,12 @@ func cmdMenu(_ params: [String: Any]) throws -> [String: Any] {
   } else {
     walkMenu((mb as! AXUIElement), path: [], out: &items)
   }
-  var out: [String: Any] = ["app": appInfo(app), "items": items]
+  // 每个 scope 都把结果放在 `nodes` 里；menubar 曾经只答 `items`，agent 按统一的形状
+  // 去读就静默读到空（矩阵第一版把每个栈的菜单栏项都记成 0 项）。现在主字段是 `nodes`，
+  // `items` 留一个版本作为别名，工具描述里注明它会消失。
+  var out: [String: Any] = ["app": appInfo(app), "nodes": items, "items": items]
+  out["itemsAlias"] =
+    "`items` is a deprecated alias of `nodes` and will be removed; read `nodes`."
   if let scopedTo { out["scopedTo"] = scopedTo }
   if let mf = params["menu"] as? String { out["menu"] = mf }
   if enabledOnly { out["enabledOnly"] = true }
@@ -3463,19 +3930,7 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
     // a click on a table row (or a cell inside one) means: select it — AX-native.
     // checked before text-focus so cells that happen to be text fields select
     // their row instead of entering edit mode.
-    var rowEl: AXUIElement? = role == "AXRow" ? el : nil
-    if rowEl == nil {
-      var cursor = el
-      for _ in 0..<3 {
-        guard let parent = axAttr(cursor, kAXParentAttribute as String) else { break }
-        cursor = parent as! AXUIElement
-        if axString(cursor, kAXRoleAttribute as String) == "AXRow" {
-          rowEl = cursor
-          break
-        }
-      }
-    }
-    if let row = rowEl {
+    if let row = rowAncestor(el, role: role) {
       if AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
         == .success
       {
@@ -3505,6 +3960,8 @@ func cmdClick(_ params: [String: Any]) throws -> [String: Any] {
   // No AX path left, so this has to be a real click. Two channels can carry it,
   // and they cost very different things — try the free one first.
   if BackgroundPointer.status().available, let t = windowLocalTarget(el) {
+    // 幽灵光标：默认关着，开着时在这一点上亮一下。见 helper/stage.swift 的 GhostCursor。
+    GhostCursor.flash(at: t.point, kind: "click")
     let ok = backgroundClick(
       at: t.point, window: t.window, windowOrigin: t.origin,
       clicks: max(1, min((params["clicks"] as? Int) ?? 1, 3)),
@@ -3878,19 +4335,46 @@ func cmdType(_ params: [String: Any]) throws -> [String: Any] {
   guard let text = params["text"] as? String else { throw HelperError("missing text") }
   let app = try resolveApp(params)
   let pid = app.processIdentifier
+  try guardInjectionFences(pid: pid, what: "typing \(text.count) character(s)")
   let src = CGEventSource(stateID: .combinedSessionState)
-  // one event pair per grapheme cluster: text views take the whole string either way,
-  // but key-equivalent-driven apps (Calculator-style) only honor one char per event
+  // 途中复查的间隔。一次复查是一个 `IsSecureEventInputEnabled()` 调用（本机量级为
+  // 微秒），而每个字符本来就要睡 12ms——32 个字符约 0.4 s，够短到密码框弹出后最多再
+  // 漏进去几十个字符，也够稀到不给正常输入添成本。
+  let RECHECK_EVERY = 32
+  var typed = 0
+  // 焦点漂移的基线（见 focusSignature 上为什么查的是「目标 pid 的焦点元素」而不是
+  // 「系统焦点进程」）。读不到就没有基线，这一条不生效——**不**因为读不到就拒投：
+  // 有些栈（Electron 的壳、Qt 的自绘区）本来就不发布焦点元素，那不是危险信号。
+  let focusBaseline = focusSignature(pid: pid)
   for ch in text {
+    if typed > 0, typed % RECHECK_EVERY == 0 {
+      try refuseIfSecureInput(what: "typing", typedSoFar: typed)
+      if let baseline = focusBaseline, let now = focusSignature(pid: pid), now != baseline {
+        throw HelperError(
+          "focused_pid_drift_mid_string: this app's keyboard focus moved while the text was "
+            + "being typed — \(typed) character(s) went in, the rest were NOT sent. Focus was on "
+            + "\(focusDescribe(baseline)) when this started and is on \(focusDescribe(now)) now, so "
+            + "the remaining characters would have landed in a different control. Keys here are "
+            + "posted per-pid (CGEventPostToPid), so this is NOT about the user clicking elsewhere "
+            + "— the focus moved INSIDE this app: an autocomplete that accepted a suggestion, a "
+            + "validation that bounced the cursor, a sheet that came up, or another agent focusing "
+            + "a different control. Read the window again "
+            + "and decide where the rest belongs; the partial text is still in the first control.")
+      }
+    }
     let units = Array(String(ch).utf16)
     for phase in [true, false] {
       let ev = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: phase)
       ev?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
       ev?.postToPid(pid)
     }
+    typed += 1
     usleep(12_000)
   }
-  return ["typed": text.count]
+  var out: [String: Any] = ["typed": typed]
+  // 第四条围栏：只上报，不拒绝 —— 见 sheetOnTargetNote
+  if let sheet = sheetOnTargetNote(pid: pid) { out.merge(sheet) { a, _ in a } }
+  return out
 }
 
 /// desktop_type_shell — the ONE tool permitted to inject into a shell-capable
@@ -3999,6 +4483,9 @@ func cmdKey(_ params: [String: Any]) throws -> [String: Any] {
   guard let code = KEYCODES[keyName] else {
     throw HelperError("unknown key \"\(keyName)\"; known: \(KEYCODES.keys.sorted().joined(separator: ","))")
   }
+  // 投递前围栏。放在按键名解析**之后**：一个拼错的键名该得到「不认识这个键」，而不是
+  // 先等 2.4 秒退避再被告诉人在打字。
+  try guardInjectionFences(pid: pid, what: "the key \(combo)")
   // Command shortcuts are menu key equivalents. On a background app, injected
   // events never dispatch them, and even AX-pressing the menu item no-ops when the
   // command validates against the key window (Save, Close, Print — a background app
@@ -4108,13 +4595,32 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
     var out: [String: Any] = ["app": appInfo(existing), "alreadyRunning": true]
     // 应用对象通道的答案在这里就给：有端口给端口；是 Chromium 应用却没端口，如实说这条
     // 通道只对 agent 自己拉起的进程存在，别让调用方到 desktop_web 那里才撞上
-    if let port = cdpPorts[existing.processIdentifier] {
-      out["cdp"] = ["port": port]
+    // `cdp` 这个字段**总是**给，哪怕答案是「没有」。原来只有 Chromium 应用才带它，
+    // 于是「这个应用不吃 CDP」和「这次调用忘了说」在结果里长得一模一样，调用方只能
+    // 到 desktop_web 那里才撞上。理由用一个**可判等的短码**表示，长句子放在 `why` 里。
+    if let found = cdpPortFor(existing.processIdentifier) {
+      out["cdp"] = ["port": found.port, "portSource": found.source]
     } else if existing.bundleURL.flatMap(chromiumBundleKind) != nil {
-      out["cdp"] = ["unavailable": "cdp_unavailable: \(existing.localizedName ?? name) is already "
-        + "running without a DevTools port; the port is a launch argument, so CDP only reaches a "
-        + "process this agent launched itself — drive this instance through desktop_query / "
-        + "desktop_do, never quit it to relaunch"]
+      out["cdp"] = [
+        "unavailable": "already_running", "chromium": true,
+        "why": "\(existing.localizedName ?? name) was already running when this call arrived, and "
+          + "the DevTools port is a LAUNCH ARGUMENT — it cannot be attached to a live process. So "
+          + "CDP reaches only processes this agent started itself. Drive this instance through "
+          + "desktop_query / desktop_do (reads work; on Electron the AX actions are measured NOT "
+          + "to take effect, so plan on screenshot + coordinates), or ask the USER whether it may "
+          + "be quit and reopened by the agent. Never quit it yourself.",
+      ]
+    } else {
+      // 同一个短码 `already_running`：这条路径的调用方问的是「这次 open 之后我能不能
+      // 走 desktop_web」，答案一律是不能，理由的第一层就是「它本来就在跑，端口是启动
+      // 参数」。`chromium:false` 才是「就算重新拉起也没有这条通道」，写在旁边而不是
+      // 换一个短码——两个短码会让调用方以为要分两条路处理。
+      out["cdp"] = [
+        "unavailable": "already_running", "chromium": false,
+        "why": "\(existing.localizedName ?? name) was already running, and it is not an Electron / "
+          + "CEF app either — desktop_web only speaks to Chromium renderers, so relaunching it "
+          + "through the agent would not open this channel. Use desktop_query / desktop_do.",
+      ]
     }
     return out
   }
@@ -4145,6 +4651,8 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   // open 层前台守卫的基线（动作前取）。open 路径实测清白（activates:false 三次实验零翻转），
   // 这里只报不还——见 observeOpenForeground 注释。
   let frontBefore = frontmostApp()
+  // 前台账本的起点。改动 C 的每个字段都是从这一刻起算的实测，不是承诺。
+  let openT0 = Date()
   let cfg = NSWorkspace.OpenConfiguration()
   cfg.activates = (params["activate"] as? Bool) ?? false
   // 新拉起来的应用如果被要求上前台，同样是我们要的，不是它自作主张
@@ -4164,6 +4672,11 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   }
   var cdp: [String: Any]? = nil
   var launchedDirect = false
+  // 启动窗口期：先冻结名单，再发拉起请求。顺序不能反——实测 draw.io 在
+  // `openApplication` 的回调返回**之前**就抢过一次前台（采样：0.66s 抢到、0.73s 才拿到
+  // pid），所以「拿到 pid 再挂闸」永远晚一步。activate:true 时不冻（那时前台是我们要的）。
+  if !cfg.activates { frontGate.beginLaunchWindow() }
+  defer { frontGate.endLaunchWindow() }
   if wantCdp {
     switch try launchWithCdp(url) {
     case .up(let app, let port, let readyMs):
@@ -4178,10 +4691,30 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
       cdp = ["unavailable": "cdp_unavailable: \(why) (port \(port)); the app is running normally "
         + "and usable through desktop_query / desktop_do, just not through desktop_web"]
     case .exited(let why):
-      // 二进制不认这些参数、启动即退：退回 LaunchServices 正常打开，把原因带回去
-      cdp = ["unavailable": "cdp_unavailable: \(why); reopened without the debugging flags — "
-        + "usable through desktop_query / desktop_do, not desktop_web"]
+      // LaunchServices 把请求交给了已经在跑的那个实例（改动 A 之后这条分支的含义变了：
+      // 应用**已经在那个老实例上**，没有「再打开一次」这回事，措辞不能再说 reopened）。
+      // 那个老实例**可能自己就带着端口**（上一个 helper 拉起的，本 helper 重启过）——
+      // 端口写在它的 argv 里，读得回来就照常给，别让调用方以为这条通道断了。
+      if let pid = pidOfRunning(url), let found = cdpPortFor(pid) {
+        opened = NSRunningApplication(processIdentifier: pid)
+        cdp = ["port": found.port, "portSource": found.source]
+      } else {
+        cdp = ["unavailable": "cdp_unavailable: \(why); the existing instance is running and "
+          + "usable through desktop_query / desktop_do, not desktop_web"]
+      }
     }
+  } else if kind != nil {
+    // Chromium 内核的应用，但调用方明确写了 `cdp:false`。字段照给——「这个应用不吃 CDP」
+    // 和「这次是你自己关掉的」在结果里必须分得开，否则调用方到 desktop_web 那里撞上
+    // cdp_unavailable 时无从判断该改哪一边。理由用可判等的短码，长句放 `why`。
+    cdp = [
+      "unavailable": "disabled_by_caller", "chromium": true,
+      "why": "this call passed cdp:false, so \(url.lastPathComponent) was launched WITHOUT a "
+        + "DevTools port even though it is an Electron / CEF app. desktop_web cannot reach this "
+        + "process — the port is a launch argument and cannot be attached afterwards. Drive it "
+        + "through desktop_query / desktop_do, or open it again without cdp:false (that means "
+        + "quitting this instance, which only the USER may decide).",
+    ]
   }
   if !launchedDirect {
     let sem = DispatchSemaphore(value: 0)
@@ -4195,7 +4728,10 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   if let err = openErr { throw HelperError("launch failed: \(err.localizedDescription)") }
   guard let app = opened else { throw HelperError("launch timed out") }
   if cfg.activates { noteAgentActivation(app.processIdentifier) }
-  // 直接 exec 的二进制拿不到 OpenConfiguration.activates；要前台就在它出现后再要
+  // CDP 那条路固定用 activates:false 拉起（见 launchWithCdp）；调用方要前台就在它出现后再要。
+  // 闸门此刻可能立着——`noteAgentActivation` 已经把这个 pid 标成「agent 自己要的」，
+  // 对账线程下一拍（≤100ms）就会把它从名单里摘掉（实验十四b：闸门立着时 activates:true
+  // 也上不了前台，所以这一步不能省）。
   if cfg.activates && launchedDirect { app.activate() }
   // The already-running path went through resolveApp and its consent gate; this
   // path just LAUNCHED something the user may never have agreed to let an agent
@@ -4215,6 +4751,57 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
   if let focus = observeOpenForeground(pid: app.processIdentifier, before: frontBefore) {
     for (k, v) in focus { out[k] = v }
   }
+  out["foreground"] = openForegroundLedger(pid: app.processIdentifier, since: openT0, activated: cfg.activates)
+  return out
+}
+
+/// 改动 C：`open` 之后如实回答「它想抢前台吗、抢成了吗、我们是怎么压住的」。
+///
+/// 在这之前调用方只有事后的 `focusEvents`（托管状态里），拿不到一个能判断的字段——
+/// `cua-driver` 的 `launch_app` 就返回 `self_activation_suppressed`（见
+/// `docs/PRIOR-ART-CUA-RS.md` 第五节）。这里给的是同一件事，但每个字段都能指回一次实测。
+///
+/// **字段的语义要说清楚，别读成它不是的东西**：
+///   `selfActivationAttempts` 数的是**守卫看见的翻转**，也就是「抢到了前台」的那些。
+///   被闸门在源头拒掉的那些调用我们这边**看不见**——判决在 WindowServer 侧，只有它的
+///   os_log 里有 `Denying … permittedFrontASNs`（实验十一）。所以 0 次 attempt 不等于
+///   「它没试」，等于「它一次都没抢到」，`note` 里写明了这一点。
+func openForegroundLedger(pid: pid_t, since: Date, activated: Bool) -> [String: Any] {
+  let evs = frontGuard.events(pid: pid, since: since)
+  let restored = evs.filter { $0.restored }.map { Int($0.restoreMs.rounded()) }
+  let gate = frontGate.state().rawValue
+  var out: [String: Any] = [
+    // 改动 A 之后 CDP 那条分支也走 LaunchServices，所以这里永远是 launchservices；
+    // 字段留着是因为「走的是哪条路」正是那条闸门成不成立的前提，调用方该看得见。
+    "route": "launchservices",
+    "gate": gate,
+    "selfActivationAttempts": evs.count,
+    "selfActivationSuppressed": evs.isEmpty,
+    "restoredMs": restored,
+  ]
+  out["spaceSwitches"] = frontGuard.spaceSwitches(since: since).map { $0 as Any } ?? NSNull()
+  var note =
+    activated
+    ? "opened with activate:true — the foreground was asked for, not taken."
+    : "opened in the background (LaunchServices, activates:false), so this app has no activation "
+      + "right of its own: NSApp.activate is refused by the WindowServer for a background-launched "
+      + "app (measured 24/24 over 12s)."
+  switch frontGate.state() {
+  case .engaged:
+    note += " The source gate (LSPermittedFrontASNs) was up, so even the Carbon SetFrontProcess "
+      + "path Electron uses returns -13066."
+  case .off:
+    note += " The source gate was not engaged during this open."
+  case .unavailable, .disabled:
+    note += " The source gate is \(gate); only the millisecond guard was covering this."
+  }
+  if !evs.isEmpty {
+    note += " It reached the front \(evs.count) time(s) anyway; restoredMs lists how long each "
+      + "took to hand back."
+  }
+  note += " selfActivationAttempts counts grabs that LANDED — attempts refused at the source are "
+    + "only visible in the WindowServer log, not from here."
+  out["note"] = note
   return out
 }
 
@@ -4228,9 +4815,61 @@ func cmdOpen(_ params: [String: Any]) throws -> [String: Any] {
 // 同意闸、接管边界对这条通道同样生效（cmdCdpPort 走 resolveApp）。
 
 /// agent 拉起并带了调试端口的 Electron 进程。进程没了就从表里掉（查询时剪）。
+/// 不再有 `Process` 对象要收尸：拉起走的是 LaunchServices，进程的爹是 launchd，不是我们
+/// （见 launchWithCdp 上的注释）。
 var cdpPorts: [pid_t: Int] = [:]
-/// 直接 exec 的子进程要留住 Process 对象：释放了它，Foundation 就不再替我们收尸。
-var cdpProcesses: [pid_t: Process] = [:]
+
+/// 从进程自己的 argv 里把调试端口读回来。
+///
+/// 解决的是「helper 重启，被它拉起的 Electron 应用还活着，端口再也查不到」——端口是启动
+/// 参数，它**就写在那个进程的 argv 里**，不需要我们自己记。`sysctl KERN_PROCARGS2` 读的
+/// 和 `ps ww -o args=` 是同一份数据，对同一个用户的进程可读。
+///
+/// 这同时否掉了「落盘会新增一条信息暴露面」那个顾虑：argv 对同用户的任何进程本来就可见
+/// （实测：`ps ww -o args= -p <pid>` 完整打印 `--remote-debugging-port=…`），落不落盘都
+/// 一样；而落盘还多一份会过期的副本要清。所以这里不落盘。
+///
+/// 布局是 `argc(int32) | exec_path\0 | 对齐的 \0 | argv[0…argc-1] | env`。这里不解析 argc：
+/// 只按 NUL 切开扫一遍，命中前缀就取数字。多扫到 env 不改变答案（没有哪个环境变量叫这个
+/// 名字），而少解析一层就少一处会错的边界。
+func cdpPortFromArgv(_ pid: pid_t) -> Int? {
+  var argmax: Int32 = 0
+  var maxSize = MemoryLayout<Int32>.size
+  var mibMax: [Int32] = [CTL_KERN, KERN_ARGMAX]
+  guard sysctl(&mibMax, 2, &argmax, &maxSize, nil, 0) == 0, argmax > 0 else { return nil }
+  var buf = [UInt8](repeating: 0, count: Int(argmax))
+  var len = Int(argmax)
+  var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+  let rc = buf.withUnsafeMutableBytes { raw -> Int32 in
+    sysctl(&mib, 3, raw.baseAddress, &len, nil, 0)
+  }
+  guard rc == 0, len > 4 else { return nil }
+  let prefix = Array("--remote-debugging-port=".utf8)
+  var s = 4
+  while s < len {
+    var e = s
+    while e < len && buf[e] != 0 { e += 1 }
+    if e - s > prefix.count, Array(buf[s..<(s + prefix.count)]) == prefix {
+      let digits = String(decoding: buf[(s + prefix.count)..<e], as: UTF8.self)
+      if let p = Int(digits), p > 0, p < 65536 { return p }
+    }
+    s = e + 1
+  }
+  return nil
+}
+
+/// 端口的唯一查处：先看内存表，没有就从 argv 恢复。
+///
+/// 恢复来的端口必须**此刻真的有人在听**才算数（`loopbackPortAccepting`）——进程还在、
+/// argv 里也有那个参数，但 DevTools 已经不在了（fuse 关掉、应用自己收了端口）的情况
+/// 不能报成可用，否则调用方拿到一个连不上的端口，错误落在 MCP server 那边、说不清。
+/// 恢复成功就回填内存表，下一次不必再读 argv。
+func cdpPortFor(_ pid: pid_t) -> (port: Int, source: String)? {
+  if let p = cdpPorts[pid] { return (p, "launch") }
+  guard let p = cdpPortFromArgv(pid), loopbackPortAccepting(p) else { return nil }
+  cdpPorts[pid] = p
+  return (p, "argv")
+}
 
 /// 只看 bundle 结构，不看名字：分发出去的机器上装了什么我们一概不知道。
 ///   Electron → Contents/Frameworks/Electron Framework.framework
@@ -4288,59 +4927,88 @@ func loopbackPortAccepting(_ port: Int) -> Bool {
 /// 端口通常在窗口出现之前就监听（readyMs 会带回实测值）。
 let CDP_PORT_WAIT_S = 8.0
 
+/// 这个 bundle 此刻在跑的那个进程的 pid（按 bundleURL 比对，不看名字）。
+func pidOfRunning(_ url: URL) -> pid_t? {
+  NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url.standardizedFileURL }?
+    .processIdentifier
+}
+
 enum CdpLaunch {
   case up(NSRunningApplication, Int, Int)  // app, port, 从 exec 到端口可连的毫秒数
   case noPort(NSRunningApplication, Int, String)  // 进程在、端口没开
   case exited(String)  // 注册成应用之前就退了
 }
 
-/// 直接 exec `Contents/MacOS/<CFBundleExecutable>`——LaunchServices 的 open 不把参数交给
-/// 应用的 argv（实验二用的就是直接 exec）。仍是后台拉起：不 activate；Electron 启动期的
-/// 自激活由 cmdOpen 交给 FrontGuard 还回。两个 disable-* 参数是截图的保命符：被别的
-/// 窗口盖住时渲染进程会被节流，`Page.captureScreenshot` 一直挂着；带上之后被遮挡也
-/// 119ms 返回（实验二复测两次）。
+/// 经 LaunchServices 后台拉起（`NSWorkspace.openApplication` + `activates:false`），把调试
+/// 端口从 `OpenConfiguration.arguments` 送进 argv。
+///
+/// **为什么不是直接 exec 二进制**：实验九量到，经 LaunchServices 后台拉起的应用，
+/// `NSApp.activate(ignoringOtherApps:)` 12 秒 24/24 全被 WindowServer 拒——这是 macOS 14
+/// 自带的、不要任何 entitlement 的源头闸门。直接 exec `Contents/MacOS/<exe>` 把它绕过去了：
+/// 同一个 fixture，`.app` 经 LS 拉起是 0 次翻转，裸二进制 exec 是 13 次 activate、
+/// 占前台 3.96s、Space 切 3 次。对 Electron 本身没差别（它走的是 Carbon `SetFrontProcess`，
+/// 两条路都拦不住，那一层交给 FrontGate 闸门），但这条分支对**任何被判成 Chromium 内核的
+/// 应用**都生效——CEF 壳、主进程走 AppKit 激活的混合栈应用本来可以被 LS 白拦下来。
+///
+/// 参数送得到：实测带闸门后台拉 Obsidian，端口 **≤500ms** 就绪，
+/// `http://127.0.0.1:<port>/json/version` 返回 `Chrome/128.0.6613.186 … obsidian/1.7.7`
+/// （RUNLOG-2026-09-05 09:29:13–26）。附带好处：TCC 的 responsible process、应用注册、
+/// Dock 图标都回到正常路径，也不再需要「等它注册成应用」的 15 秒轮询——`openApplication`
+/// 的回调给回来的就已经是 `NSRunningApplication`。
+///
+/// 两个 disable-* 参数是截图的保命符：被别的窗口盖住时渲染进程会被节流，
+/// `Page.captureScreenshot` 一直挂着；带上之后被遮挡也 119ms 返回（实验二复测两次）。
+/// 原来 `standardOutput = nullDevice` 是防 Electron 日志污染 helper 的协议流；走 LS 之后
+/// 子进程不再继承 helper 的 stdout，这个顾虑自动消失。
 func launchWithCdp(_ url: URL) throws -> CdpLaunch {
-  guard let exe = Bundle(url: url)?.executableURL else {
-    throw HelperError("cdp_unavailable: \(url.lastPathComponent) has no CFBundleExecutable")
-  }
   let port = try freeLoopbackPort()
-  let proc = Process()
-  proc.executableURL = exe
-  proc.arguments = [
+  let t0 = Date()
+  // LS 对「已经在跑的实例」是激活而不是重开，argv 送不进去。判据是「回来的是个老 pid」
+  // ——和原来 `.exited` 那条分支（子进程启动即退）说的是同一件事。
+  let running = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
+  let cfg = NSWorkspace.OpenConfiguration()
+  cfg.activates = false
+  cfg.arguments = [
     "--remote-debugging-port=\(port)",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
   ]
-  // 子进程继承 stdout 就会把 Electron 的日志混进 helper 的协议流；全部丢掉
-  proc.standardOutput = FileHandle.nullDevice
-  proc.standardError = FileHandle.nullDevice
-  proc.standardInput = FileHandle.nullDevice
-  do { try proc.run() } catch {
-    throw HelperError("launch failed: \(error.localizedDescription)")
+  var opened: NSRunningApplication?
+  var openErr: Error?
+  let sem = DispatchSemaphore(value: 0)
+  NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, err in
+    opened = app
+    openErr = err
+    sem.signal()
   }
-  let t0 = Date()
-  let pid = proc.processIdentifier
-  cdpProcesses[pid] = proc
-  // 直接 exec 的进程要等它向系统注册成应用才查得到（NSRunningApplication 为 nil 的那段
-  // 是"还没注册"，不是"没了"——见 processIsGone）
-  var app: NSRunningApplication? = nil
-  let registerDeadline = Date().addingTimeInterval(15)
-  while app == nil && Date() < registerDeadline {
-    app = workspaceApp(pid)
-    if app == nil {
-      if !proc.isRunning {
-        cdpProcesses.removeValue(forKey: pid)
-        return .exited(
-          "\(exe.lastPathComponent) exited with status \(proc.terminationStatus) before registering "
-            + "as an app when launched with --remote-debugging-port (a second instance of an "
-            + "already-running app usually hands off to the first and exits; some binaries reject "
-            + "unknown flags)")
+  // LaunchServices 的回调对**重的** Electron 应用可以拖很久（实测 Trae / Trae CN 超过 15s
+  // 都没回来）。回调超时**不能**当成「没起来」就返回：进程其实已经在跑了，而调用方拿不到
+  // pid，于是既收不掉也驱动不了——survey 里两个应用就是这么泄漏在机器上的。
+  // 所以超时之后再自己去进程表里找这个 bundle：找得到就用它，找不到才算失败。
+  if sem.wait(timeout: .now() + 15) == .timedOut {
+    let hard = Date().addingTimeInterval(20)
+    while opened == nil, Date() < hard {
+      if let pid = pidOfRunning(url), !running.contains(pid) {
+        opened = NSRunningApplication(processIdentifier: pid)
+        break
       }
-      usleep(50_000)
+      usleep(200_000)
     }
   }
-  guard let app else {
-    throw HelperError("launch timed out: \(exe.lastPathComponent) (pid \(pid)) did not register as an app within 15s")
+  if let openErr {
+    throw HelperError("launch failed: \(openErr.localizedDescription)")
+  }
+  guard let app = opened else {
+    throw HelperError(
+      "launch timed out: LaunchServices did not report \(url.lastPathComponent) running within 35s, "
+        + "and no new process for that bundle appeared in the process table either. If a window did "
+        + "appear, the app is running unmanaged — find it with desktop_app {op:\"list\"}.")
+  }
+  let pid = app.processIdentifier
+  if running.contains(pid) {
+    return .exited(
+      "\(url.lastPathComponent) was already running (pid \(pid)); LaunchServices hands the request "
+        + "to the existing instance, so --remote-debugging-port never reaches its argv")
   }
   let portDeadline = Date().addingTimeInterval(CDP_PORT_WAIT_S)
   while Date() < portDeadline {
@@ -4352,45 +5020,78 @@ func launchWithCdp(_ url: URL) throws -> CdpLaunch {
   }
   return .noPort(
     app, port,
-    "\(exe.lastPathComponent) (pid \(pid)) did not open a DevTools port within "
+    "\(url.lastPathComponent) (pid \(pid)) did not open a DevTools port within "
       + "\(Int(CDP_PORT_WAIT_S))s of launch — it ignores --remote-debugging-port (an Electron "
       + "fuse, or the app filters its own argv)")
 }
 
-/// server 动手前的查询：这个 pid 有没有我们记下的调试端口。走 resolveApp，所以应用同意闸
-/// 和接管边界对 desktop_web 的每一步都生效；`op` 让菜单栏面板的「它在干什么」一栏跟上。
+/// desktop_web 的每一步动手前都先走这里查端口，所以这是 CDP 通道唯一能挂闸的地方。
+///
+/// 原来这里只有 `resolveApp`，而 `currentCommand` 是 `"cdp_port"` —— 它不在
+/// `MUTATING_COMMANDS` 里，也不在 `INPUT_INJECTION_COMMANDS` 里，于是这条通道只过了
+/// 应用同意闸一道：用户按了「接管」的应用照样能点、能打字；别的 agent 托管着的应用
+/// 照样能动；对一个 Electron 终端（Hyper 一类）`desktop_web {op:"type"}` + `key:"Enter"`
+/// 就是执行 shell 命令——而 `desktop_type_shell` 的整个设计前提是「注入 shell 只有它一个
+/// 工具名」，宿主的按名授权因此被绕过。web.mjs 的文件头当时写的是「接管边界同样生效」，
+/// 那句话不成立。
+///
+/// 修法是把 op 翻译成它**实质上是哪一类操作**，再走同一个 `resolveApp` 漏斗——闸挂在目标
+/// 解析上这条规矩不变，变的只是这次解析报的是什么身份。read / targets / screenshot 是只读，
+/// 保持原样。
 func cmdCdpPort(_ params: [String: Any]) throws -> [String: Any] {
+  // 每个动词登记在哪一档，**必须逐个写出来**。原来这里是 `default: break`，也就是
+  // 「没登记过的 op 一律按只读处理」——加一个新动词（比如 drag）的默认后果是它**静默
+  // 降到最松的一档**，而且降级发生在闸门之前，谁都看不见。默认必须朝严的那边倒：
+  // 认不出来的动词按 `set_value`（写 + 文本注入，最严的一档）算，宁可多问一次。
+  let cdpOp = (params["op"] as? String) ?? "read"
+  switch cdpOp {
+  // 只读的三个，逐个点名（不是靠 default 兜底）
+  case "read", "targets", "wait", "screenshot": break
+  case "click", "drag": currentCommand = "click"
+  case "type": currentCommand = "type"
+  case "key": currentCommand = "key"
+  // eval 能做点击和打字能做的一切（页面里调应用自己的 API），所以按最严的一档算：
+  // 既是写操作，也是文本注入。
+  case "eval": currentCommand = "set_value"
+  default: currentCommand = "set_value"
+  }
   let app = try resolveApp(params)
   let pid = app.processIdentifier
   for (p, _) in cdpPorts where processIsGone(p) {
     cdpPorts.removeValue(forKey: p)
-    cdpProcesses.removeValue(forKey: p)
   }
-  guard let port = cdpPorts[pid] else {
+  guard let found = cdpPortFor(pid) else {
     let name = app.localizedName ?? "pid \(pid)"
     let chromium = app.bundleURL.flatMap(chromiumBundleKind) != nil
     throw HelperError(
       chromium
-        ? "cdp_unavailable: \(name) (pid \(pid)) is running WITHOUT a DevTools port. CDP only works "
-          + "for a process THIS agent launched itself — the port is a launch argument, it cannot be "
-          + "attached to a running app — so this channel covers processes opened with desktop_app "
-          + "{op:\"open\"} (cdp on by default for Electron / CEF apps) whose open reported cdp:{port}, "
-          + "and nothing the user started. Drive this one through desktop_query / desktop_do, or "
-          + "ask the user whether it may be quit and reopened by the agent (never quit it yourself)."
+        ? "cdp_unavailable: \(name) (pid \(pid)) is running WITHOUT a DevTools port. The port is a "
+          + "LAUNCH ARGUMENT — it cannot be attached to a live process — so this channel covers "
+          + "processes opened with desktop_app {op:\"open\"} (cdp on by default for Electron / CEF "
+          + "apps) whose open reported cdp:{port}, and nothing the user started plainly. This was "
+          + "checked BOTH ways: the port table this helper keeps, and the process's own argv "
+          + "(sysctl KERN_PROCARGS2 — that is how a port survives a helper restart), and neither "
+          + "has a live --remote-debugging-port for this pid. Drive it through desktop_query / "
+          + "desktop_do, or ask the user whether it may be quit and reopened by the agent "
+          + "(never quit it yourself)."
         : "cdp_unavailable: \(name) (pid \(pid)) is not an Electron / CEF app; desktop_web only "
           + "speaks to Chromium renderers. Use desktop_query / desktop_do.")
   }
-  if let op = params["op"] as? String {
+  do {
     let verb: String
-    switch op {
+    switch cdpOp {
     case "click": verb = "点击"
+    case "drag": verb = "拖拽"
     case "type": verb = "输入"
     case "key": verb = "按键"
-    default: verb = "查看"
+    case "read", "targets", "wait", "screenshot": verb = "查看"
+    default: verb = "操作"  // 认不出来的动词：面板上也别说成「查看」
     }
     lastActionByPid[pid] = (verb, Date())
   }
-  return ["pid": pid, "port": port, "app": appInfo(app)]
+  // `portSource` 说的是这个端口是怎么知道的：`launch` = 本 helper 拉起时记下的，
+  // `argv` = 从进程 argv 里恢复的（本 helper 重启过，或端口是别的 helper 给的）。
+  return ["pid": pid, "port": found.port, "portSource": found.source, "app": appInfo(app)]
 }
 
 func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
@@ -4404,6 +5105,74 @@ func cmdQuit(_ params: [String: Any]) throws -> [String: Any] {
   // out from under them is the worst thing that could still get through
   let ok = app.terminate()  // graceful terminate only — apps may prompt to save; never force
   return ["requested": ok, "app": appInfo(app)]
+}
+
+/// 按 pid 问一句：这个应用此刻有没有立着一扇模态窗，上面写着什么、有哪几个按钮。
+///
+/// **为什么这条读得到，而 CDP 读不到**（实测，`docs/experiments/cdp/20260906-modal.mjs`）：
+/// 一发组合键经 CDP 投进 Obsidian 1.13.7，走 AppKit 的菜单快捷键匹配，命中的菜单项开了
+/// 一个 `NSAlert`，主线程停在 `-[NSApplication _doModalLoop:]` 里。DevTools 端点也在主线程
+/// 上，于是 `keyUp` 与其后的 `Runtime.evaluate` 各等满 3 s、连 `/json` 都不答（2 s 无应答）。
+/// **同一时刻 AX 照常应答**：`windows` 3 / 4 / 3 ms，`read_window` 23 / 26 / 18 ms，读回的
+/// 正是那扇 260×232 的框——`modal:true`、`subrole:AXDialog`、里面两段静态文本和两个按钮
+/// （Copy / OK）。模态 run loop 仍然在跑 run loop，AX 的请求走的是它认的那些 source。
+///
+/// 成本压在「一次窗口枚举 + 命中那扇窗的浅层走查」上：这条是在一次超时之后才问的，
+/// 不该顺手变成一次全树读取。
+func cmdCdpModal(_ params: [String: Any]) throws -> [String: Any] {
+  try requireTrust()
+  let app = try resolveApp(params)
+  let pid = app.processIdentifier
+  let axApp = AXUIElementCreateApplication(pid)
+  // 超时压到 1s：这条命令的整个用途就是「端点挂住了，换一条路问」，它自己不能也挂住。
+  AXUIElementSetMessagingTimeout(axApp, 1.0)
+  var found: [String: Any]? = nil
+  for w in allAXWindows(axApp) {
+    let sub = axString(w, kAXSubroleAttribute as String) ?? ""
+    let role = axString(w, kAXRoleAttribute as String) ?? ""
+    let isModal =
+      axBool(w, kAXModalAttribute as String) == true || sub == "AXDialog"
+      || sub == "AXSystemDialog" || role == "AXSheet"
+    guard isModal else { continue }
+    var d: [String: Any] = ["role": role, "modal": true]
+    if !sub.isEmpty { d["subrole"] = sub }
+    if let t = axString(w, kAXTitleAttribute as String), !t.isEmpty { d["title"] = t }
+    if let n = nodeName(w), !n.isEmpty { d["name"] = n }
+    if let p = axPoint(w, kAXPositionAttribute as String),
+      let s = axSize(w, kAXSizeAttribute as String)
+    {
+      d["frame"] = [Int(p.x), Int(p.y), Int(s.width), Int(s.height)]
+    }
+    // 框上的字和按钮：深度 4 够到 NSAlert 的全部内容（实测那扇框的正文和按钮都在
+    // 窗口的直接子节点上），再深就是在为别人的自定义面板付钱。
+    var texts: [String] = []
+    var buttons: [String] = []
+    func scan(_ el: AXUIElement, _ depth: Int) {
+      if depth > 4 { return }
+      let r = axString(el, kAXRoleAttribute as String) ?? ""
+      if r == "AXStaticText" || r == "AXTextField" {
+        if let v = axString(el, kAXValueAttribute as String) ?? axString(el, kAXTitleAttribute as String),
+          !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, texts.count < 12
+        {
+          texts.append(v)
+        }
+      }
+      if r == "AXButton", let n = nodeName(el), !n.isEmpty, buttons.count < 12 {
+        buttons.append(n)
+      }
+      for c in axChildren(el) { scan(c, depth + 1) }
+    }
+    for c in axChildren(w) { scan(c, 1) }
+    if !texts.isEmpty { d["text"] = texts }
+    if !buttons.isEmpty { d["buttons"] = buttons }
+    d["ref"] = refs.register(w, pid: pid)
+    found = d
+    break
+  }
+  var out: [String: Any] = ["app": appInfo(app), "pid": Int(pid), "modal": found != nil]
+  if let found { out["window"] = found }
+  out["windows"] = allAXWindows(axApp).count
+  return out
 }
 
 func cmdWindows(_ params: [String: Any]) throws -> [String: Any] {
@@ -4516,6 +5285,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
     scrollDest = (id: wid, origin: wf.origin)
   }
   if BackgroundPointer.status().available, let d = scrollDest {
+    GhostCursor.flash(at: point, kind: "scroll")
     if backgroundScroll(
       at: point, window: d.id, windowOrigin: d.origin, dx: Int(dx), dy: Int(dy))
     {
@@ -4524,6 +5294,7 @@ func cmdScroll(_ params: [String: Any]) throws -> [String: Any] {
   }
 
   // 事件记录也不成 — real wheel event via micro-activation + HID
+  GhostCursor.flash(at: point, kind: "scroll")
   withOverlaySuppressed(pid) {
     withActivation(pid) {
       let savedCursor = CGEvent(source: nil)?.location
@@ -4576,6 +5347,11 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   let to = try pointFrom("to")
   if params["app"] == nil, params["pid"] == nil, let p = refPid { pid = p }
 
+  // 「放下」这一档的删除闸（审计 A-8 / TODO 15）。必须在这里而不是 resolveApp 里：
+  // 判据是**落点**，而落点在两端都解析完之前不存在。应用同意 / 接管 / 托管那几道闸
+  // 早在 resolveApp 里过完了，这一道只补删除类确认，走的是同一个 guard。
+  try guardDestructiveDrop(pid: pid, from: from, to: to)
+
   // 拖拽和点击是同一件事的两半，没有理由一半后台一半抢焦点。条件是两端落在**同一个
   // 窗口**里：事件记录是按窗口寻址的，跨窗口的拖拽（把东西拖到另一个应用里）没法用
   // 这条路表达，那种情况老老实实回落。
@@ -4591,6 +5367,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   if BackgroundPointer.status().available, let d = dragDest,
     d.frame.contains(from), d.frame.contains(to)
   {
+    GhostCursor.flash(at: to, kind: "drag")
     if backgroundDrag(from: from, to: to, window: d.id, windowOrigin: d.frame.origin) {
       return [
         "from": [Int(from.x), Int(from.y)], "to": [Int(to.x), Int(to.y)],
@@ -4599,6 +5376,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
 
+  GhostCursor.flash(at: to, kind: "drag")
   withOverlaySuppressed(pid) { hidMouse(at: from, pid: pid, dragTo: to) }
   try throwIfInterfered()
   return [
@@ -4632,6 +5410,31 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
   // this channel is still allowed to click.
   // 删除类闸门刚在 resolveApp 里对同一个点做过这次命中测试，两秒内直接复用
   let hit = elementAtScreenPointCached(point, pid: app.processIdentifier)
+
+  // AppKit 的表格行在**非 key 窗口**上不吃坐标点击。NSTableView 不重写
+  // `acceptsFirstMouse:`，所以窗口不是 key 时 AppKit 在派送前就把这一发 mouseDown
+  // 吞掉；NSButton / NSButton 派生的复选框重写了它，同一扇窗口上照样点得中。
+  // 实测（`bin/aom-mx-appkit`，2026-09-05）：一模一样的事件记录点击，应用没激活时
+  // fixture 的 status 停在 `field:`（只让文本框结束了编辑，说明事件确实到了窗口），
+  // 把 fixture activate 之后同一条代码路径立刻答 `row:2`、再点答 `row:3`。
+  // 所以这不是通道坏了，是 AppKit 对非 key 窗口的结构性行为，helper 侧修不了投递。
+  // 能修的是选路：一行在 AX 里的原生说法就是「选中」，ref 路径早就这么走
+  // （`ax_select_row`），坐标路径漏了。`method` 如实写走的是哪条。
+  // 只对单击左键这么做：双击是「打开」、右键是上下文菜单，都不是选中。
+  if clicks == 1, (params["button"] as? String) != "right",
+    frontmostApp()?.processIdentifier != app.processIdentifier,
+    let el = hit, let row = rowAncestor(el),
+    AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success
+  {
+    return [
+      "clicked": [Int(x), Int(y)], "clicks": 1, "method": "ax_select_row", "activated": false,
+      "note": "the hit test landed on a table row, and AppKit tables ignore coordinate clicks "
+        + "while their window is not key (NSTableView does not accept first mouse) — selected it "
+        + "through AX instead, which is what a click on a row means. Buttons and checkboxes in "
+        + "the same window DO take coordinate clicks. Pass clicks:2 for open-on-double-click, "
+        + "or activate the app first if you need the literal mouse-down.",
+    ]
+  }
   var dest = topAppWindow(app.processIdentifier, at: point).map { (id: $0.id, origin: $0.frame.origin) }
   if dest == nil, let el = hit, let win = ancestorWindow(el), let wf = elementFrame(win),
     let wid = axWindowID(win), wf.contains(point)
@@ -4639,6 +5442,7 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
     dest = (id: wid, origin: wf.origin)
   }
   if BackgroundPointer.status().available, let d = dest {
+    GhostCursor.flash(at: point, kind: "click")
     let ok = backgroundClick(
       at: point, window: d.id, windowOrigin: d.origin, clicks: clicks,
       right: (params["button"] as? String) == "right")
@@ -4650,6 +5454,7 @@ func cmdClickAt(_ params: [String: Any]) throws -> [String: Any] {
     }
   }
 
+  GhostCursor.flash(at: point, kind: "click")
   withOverlaySuppressed(app.processIdentifier) {
     hidMouse(
       at: point, pid: app.processIdentifier, right: (params["button"] as? String) == "right",
@@ -4972,6 +5777,38 @@ func cmdScript(_ params: [String: Any]) throws -> [String: Any] {
 // bundle，加一次 127.0.0.1 的只读 HTTP），按应用的同意闸是为「读它的界面」设的，
 // 一次静态盘点不该替调用方把那个问题问出去。
 func cmdStack(_ params: [String: Any]) throws -> [String: Any] {
+  // `path`：对一个**没在跑**的 .app 也回答「它是什么栈」。判定只看 bundle 结构、
+  // Info.plist 和主二进制的链接表——那三样在安装时就定下了，跟跑没跑没有关系。
+  // 有了这条，「本机装的应用里还有第二个 Flutter / 第一个 CEF 主栈吗」这种问题
+  // 可以用产品自己的判据扫一遍，而不是在脚本里把判据重写一遍（重写就会和产品分叉）。
+  // 运行时才有的东西（通道此刻可用不可用、推荐路线、CDP 端口）这条路给不了，如实说明。
+  if let path = params["path"] as? String {
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+      throw HelperError("no app bundle at \(path)")
+    }
+    let url = URL(fileURLWithPath: path)
+    let info = detectStack(bundleURL: url)
+    var out: [String: Any] = [
+      "stack": info.stack, "evidence": info.evidence, "bundle": info.bundlePath,
+      "running": false,
+      "note": "judged from the bundle on disk (frameworks, Info.plist, the main binary's link "
+        + "table) — nothing was launched. Which channels are usable RIGHT NOW, the recommended "
+        + "route and any DevTools port need a running process: pass `app` or `pid` instead.",
+    ]
+    if !info.embeds.isEmpty { out["embeds"] = info.embeds }
+    // 「支持哪些通道」同样是装出来的属性，可以离线回答。
+    var supports: [String] = []
+    if info.stack == "electron" || info.stack == "cef" { supports.append("cdp") }
+    if info.sdef != nil { supports.append("sdef") }
+    if info.appIntents { supports.append("app_intents") }
+    if !info.urlSchemes.isEmpty { supports.append("url_scheme") }
+    if info.jetbrains { supports.append("jetbrains_rest") }
+    out["supports"] = supports
+    if let sdef = info.sdef { out["sdef"] = sdef }
+    if !info.urlSchemes.isEmpty { out["urlSchemes"] = info.urlSchemes }
+    return out
+  }
   let app = try resolveAppUnrecorded(params)
   return stackDetail(app)
 }
@@ -5125,12 +5962,28 @@ func cmdLog(_ params: [String: Any]) throws -> [String: Any] {
 
 func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {
   guard CGPreflightScreenCaptureAccess() else {
+    // 拒绝之前先把宿主登记进 TCC 的「屏幕录制」列表——不登记的话下面那句"去设置里打开"
+    // 是句空话，列表里根本没有它可开。见 requestScreenRecordingOnce。
+    let registered = requestScreenRecordingOnce()
     throw HelperError(
       "screen_recording_not_granted: screenshots need Screen Recording permission. "
-        + "Everything else (read/click/type) works without it — prefer `read`.")
+        + "Everything else (read/click/type) works without it — prefer `read`."
+        + (registered
+          ? " This host has now asked the system for that permission for the first time, which "
+            + "both registers it under System Settings > Privacy & Security > Screen Recording "
+            + "(it is not listed there until something asks) and raises the system's own prompt. "
+            + "Ask the user to answer it, or to switch the host on in that list, then call again."
+          : " The host is already registered under System Settings > Privacy & Security > "
+            + "Screen Recording; ask the user to switch it on there."))
   }
   // stage:true 截整块舞台显示器（上面只有 agent 搬上去的窗口）——见 helper/stage.swift
-  if (params["stage"] as? Bool) == true { return try stage.screenshot() }
+  if (params["stage"] as? Bool) == true {
+    // `capture:"cgdisplay"` 只在测试钩子下听（见 StageManager.screenshot 的 forceCG）。
+    let forceCG =
+      (params["capture"] as? String) == "cgdisplay"
+      && ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1"
+    return try stage.screenshot(forceCG: forceCG)
+  }
   // With a ref, capture the window that element is actually in. Without one,
   // "the first on-screen window of this pid" is a guess, and it guesses wrong for
   // exactly the case a screenshot is usually being taken for — a sheet or dialog
@@ -5147,17 +6000,28 @@ func cmdScreenshot(_ params: [String: Any]) throws -> [String: Any] {
   } else {
     let app = try resolveApp(params)
     let pid = app.processIdentifier
-    guard
-      let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-        as? [[String: Any]]
-    else { throw HelperError("could not list windows") }
-    guard
-      let win = infos.first(where: {
-        ($0[kCGWindowOwnerPID as String] as? Int) == Int(pid)
-          && (($0[kCGWindowLayer as String] as? Int) ?? 1) == 0
-      }), let n = win[kCGWindowNumber as String] as? Int
-    else { throw HelperError("no on-screen window for pid \(pid)") }
-    winId = n
+    // 走 appWindows，不再自己扫一遍窗口列表。原来这里是就地一个 `first(where: layer == 0)`：
+    // 少了 appWindows 已经有的两条过滤（全透明窗口、小于 2×2 的管道窗口），于是一扇看不见
+    // 的辅助窗口就可能被截下来；层级判据也和别处不一致（这里 == 0，appRealWindows 是
+    // < CHROME_WINDOW_LAYER，topAppWindow 是任意层）。
+    // 层级判据分两级，而不是一刀 `< CHROME_WINDOW_LAYER`。实测（`bin/aom-blindwindows
+    // overlay`，2026-09-05）：主窗口 480×348 在 layer 0，上面浮着一块 400×140 的
+    // `.floating` NSPanel；一刀切之下截到的是那块 140pt 高的浮层，不是应用的窗口。
+    // 浮层、下拉、气泡都在 layer 0 之上，而 sheet 和对话框**就在 layer 0**（它们是
+    // 父窗口的子窗口），所以「先在 layer 0 里取最前的一扇」既拿到了 sheet，又不会被
+    // 一块浮层劫走。整个应用只有浮层时（菜单栏工具那种）才放宽到 CHROME 之下——
+    // 否则那种应用就一张图都截不出来。
+    let onScreen = appWindows(pid, .optionOnScreenOnly)
+    let candidates =
+      onScreen.filter { $0.layer == 0 }.isEmpty
+      ? onScreen.filter { $0.layer < CHROME_WINDOW_LAYER }
+      : onScreen.filter { $0.layer == 0 }
+    guard let win = candidates.first else {
+      throw HelperError(
+        "no on-screen window for pid \(pid) — it may be on another Space, minimized, or have "
+          + "only a menu-bar item. desktop_overview {other_spaces:true} says which.")
+    }
+    winId = Int(win.id)
   }
   // capture via the system's own screencapture tool (it picks the right backend per OS)
   let path = NSTemporaryDirectory() + "agent-on-mac-\(Int(Date().timeIntervalSince1970)).png"
@@ -5251,10 +6115,18 @@ struct SkyLightFront {
   typealias SetFrontFn = @convention(c) (UnsafeMutableRawPointer, UInt32, UInt32) -> OSStatus
   typealias PsnPidFn = @convention(c) (UnsafeMutableRawPointer, UnsafeMutablePointer<pid_t>) -> OSStatus
   typealias PidPsnFn = @convention(c) (pid_t, UnsafeMutableRawPointer) -> OSStatus
+  typealias MainConnFn = @convention(c) () -> Int32
+  typealias ActiveSpaceFn = @convention(c) (Int32) -> UInt64
   let getFront: GetFrontFn
   let setFront: SetFrontFn
   let psnToPid: PsnPidFn
   let pidToPsn: PidPsnFn
+  /// 用户此刻待着的 Space。闸门挡得住前台翻转，**挡不住窗口排序引发的 Space 切换**
+  /// （draw.io 实测复现两次，见 NO-FOREGROUND-ROUTES 实验十四）——所以这个残留必须
+  /// 能被测出来、能被如实上报，而不是只在文档里写一句。两个符号缺任一就是 nil，
+  /// 空间计数退回 0 并在 open 的返回体里标 `spaceSwitches: null`。
+  let activeSpace: ((Int32) -> UInt64)?
+  let connection: Int32
   /// kCPSUserGenerated：让 WindowServer 把这次设置当成用户发起的，别的应用随后的
   /// 「合作式激活」请求不会压过它。
   static let userGenerated: UInt32 = 0x200
@@ -5279,11 +6151,21 @@ struct SkyLightFront {
       unavailableReason = "private symbol(s) not found on this macOS: \(missing.joined(separator: ", "))"
       return nil
     }
+    // 这两个是**可选**的：缺了只是量不到 Space 切换，守卫本身照常工作。
+    var space: ((Int32) -> UInt64)? = nil
+    var conn: Int32 = 0
+    if let mc = dlsym(h, "SLSMainConnectionID"), let as_ = dlsym(h, "SLSGetActiveSpace") {
+      conn = unsafeBitCast(mc, to: MainConnFn.self)()
+      let fn = unsafeBitCast(as_, to: ActiveSpaceFn.self)
+      space = { fn($0) }
+    }
     return SkyLightFront(
       getFront: unsafeBitCast(gf, to: GetFrontFn.self),
       setFront: unsafeBitCast(sf, to: SetFrontFn.self),
       psnToPid: unsafeBitCast(pp, to: PsnPidFn.self),
-      pidToPsn: unsafeBitCast(pf, to: PidPsnFn.self))
+      pidToPsn: unsafeBitCast(pf, to: PidPsnFn.self),
+      activeSpace: space,
+      connection: conn)
   }()
 
   func frontPid() -> pid_t {
@@ -5370,6 +6252,9 @@ final class HeldKeys {
   private var heldCount: [pid_t: Int] = [:]
   private var replayedCount: [pid_t: Int] = [:]
   private var droppedCount: [pid_t: Int] = [:]
+  /// 测试钩子撑开的扣住窗口的截止时刻。只有 `testBeginHold` 会把它推到未来；
+  /// 在它之内 `abandon` 是空操作（守卫每 1ms 一拍，否则钩子置上的状态活不过一拍）。
+  private var testHoldUntil = Date.distantPast
 
   /// 守卫线程：决定还回 pid 的那一刻。重复调用（还回没落地、下一拍重试）不重置起点，
   /// 超时是从第一次算的。
@@ -5387,6 +6272,10 @@ final class HeldKeys {
   func endRestore(_ pid: pid_t, restored: Bool) -> (replayed: Int, dropped: Int) {
     lock.lock()
     guard holdingPid == pid else { lock.unlock(); return (0, 0) }
+    // 测试钩子撑开的窗口里不让守卫收走（同 abandon）。实测：只挡住 abandon 不够——
+    // 守卫的还回**落地**走的是这条路，它把队列清空、`holdingPid` 置回 -1，
+    // 于是钩子开的窗口里取样读到 `queued=0 droppedTotal=66`。
+    if Date() < testHoldUntil { lock.unlock(); return (0, 0) }
     // 落地太晚也不重放：半秒前的键现在才送到，用户多半已经重打过一遍。
     let restored = restored && Date().timeIntervalSince(holdingSince) <= maxHoldS
     holdingPid = -1
@@ -5414,6 +6303,10 @@ final class HeldKeys {
   func abandon(_ pid: pid_t) {
     lock.lock(); defer { lock.unlock() }
     guard holdingPid == pid else { return }
+    // 测试钩子开的那一段窗口里不让守卫收走（见 testBeginHold）。守卫线程每 1ms 一拍，
+    // 看见被保护的 pid 在前台却不还回就 `abandon`——于是钩子刚置上的扣住态活不过一拍，
+    // 队列还没等到那串键就空了（实测：`queued=0 droppedTotal=66`）。
+    if Date() < testHoldUntil { return }
     dropLocked()
   }
 
@@ -5437,6 +6330,58 @@ final class HeldKeys {
   func counts(pid: pid_t) -> (held: Int, replayed: Int, dropped: Int) {
     lock.lock(); defer { lock.unlock() }
     return (heldCount[pid] ?? 0, replayedCount[pid] ?? 0, droppedCount[pid] ?? 0)
+  }
+
+  /// **写钩子**：直接把扣住队列置于「正在替 pid 攥着」的状态，`ms` 毫秒后自己松开。
+  ///
+  /// 为什么需要它（`docs/TODO.md` 已完成第 28 条留下的那条依赖）：`beginRestore` 只在
+  /// **守卫真的决定还回**的那一刻被调用，而那要求先发生一次真实的前台翻转。用户停在
+  /// 全屏 Space、fixture 走两段式激活时，翻转守卫按边界三（人在动就不抢）放行，
+  /// 那一轮就没有可扣的键，断言只能 SKIP——三次重试也只是把撞运气重复三遍。
+  /// 上限（`cap`）是这个类**自己的**主张，不该靠另一层的偶发状态才验得到。
+  ///
+  /// 只在 `AGENT_ON_MAC_TEST_HOOKS=1` 下存在，MCP 面上没有这个名字。它**不**碰前台、
+  /// 不投任何事件、不改守卫的任何状态：只把 `holdingPid` 置上，和守卫走同一把锁、
+  /// 同一条 `dropLocked` 收尾。`ms` 有上限（2s），到点自己 `abandon`，不会把用户的
+  /// 键盘扣住不放。
+  func testBeginHold(pid: pid_t, ms: Int) -> [String: Any] {
+    let capped = max(50, min(ms, 2000))
+    beginRestore(pid)
+    lock.lock()
+    testHoldUntil = Date().addingTimeInterval(Double(capped) / 1000.0)
+    lock.unlock()
+    DispatchQueue.global().asyncAfter(deadline: .now() + Double(capped) / 1000.0) { [weak self] in
+      guard let self else { return }
+      self.lock.lock()
+      self.testHoldUntil = .distantPast
+      self.lock.unlock()
+      self.abandon(pid)
+    }
+    var d = snapshot()
+    d["testHoldMs"] = capped
+    return d
+  }
+
+  /// 只读现场：此刻攥着几个键、上限是多少、在替谁攥着。
+  ///
+  /// 为什么要暴露它：`test/keyhold.mjs` 原来验「不无限期攥着」的办法是先造一次真实的
+  /// 前台翻转、再看副作用，而这台机器上用户是否停在全屏 Space、fixture 激活分几段都
+  /// 不是套件能控制的——翻转守卫按边界三（人在动就不抢）放行时那一轮只能 SKIP。
+  /// 断言要测量它自己的主张：上限就是上限，直接对它取样比造一次翻转再看副作用可靠。
+  /// 纯读，不改任何状态。
+  func snapshot() -> [String: Any] {
+    lock.lock(); defer { lock.unlock() }
+    return [
+      "queued": held.count,
+      "cap": HELD_KEY_MAX_COUNT,
+      "maxHoldMs": Int(maxHoldS * 1000),
+      "holdingPid": holdingPid == -1 ? NSNull() : Int(holdingPid) as Any,
+      "holdingForMs": holdingPid == -1
+        ? NSNull() : Int(Date().timeIntervalSince(holdingSince) * 1000) as Any,
+      "heldTotal": heldCount.values.reduce(0, +),
+      "replayedTotal": replayedCount.values.reduce(0, +),
+      "droppedTotal": droppedCount.values.reduce(0, +),
+    ]
   }
 
   private func dropLocked() {
@@ -5476,6 +6421,14 @@ final class FrontGuard {
   private(set) var unavailableReason: String? = nil
   /// 用户最后待着的不受保护的应用。守卫线程自己维护，不问 NSWorkspace。
   private var lastUserFront: pid_t = -1
+  /// 用户的 Space 换过的时刻。只在**有 pid 被保护时**采样：闸门管不到窗口排序引发的
+  /// Space 切换（draw.io 实测），所以这是 open 返回体里 `spaceSwitches` 的数据源，
+  /// 也是「闸门的已知残留还在不在」的唯一可测量证据。滚动保留 200 条。
+  private var spaceChanges: [Date] = []
+  private var lastSpace: UInt64 = 0
+  /// 守卫线程每拍都要问「现在有没有人被保护」。持锁遍历字典太贵，用一个只在
+  /// protect/unprotect/过期时更新的计数替代。
+  private var protectedCountHint = 0
   /// 测试钩子：决定还回之后先等这么久再动手。真实窗口只有 3–7ms，从外面没法把
   /// 「用户的键」塞进去；把窗口人为拉长，扣住—重放才测得到。只经 test_guard_delay 设置。
   var testRestoreDelayMs = 0
@@ -5519,6 +6472,7 @@ final class FrontGuard {
     // 里清，而限时保护到期时不经过 unprotect，同一个 pid 再被保护就永远停着。
     if protected[pid] == nil { forgetEpisode(pid) }
     protected[pid] = until
+    protectedCountHint = protected.count
   }
 
   func unprotect(_ pid: pid_t) {
@@ -5526,6 +6480,7 @@ final class FrontGuard {
     lock.lock(); defer { lock.unlock() }
     protected.removeValue(forKey: pid)
     forgetEpisode(pid)
+    protectedCountHint = protected.count
   }
 
   /// 一段保护结束（显式解除、限时到期、或新一段开始）时清掉它的计数。持锁调用。
@@ -5566,6 +6521,28 @@ final class FrontGuard {
     return events.filter { $0.pid == pid }.suffix(limit).map { $0.note }
   }
 
+  /// 闸门此刻该挡住谁：所有**仍在有效期内**的被保护 pid。FrontGate 每 100ms 问一次。
+  /// 与守卫保护的是同一批 pid、同一批边界——闸门是这批 pid 的第一道，守卫是第二道。
+  func gatePids() -> Set<pid_t> {
+    lock.lock(); defer { lock.unlock() }
+    let now = Date()
+    var out: Set<pid_t> = []
+    for (pid, until) in protected {
+      if let u = until, u <= now { continue }
+      out.insert(pid)
+    }
+    protectedCountHint = out.count
+    return out
+  }
+
+  /// 从 `since` 起用户的 Space 换过几次。守卫没在采样（没人被保护 / 符号缺失）时返回 nil
+  /// ——「没测」和「测了是 0」不是一回事。
+  func spaceSwitches(since: Date) -> Int? {
+    guard SkyLightFront.shared?.activeSpace != nil else { return nil }
+    lock.lock(); defer { lock.unlock() }
+    return spaceChanges.filter { $0 >= since }.count
+  }
+
   private func record(_ e: Event) {
     lock.lock(); defer { lock.unlock() }
     if e.restored { restoreCounts[e.pid, default: 0] += 1 }
@@ -5581,6 +6558,29 @@ final class FrontGuard {
     lock.unlock()
     while true {
       usleep(FRONT_GUARD_POLL_US)
+      // Space 采样：只在有人被保护时做（一次 WindowServer 往返，常态下不该白付）。
+      // 闸门挡下前台翻转之后，用户唯一还可能察觉到的残留就是这个。
+      if let space = sky.activeSpace {
+        lock.lock()
+        let watching = protectedCountHint > 0
+        lock.unlock()
+        if !watching {
+          // 不采样的那段时间 Space 照样会变。留着旧值，下一段一开始就会多记一次
+          // 「换过」——那是账上的假阳性，不是残留。归零，下一段从第一个读数开始建基线。
+          lock.lock(); lastSpace = 0; lock.unlock()
+        } else {
+          let sp = space(sky.connection)
+          if sp != 0 {
+            lock.lock()
+            if lastSpace != 0 && sp != lastSpace {
+              spaceChanges.append(Date())
+              if spaceChanges.count > 200 { spaceChanges.removeFirst(spaceChanges.count - 200) }
+            }
+            lastSpace = sp
+            lock.unlock()
+          }
+        }
+      }
       let f = sky.frontPid()
       guard f != last else { continue }
       let seen = Date()
@@ -6222,6 +7222,16 @@ final class OverlayManager: NSObject {
         "pid": l.pid, "name": l.name, "mode": l.mode.rawValue,
         "keyboard": l.blockKeyboard, "frontmost": l.pid == frontPid,
       ]
+      // 源头闸门此刻挡不挡这个应用。托管的每一拍闸门都可能开合（用户一动手就撤，
+      // 1.2s 后再立），所以这是**此刻**的读数，不是这次托管的性质。
+      switch frontGate.state() {
+      case .engaged:
+        d["frontGate"] = frontGate.statusFields()["frontGateBlocked"]
+          .flatMap { ($0 as? [Int])?.contains(Int(l.pid)) } == true
+          ? "engaged (this app cannot come to the front while it is up)" : "engaged (for another app)"
+      case .off: d["frontGate"] = "off"
+      case .unavailable, .disabled: d["frontGate"] = frontGate.state().rawValue
+      }
       // 托管期间这个应用自己抢了几次前台、我们还回去了几次。agent 该看见它：
       // 一个反复把自己顶到前面的应用，多半正在等人回答什么。
       if frontGuard.available {
@@ -6253,9 +7263,7 @@ final class OverlayManager: NSObject {
       // Where the overlay actually is on screen, in the same top-left coordinate
       // frame as click_at: `chip` so the agent can tell the user where to press,
       // `scrim` so "is the window really covered" is checkable rather than assumed.
-      let zeroScreen =
-        NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
-      let H = zeroScreen?.frame.height ?? 0
+      let H = primaryScreenHeight()  // 唯一一处定义，见 primaryScreenHeight
       func axFrame(_ w: NSWindow?) -> [Int]? {
         guard let w = w, w.isVisible else { return nil }
         let f = w.frame
@@ -6332,9 +7340,7 @@ final class OverlayManager: NSObject {
     else { return nil }
     // AX is top-left origin, y-down; Cocoa is bottom-left, y-up. The flip constant
     // is the height of the screen at global origin (the one carrying the menu bar).
-    let zeroScreen =
-      NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
-    let H = zeroScreen?.frame.height ?? 0
+    let H = primaryScreenHeight()  // 唯一一处定义，见 primaryScreenHeight
     return CGRect(x: p.x, y: H - p.y - s.height, width: s.width, height: s.height)
   }
 
@@ -6735,6 +7741,13 @@ final class OverlayManager: NSObject {
     return snapshot.blockedPid
   }
 
+  /// 阻断快照有多旧（毫秒）。`shouldSuppressKey` 的失效判据就是它超过 2s；
+  /// 断言要能直接读到这个数，而不是从副作用倒推。
+  func snapshotAgeMs() -> Int {
+    snapshotLock.lock(); defer { snapshotLock.unlock() }
+    return Int(Date().timeIntervalSince(snapshot.at) * 1000)
+  }
+
   func shouldSuppressKey(_ event: CGEvent) -> Bool {
     snapshotLock.lock()
     let snap = snapshot
@@ -6806,6 +7819,19 @@ func keyTapCallback(
     return Unmanaged.passUnretained(event)
   }
   if type == .keyDown { overlays.diagBump("sawKeyDown") }
+  // 测试缝：**吞掉 Escape**。只在 AGENT_ON_MAC_TEST_SEAM_EAT_ESCAPE=1 时存在。
+  //
+  // 它存在的唯一理由是验**取证机制本身**（`docs/OPEN-FLAKES.md` §1）。那条偶发红
+  // 已经装了取证：失败时把 `aom-listen`（挂在我们的 tap 后面、只听不拦）的记录落盘，
+  // 并按三种结果分类。可「取证会不会真的落盘、分类对不对」这件事本身从没被验过——
+  // 而它只在下一次红的时候才有一次机会。这条缝人为丢一发，把那一次机会变成随时可验：
+  // 我们的 tap 吃掉 Escape → 尾部的 aom-listen 看不见它 → 分类必须是「记录里根本没有」。
+  if TEST_SEAM_EAT_ESCAPE, type == .keyDown || type == .keyUp,
+    event.getIntegerValueField(.keyboardEventKeycode) == 53
+  {
+    overlays.diagBump("seamAteEscape")
+    return nil
+  }
   // 守卫正在把应用自抢的前台还回：这几毫秒里的键是给用户自己的应用的，扣住，落地后
   // 重放。逃生快捷键先于此放行。三种类型都扣（修饰键的 flagsChanged 也是那次输入的一部分）。
   if !overlays.isEscapeHatch(event) && heldKeys.offer(event) {
@@ -6824,6 +7850,10 @@ func keyTapCallback(
   }
   return Unmanaged.passUnretained(event)
 }
+
+/// 测试缝：吞掉 Escape，用来验取证机制本身（见 keyTapCallback 里那段）。
+let TEST_SEAM_EAT_ESCAPE: Bool =
+  ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_EAT_ESCAPE"] == "1"
 
 /// Refuse an agent action when the user has taken manual control of that app.
 /// Refuse to touch an app another agent has taken custody of.
@@ -7120,6 +8150,209 @@ func guardTextInputAllowed(_ pid: pid_t) throws {
   }
 }
 
+// MARK: - 投递前围栏（只管键盘投递）
+//
+// 闸门（同意 / 接管 / 托管 / 终端档 / 删除类确认）回答的是「允不允许对这个应用动手」。
+// 这一层回答的是另一个问题：**此刻**把键投出去安不安全。三条实现成拒绝、一条实现成
+// 如实上报，来源是 docs/PRIOR-ART-CLAUDE-CU.md §10 第 1 条（对照实现有、这里原来没有的
+// 四条前置检查），落点与现有的干扰守卫同一层：解析目标之后、投第一个事件之前。
+
+/// 测试缝：让围栏以为安全输入开着。和别的缝同规矩——只认 env、任何 MCP 命令都设不了、
+/// 在 health.testSeams 里报出来。真实触发（`EnableSecureEventInput`）需要另一个进程配合，
+/// 缝让「开着时怎么办」这一半可以单独跑。
+let TEST_SEAM_SECURE_INPUT: Bool = {
+  !(ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_SECURE_INPUT"] ?? "").isEmpty
+}()
+
+/// 安全输入模式现在开着吗（密码框、锁屏输入、sudo 提示、密码管理器……）。
+///
+/// `IsSecureEventInputEnabled()` 是公开 API，答的是整台机器的状态：任何进程调过
+/// `EnableSecureEventInput` 都算。开着的时候系统本来就不让合成键盘事件进去，所以这里
+/// 拒绝换掉的是一次**静默的空投**——原来那种情况下 `type` 返回 `{"typed": 12}`，字一个
+/// 都没进去，调用方没有任何办法知道。
+func secureInputActive() -> Bool {
+  if TEST_SEAM_SECURE_INPUT { return true }
+  return IsSecureEventInputEnabled()
+}
+
+/// 会话字典里的 `kCGSSessionSecureInputPID`。
+///
+/// **它不是「谁开的安全输入」**，尽管名字看着像。实测（2026-09-05，本机 macOS 14.5）：
+/// 一个 pid 97128 的进程调 `EnableSecureEventInput()`，这个键报的是 **49978（当时在前台
+/// 的 Claude）**；关掉之后整个键消失。所以它答的是「和这次安全输入相关的那个前台进程」，
+/// 不是持有者。原来这里写的是「It is held by X」——那句话会把一个无辜的应用点名成元凶，
+/// 比不说更糟。改成如实说这个字段是什么、以及它已知的不准。
+func secureInputFieldNote() -> String {
+  guard let d = CGSessionCopyCurrentDictionary() as? [String: Any],
+    let named = (d["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, named > 0
+  else { return "" }
+  let who = workspaceApp(named)?.localizedName ?? processPath(named).map {
+    ($0 as NSString).lastPathComponent
+  } ?? "pid \(named)"
+  return
+    " The session's secure-input field names \(who) (pid \(named)) — measured, that field carries "
+    + "the FRONTMOST process, not whoever actually turned secure input on, so it is a place to "
+    + "look, not the culprit."
+}
+
+/// 退避多少次、每次多久。对照实现是 6×400ms；照抄，因为这个量级的依据在那边是实测的，
+/// 这边没有自己的测量可以拿来定一个不同的数。
+let INJECT_BACKOFF_TRIES = 6
+let INJECT_BACKOFF_US: useconds_t = 400_000
+
+/// 人正在往**同一个应用**里打字吗。
+///
+/// 范围是刻意窄的。我们的键是按 pid 投的（`postToPid`），用户在别的窗口里打字和这次
+/// 投递互不相干——把那也拦下来等于「只要有人在用电脑就不能干活」，那不是围栏是关门。
+/// 真正会出事的是同一扇窗口：人正在敲，我们往同一个焦点里插字符，两串文本交织在一起。
+func humanTypingIntoSameApp(_ pid: pid_t) -> Bool {
+  if let seam = testSeamTypingFrontPid() { return seam == pid }
+  guard humanActiveRecently(window: 1.0, keyboardOnly: true) else { return false }
+  return frontPidFast() == pid
+}
+
+/// 测试缝：「有人正在往 pid P 里打字」。
+///
+/// 为什么要缝：这条围栏成立要两件事同时为真——HID 上刚有键盘输入，**并且**目标就是当前
+/// 前台应用。跑测里两件都造不出来：--bg 的 fixture 是 accessory，永远不到前台；而
+/// 「人连续敲 2.4 秒」只能由人来敲。没有缝，这条围栏就只能一直写着「未验」。
+///
+/// 形状照 `AGENT_ON_MAC_TEST_CONFIRM` / `<stateDir>/test-confirm`：env 变量决定缝**在不在**
+/// （helper 一辈子固定，任何 desktop_* 命令都设不了、读不到），文件决定这一刻的答案
+/// （所以套件能在一次投递**途中**把答案翻过来，正是要验的那种时序）。文件内容是一个 pid：
+/// 「此刻人正在往这个 pid 里打字」。文件不在 = 没人在打。
+///
+/// 缝**只替掉 HID 那一半的取证**，`pid` 相等这一半照旧是真的比较——「目标不是前台就不
+/// 退避」这条范围收窄的规则因此仍然是被真的走了一遍，不是被缝喂出来的。
+let TEST_SEAM_TYPING: Bool = {
+  !(ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_SEAM_TYPING"] ?? "").isEmpty
+}()
+
+func testSeamTypingFrontPid() -> pid_t? {
+  guard TEST_SEAM_TYPING else { return nil }
+  let f = stateDirURL.appendingPathComponent("test-typing")
+  guard let s = try? String(contentsOf: f, encoding: .utf8) else { return nil }
+  return pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+/// 目标窗口上压着 sheet / 模态吗——**只上报，不拒绝**。
+///
+/// 对照实现在这种情况下不投。这里没有照做，理由是能说清的：往 sheet 里打字是正当且常见
+/// 的（存储对话框填文件名、登录框填账号），拒掉它会砍掉一大块正常能力；而「键会落到
+/// sheet 上而不是文档里」这件事，调用方只要知道就能自己决定。所以这里把 `activeSheet`
+/// 原样带回结果，措辞与 `desktop_query` / `blockingSheetNote` 一致。
+/// 这是一条**明知的取舍**，不是漏——改成拒绝需要一条能分辨「想投给 sheet」和「不知道
+/// sheet 在」的规则，现在没有。
+/// 成本刻意压到「一次 AXFocusedWindow + 它的直接子节点」：键本来就是投给焦点窗口的，
+/// 那扇窗口之外的 sheet 与这次投递无关；而 `type` 会被成串地调，不该为每次调用付一趟
+/// 全窗口枚举（Flutter / JVM 那种树上，每个元素 1–4ms）。
+func sheetOnTargetNote(pid: pid_t) -> [String: Any]? {
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 1.0)
+  guard let win = axAttr(axApp, kAXFocusedWindowAttribute as String) else { return nil }
+  let roots = [win as! AXUIElement]
+  guard let sheet = findActiveSheet(roots, pid: pid) else { return nil }
+  let name = (sheet["name"] as? String) ?? (sheet["role"] as? String) ?? "a sheet"
+  return [
+    "activeSheet": sheet,
+    "sheetNote":
+      "A modal \(sheet["role"] as? String ?? "sheet") is up over this window (\(name)) — the "
+      + "keys went to whatever IT has focused, not to the window underneath. That is often what "
+      + "you wanted (a save dialog's filename field); read again to check.",
+  ]
+}
+
+/// 安全输入这一条单独拿出来，因为长文本要在**投递途中**反复问它：一串 2000 字符投到
+/// 一半用户按了密码管理器的快捷键，后半段就落进了一个安全输入的世界。
+/// `typedSoFar` 非 nil 表示这是途中的复查，报的是「投了多少、剩下的没投」。
+func refuseIfSecureInput(what: String, typedSoFar: Int?) throws {
+  guard secureInputActive() else { return }
+  if let done = typedSoFar {
+    throw HelperError(
+      "secure_input_mid_string: secure input mode turned ON while this text was being typed — "
+        + "\(done) character(s) went in, the rest were NOT sent."
+        + secureInputFieldNote()
+        + " Something on this machine started reading a password (a password field, a password "
+        + "manager, an authorisation prompt). The partial text is still in the field: tell the "
+        + "user what happened and let them decide whether to clear it. Do not retry blindly.")
+  }
+  throw HelperError(
+    "secure_input_active: macOS secure input mode is ON, so \(what) is refused."
+      + secureInputFieldNote()
+      + " Secure input means something on this machine is reading a password — while it is on "
+      + "the system drops synthetic keyboard events anyway, so injecting would have reported "
+      + "success and delivered nothing. Wait until the password field is dismissed and try "
+      + "again; never try to work around this.")
+}
+
+/// 目标 pid 此刻键盘焦点在哪个元素上，压成一条可比对的签名。
+///
+/// **为什么是「这个 pid 的焦点元素」而不是「系统焦点进程」**：Claude 桌面版那条
+/// `focused_pid_drift_mid_string` 检查的是「系统的前台/焦点进程在投递途中变了」——它按
+/// **系统焦点**投递，所以焦点进程一变，后半段就落到别的应用里。我们不是：键是
+/// `CGEventPostToPid` 按 pid 投的，用户在别的窗口里点来点去与这次投递去哪毫无关系
+///（`user_actively_typing` 那条也是同一个理由，只在目标就是前台应用时才管）。
+/// 照抄那条检查会得到一个**永远不会正确触发**的守卫。
+///
+/// 在按 pid 的模型下，同样的危害以另一个形状出现：**目标应用自己把键盘焦点挪走了**。
+/// 自动补全接受了一条建议、校验失败把光标弹回上一个字段、一扇 sheet 弹出来抢走焦点——
+/// 后半段字符就落进了另一个控件，而这半串文本可能正是一段不该出现在那里的东西。
+/// 所以复查的对象是：**这个 pid 的 AXFocusedUIElement 还是不是投递开始时的那一个**。
+///
+/// 签名而不是元素指针：AX 元素对象可以被重建（同一个控件、不同的 AXUIElement），
+/// 直接 `CFEqual` 会误报。签名取角色 / 子角色 / 标题 / 标识 / 位置，够分辨「换了控件」。
+/// 读不到焦点（返回 nil）时给 nil，调用方按「没有基线可比」处理，不当作漂移。
+func focusSignature(pid: pid_t) -> String? {
+  let axApp = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(axApp, 1.0)
+  guard let raw = axAttr(axApp, kAXFocusedUIElementAttribute as String) else { return nil }
+  let el = raw as! AXUIElement
+  var parts: [String] = []
+  for a in [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXIdentifierAttribute,
+            kAXDescriptionAttribute] as [String] {
+    parts.append(axString(el, a) ?? "")
+  }
+  if let p = axPoint(el, kAXPositionAttribute as String) {
+    parts.append("\(Int(p.x)),\(Int(p.y))")
+  }
+  if let sz = axSize(el, kAXSizeAttribute as String) {
+    parts.append("\(Int(sz.width))x\(Int(sz.height))")
+  }
+  return parts.joined(separator: "\u{1}")
+}
+
+/// 焦点漂移的可读描述：把签名还原成人看得懂的一行。
+func focusDescribe(_ sig: String?) -> String {
+  guard let sig else { return "nothing focused" }
+  let p = sig.components(separatedBy: "\u{1}")
+  let role = p.count > 0 && !p[0].isEmpty ? p[0] : "?"
+  let label = p.dropFirst(2).first(where: { !$0.isEmpty }) ?? ""
+  let at = p.count >= 6 ? " at \(p[5])" : ""
+  return label.isEmpty ? "\(role)\(at)" : "\(role) \(String(reflecting: label))\(at)"
+}
+
+/// 键盘投递前的围栏。`what` 只用来把拒绝的话说清楚（"typing" / "the key cmd+s"）。
+func guardInjectionFences(pid: pid_t, what: String) throws {
+  try refuseIfSecureInput(what: what, typedSoFar: nil)
+  var tries = 0
+  while humanTypingIntoSameApp(pid) {
+    guard tries < INJECT_BACKOFF_TRIES else {
+      throw HelperError(
+        "user_actively_typing: someone is typing in \"\(frontAppName(pid))\" right now — the "
+          + "same app this call would inject into, and the same window their keystrokes are "
+          + "going to. Waited \(INJECT_BACKOFF_TRIES * Int(INJECT_BACKOFF_US) / 1000)ms and they "
+          + "are still typing, so \(what) was NOT sent: interleaving two streams of text into "
+          + "one field produces a sentence neither of you wrote. Nothing was done. Wait for "
+          + "them to finish, or say what you need typed and let them do it. (Typing into an app "
+          + "the user is NOT typing in is unaffected — this only fires on the app in front of "
+          + "them.)")
+    }
+    usleep(INJECT_BACKOFF_US)
+    tries += 1
+    try refuseIfSecureInput(what: what, typedSoFar: nil)
+  }
+}
+
 // MARK: - destructive operations: a human confirms, the agent cannot self-approve
 //
 // Some operations cannot be undone by looking again: quitting an app, moving
@@ -7308,6 +8541,120 @@ func elementAtScreenPointCached(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
   return el
 }
 
+// MARK: - 拖拽的「放下」这一档
+//
+// 这里是 docs/TODO.md 第 15 条 / 审计 A-8 缺的那条规则。要求写在那两处：**对「放下」
+// 成立**，而不能让正常拖放全弹窗。所以规则的形状是这样定的：
+//
+//  1. **只在词表命中时弹**，绝不 fail-closed。按坐标点击那一档是 fail-closed 的
+//     （读不到标签就问），因为一次点击的落点通常**有**标签，读不到本身就异常；放下正好
+//     相反——列表重排、拖进画布、拖进文本框，落点基本都是没有标签的容器，照搬 fail-closed
+//     等于每一次正常拖放都弹一次，而一个天天弹的对话框保护不了任何东西
+//     （DESTRUCTIVE_TERMS 头上那段话说的就是这件事）。
+//  2. **判据是落点，不是起点**。起点是「拖了什么」，落点才是「拖去哪了」，而不可逆的是
+//     后者：同一个文件拖进另一个文件夹是移动，拖进废纸篓是删除。
+//  3. 落点读三层：**落点元素本身 + 它 ≤2 层祖先**的 title / description / role
+//     （AX 里废纸篓那类落区常常是一个没标题的容器，标题在它外面那层上），外加**落点那扇
+//     窗口的标题**（把整扇「删除」面板当落区的应用）。任一命中词表就走确认闸。
+//  4. 落点可能**不在这个应用里**（拖到 Dock 的废纸篓、拖进另一个应用的窗口），所以命中
+//     测试用 system-wide 的 AXUIElementCopyElementAtPosition，不是按 pid 的那条。
+//     `elementAtScreenPoint` 头上记着这条 API 在被完全遮挡的窗口上会答错——那条记录成立，
+//     代价也认：这里答错的方向是「读到一个没标签的祖先」，也就是不弹，与规则 1 同向。
+//  5. **起点是文件 / 邮件那类行、而落点落在另一个应用的窗口里，算「移动」不算删除**——
+//     这条不是一个额外的放行开关（规则 1 之下本来就只有命中词表才弹），它是说明这种
+//     跨应用拖放**不该**被补一条 fail-closed 的例外：把 Finder 里一行拖进另一个应用，
+//     绝大多数是「打开 / 附件 / 导入」，落点没有标签是常态而不是可疑。
+//
+// 已知漏的（写下来，别把上面读成全覆盖）：一个自己画的、没给无障碍标签的垃圾桶图标，
+// 和一个标题与内容无关的删除面板，都读不到。标签匹配是 best-effort，这一档也不例外。
+
+/// 落区词表。比 `DESTRUCTIVE_TERMS` 多几个**只在落点上才安全**的词。
+///
+/// 「Trash」「废纸篓」单独作为控件标签太松（Finder 侧栏里就有一行叫「废纸篓」，点它是
+/// 打开文件夹，不是删除），所以它们不在 `DESTRUCTIVE_TERMS` 里；但**放到那上面**这个动作
+/// 本身就是删除，所以在这一档里它们是核心词。反过来 `DESTRUCTIVE_TERMS` 那批（delete /
+/// 删除 / discard …）在这里同样成立，直接并进来。
+let DROP_TARGET_TERMS: [String] = DESTRUCTIVE_TERMS + [
+  "trash", "wastebasket", "recycle bin", "废纸篓", "垃圾桶", "回收站", "垃圾箱",
+]
+
+func dropTargetIsDestructive(_ raw: String) -> Bool {
+  if labelIsDestructive(raw) { return true }
+  var s = raw.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+  while let last = s.last, "….:∙ ".contains(last) {
+    s = String(s.dropLast()).trimmingCharacters(in: .whitespaces)
+  }
+  guard !s.isEmpty, s.count <= 48 else { return false }
+  for term in DROP_TARGET_TERMS {
+    if s == term { return true }
+    guard s.hasPrefix(term), s.count > term.count else { continue }
+    if !(term.first?.isASCII ?? true) { return true }
+    let next = s[s.index(s.startIndex, offsetBy: term.count)]
+    if !(next.isLetter || next.isNumber) { return true }
+  }
+  return false
+}
+
+/// 拖拽两端，由 cmdDrag 在算完之后填、过完闸就清。只在 stdin 线程上用，和
+/// `lastPointHit` 同一条线程规矩。
+var pendingDrop: (from: CGPoint, to: CGPoint)? = nil
+
+/// 落点那扇窗口的标题（不限本应用）——窗口服务器答，没有屏幕录制授权时它不给标题，
+/// 那时这一路读到的是空串，规则退化成只看元素标签。
+func windowTitleAtPoint(_ p: CGPoint) -> String? {
+  guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+    as? [[String: Any]]
+  else { return nil }
+  for info in infos {
+    guard let b = info[kCGWindowBounds as String] as? [String: CGFloat],
+      let x = b["X"], let y = b["Y"], let w = b["Width"], let h = b["Height"],
+      CGRect(x: x, y: y, width: w, height: h).contains(p)
+    else { continue }
+    guard let t = info[kCGWindowName as String] as? String, !t.isEmpty else { continue }
+    return t
+  }
+  return nil
+}
+
+/// 放下这一发，构成删除吗。
+func dropIntent(pid: pid_t, from: CGPoint, to: CGPoint) -> (op: String, label: String)? {
+  var cands: [String] = []
+  let sys = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(sys, 1.0)
+  var hit: AXUIElement?
+  if AXUIElementCopyElementAtPosition(sys, Float(to.x), Float(to.y), &hit) == .success,
+    let el = hit
+  {
+    var cursor: AXUIElement? = el
+    for _ in 0...2 {  // 落点本身 + 两层祖先
+      guard let c = cursor else { break }
+      for key in [
+        kAXTitleAttribute as String, kAXDescriptionAttribute as String,
+        kAXRoleDescriptionAttribute as String,
+      ] {
+        if let s = axString(c, key)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+          cands.append(s)
+        }
+      }
+      cursor = axAttr(c, kAXParentAttribute as String).map { $0 as! AXUIElement }
+    }
+  }
+  if let t = windowTitleAtPoint(to) { cands.append(t) }
+  guard let bad = cands.first(where: dropTargetIsDestructive) else { return nil }
+  return (
+    "把东西从 (\(Int(from.x)),\(Int(from.y))) 拖到「\(bad)」上放下 / "
+      + "drop what is being dragged onto \"\(bad)\"", bad
+  )
+}
+
+/// cmdDrag 在两端都算完之后过的第二道闸。除了「意图怎么算」不同，走的是同一个
+/// `guardDestructiveConfirmed`——同一个 mode、同一块面板、同一份 本会话允许。
+func guardDestructiveDrop(pid: pid_t, from: CGPoint, to: CGPoint) throws {
+  pendingDrop = (from, to)
+  defer { pendingDrop = nil }
+  try guardDestructiveConfirmed(pid: pid, element: nil)
+}
+
 /// What — if anything — is irreversible about the command in flight. Returns a
 /// short line for the panel plus the label that triggered it, or nil.
 func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label: String)? {
@@ -7334,8 +8681,31 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
       ? ("清空废纸篓 / empty trash (⇧⌘⌫)", combo)
       : ("移到废纸篓 / move to trash (⌘⌫)", combo)
   case "click":
+    // CDP 通道（desktop_web {op:"click"}）没有 AX 元素——页面在渲染进程里，标签在 DOM 上。
+    // `element` 恒为 nil，于是这一档原来直接 return nil：经 CDP 点一个写着「删除」的按钮
+    // 不弹确认，而经 AX 点同一个按钮弹（审计 A-7）。修法不是给 CDP 造一个假的 AX 元素，
+    // 是让**页面自己**把候选文字带过来（mcp/web.mjs 在点击之前读目标元素的可见文本 /
+    // aria-label / title / value，按钮、链接、菜单项那几类角色才读），再喂给同一个
+    // `labelIsDestructive`。判据一份、词表一份、闸门一道——两条通道对同一个按钮给出
+    // 同一个答案，这是这条修法唯一的意义。
+    //
+    // 信任模型没有变松：这串文字是**页面**说的，页面可以说谎。但说谎只能把一个删除按钮
+    // 伪装成无害的（少弹一次），而不能反过来越权——闸门本来就只是「best-effort 的标签
+    // 匹配」，同一段话在 DESTRUCTIVE_TERMS 的注释里已经写着。
+    if let webLabel = currentParams["web_label"] as? String, element == nil {
+      for cand in webLabel.split(separator: "\n").map(String.init) where labelIsDestructive(cand) {
+        return ("点击网页里的「\(cand)」/ press a web control labelled \"\(cand)\"", cand)
+      }
+      return nil
+    }
     guard let el = element else { return nil }
     return labelledIntent(el)
+  case "drag":
+    // 「放下」这一档，见 dropIntent。points 由 cmdDrag 在两端都算完之后填进来——
+    // 闸挂在目标解析上的规矩没变（应用那道闸照旧在 resolveApp 里过），这一条额外的
+    // 判定必须等到落点存在才可能成立，所以它是 cmdDrag 里显式的第二次过闸。
+    guard let d = pendingDrop else { return nil }
+    return dropIntent(pid: pid, from: d.from, to: d.to)
   case "script":
     // 脚本没有控件标签可读，证据是脚本正文。词表是子串匹配（不像控件标签那样前缀锚定）：
     // 一段脚本里 "delete" 出现在哪都算——这里宁可多问。
@@ -7377,6 +8747,25 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
     let desc = (axString(el, kAXDescriptionAttribute as String) ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
     guard title.isEmpty, desc.isEmpty else { return nil }
+    // A LIST ROW is not an unreadable control. AppKit rows carry no title and no
+    // description of their own — the text lives in the cells inside them — so the
+    // fail-closed rule below classified every click on a row as "a control that
+    // carries no label" and put an irreversible-operation panel in front of the
+    // user for selecting a line in a list. Measured 2026-09-05 on the matrix: that
+    // panel then went unanswered and the caller saw only an rpc timeout.
+    // The label IS readable here, one level down; read it and judge it by the same
+    // word list every other control is judged by. Only when a row has no text at
+    // all does it fall through to the rule below — the fail-closed half is intact,
+    // it just no longer fires on the case where the evidence exists.
+    if let row = rowAncestor(el) {
+      let cells = rowLabelText(row)
+      if !cells.isEmpty {
+        for cand in cells where labelIsDestructive(cand) {
+          return ("点击「\(cand)」/ press a row labelled \"\(cand)\"", cand)
+        }
+        return nil
+      }
+    }
     // FAIL CLOSED, the other half: a real control that carries no label at all —
     // an icon-only 🗑 whose author never gave it an accessibility label looks
     // exactly like this, and it is unreadable by exactly the check that would have
@@ -7384,16 +8773,32 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
     return (
       "在 (\(Int(x)),\(Int(y))) 按坐标点击一个没有任何标签的控件 / "
         + "click a control at that point that carries no label", "")
-  // desktop_pointer's drag is deliberately NOT covered here, and that is a KNOWN GAP, not an
-  // oversight: dragging a file onto a Trash target is destructive and the drop
-  // point usually has no label to read, so the same hit-test would fail closed on
-  // essentially every legitimate drop (reordering a list, dropping into a canvas)
-  // and turn the prompt into noise. Closing it needs a rule that is right about
-  // drops, which this is not. Written down so nobody reads the coverage above as
-  // covering drag.
   default:
     return nil
   }
+}
+
+/// 一行的文字：行自己没有 title / desc，字在里面的格子上（AppKit 是 AXTextField 的
+/// AXValue，别的栈是 AXStaticText）。只往下走两层、最多看八个格子——判一个词够了，
+/// 而这条路是在每一次按坐标点击上跑的。
+func rowLabelText(_ row: AXUIElement) -> [String] {
+  var out: [String] = []
+  func take(_ el: AXUIElement, depth: Int) {
+    if out.count >= 8 || depth > 2 { return }
+    for key in [kAXValueAttribute as String, kAXTitleAttribute as String,
+                kAXDescriptionAttribute as String] {
+      if let s = axString(el, key)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+        out.append(s)
+        break
+      }
+    }
+    for child in axChildren(el) {
+      if out.count >= 8 { return }
+      take(child, depth: depth + 1)
+    }
+  }
+  for child in axChildren(row) { take(child, depth: 1) }
+  return out
 }
 
 /// The label check shared by the ref path and the coordinate path. One copy, on
@@ -7469,13 +8874,21 @@ func destructiveAppKey(_ pid: pid_t) -> String {
 /// A "deny" mode is deliberately NOT expired — see restoreDestructive.
 let DESTRUCTIVE_GRANT_TTL: TimeInterval = 7 * 24 * 3600
 
-/// 60 seconds, then the answer is 拒绝. Nobody was there, and absence is not
+/// 25 seconds, then the answer is 拒绝. Nobody was there, and absence is not
 /// consent — least of all for something that cannot be undone. Env-overridable as
 /// a test/tuning hook only; no desktop_* command can reach it, and it is clamped
 /// so a stray value cannot disable the deadline or wedge a command for an hour.
+///
+/// 为什么是 25 而不是原来的 60：这个数必须小于**调用方**的 tools/call 超时，否则
+/// 「在等人」这件事根本传不回去。实测（矩阵，2026-09-05）：按坐标点一个无标签的
+/// AXRow 触发确认闸，60 秒没人应答，而 MCP 客户端 40 秒就断了——agent 拿到的是
+/// `rpc timeout on tools/call`，看不出发生过什么，也无从告诉用户去点那块面板。
+/// 25s + server 侧留的余量仍在 40s 以内，于是超时变成一条**说得清**的结构化回答。
+/// 这个数一变，`mcp/server.mjs` 的 HELPER_CONFIRM_MS 默认值要跟着变（那边是同一
+/// 个环境变量、同一段 clamp，写成两份是为了 server 不必启动 helper 就能算预算）。
 let CONFIRM_TIMEOUT_MS: Int = {
   let raw = Int(ProcessInfo.processInfo.environment["AGENT_ON_MAC_CONFIRM_TIMEOUT_MS"] ?? "")
-  return min(max(raw ?? 60_000, 1_000), 300_000)
+  return min(max(raw ?? 25_000, 1_000), 300_000)
 }()
 
 /// Test seam. Gated on AGENT_ON_MAC_TEST_CONFIRM being present in the environment,
@@ -7896,11 +9309,14 @@ func guardAppConsent(_ pid: pid_t) throws {
         + "\(configFileURL().path), which only the user can edit.")
   case .timeout:
     throw HelperError(
-      "app_consent_timeout: nobody answered whether the agent may work in \"\(who)\" "
-        + "within \(CONFIRM_TIMEOUT_MS / 1000)s, so it was refused. This is a TIMEOUT, NOT a "
-        + "refusal — the prompt never steals focus, so it is easy to miss when nobody is at "
-        + "the machine. Nothing was read or done. Say what you need the app for and ask "
-        + "whether to go ahead; a fresh call raises a fresh prompt.")
+      "confirm_timeout (app_consent_timeout): nobody answered whether the agent may work in "
+        + "\"\(who)\" within \(CONFIRM_TIMEOUT_MS / 1000)s, so it was refused. This is a "
+        + "TIMEOUT, NOT a refusal — the prompt never steals focus, so it is easy to miss when "
+        + "nobody is at the machine. Nothing was read or done. What you can do: tell the user a "
+        + "panel is waiting for them (it is in the menu bar item for this conversation), say "
+        + "what you need the app for, and call again once they say go ahead — a fresh call "
+        + "raises a fresh prompt. The deadline is deliberately shorter than your own tool-call "
+        + "timeout so you get THIS answer instead of a dead call.")
   }
 }
 
@@ -7952,12 +9368,15 @@ func guardDestructiveConfirmed(pid: pid_t, element: AXUIElement?) throws {
         + "calling again raises a fresh prompt for them to answer.")
   case .timeout:
     throw HelperError(
-      "destructive_timeout: nobody answered the confirmation for \(intent.op) in \"\(who)\" "
-        + "within \(CONFIRM_TIMEOUT_MS / 1000)s, so it was refused. This is a TIMEOUT, NOT a "
-        + "refusal — the prompt never steals focus (by design, so it cannot capture a keystroke "
-        + "and approve itself), which also means it is easy to miss when nobody is at the "
-        + "machine. Nothing was done. Say what you were about to do and ask whether to go "
-        + "ahead; if they say yes, calling again raises a fresh prompt they can answer.")
+      "confirm_timeout (destructive_timeout): nobody answered the confirmation for "
+        + "\(intent.op) in \"\(who)\" within \(CONFIRM_TIMEOUT_MS / 1000)s, so it was "
+        + "refused. This is a TIMEOUT, NOT a refusal — the prompt never steals focus (by design, "
+        + "so it cannot capture a keystroke and approve itself), which also means it is easy to "
+        + "miss when nobody is at the machine. Nothing was done. What you can do: tell the user "
+        + "a confirmation panel is waiting (menu bar item for this conversation), say plainly "
+        + "what you were about to do, and call again once they answer — a fresh call raises a "
+        + "fresh prompt. The deadline is deliberately shorter than your own tool-call timeout "
+        + "so you get THIS answer instead of a dead call.")
   }
 }
 
@@ -8110,6 +9529,97 @@ func writePrivate(_ data: Data, to url: URL) {
   try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
 }
 
+/// 闸门此刻挡着的 pid **是谁**——只回答本会话自己挡的那几个。
+///
+/// 为什么要有这个（TODO「协调点的条目里没有『这是谁』，只有 pid」）：闸门立着的时候
+/// 用户侧的现象是「这个应用点不动」，而机器上可以同时跑好几个 agent 会话，
+/// `~/.agent-on-mac/front-gate/hosts.json` 里每条只有 `{helper, blocked[], at}`。
+/// 那个文件**故意**不写应用名：它是会话级共享的，写进名字就等于让每个 agent 会话
+/// 读得到别人在操作什么。
+///
+/// 所以归属在**这一侧**对上：`frontGate.statusFields()` 里的 `frontGateBlocked` 已经
+/// 只含本 helper 自己要挡的 pid，名字从本会话自己那份 SharedState 里取（那是有同意、
+/// 有归属的一份），取不到再退到进程表。别人挡的那些**只报个数**，名字一个不给——
+/// 面板上写的就是「其它 agent 会话」。
+func frontGateBlockedIdentities(_ pids: [Int]) -> [[String: Any]] {
+  // 自己那份 SharedState：从 `everything()` 里挑出 helperPid == 本进程的那一条。
+  // 走文件而不是内存里的 `overlays.locks`，因为这个函数会被 status 从 stdin 线程调用，
+  // 而锁那份是主线程的东西；文件这一份任何线程读都安全，而且就是面板读的同一份。
+  let me = Int(getpid())
+  let mine = shared.everything().first(where: { $0.identity.helperPid == me })?.entries ?? []
+  return pids.map { pid -> [String: Any] in
+    var d: [String: Any] = ["pid": pid]
+    if let e = mine.first(where: { Int($0.pid) == pid }) {
+      d["app"] = e.name
+      d["from"] = "this session"
+      if !e.doing.isEmpty { d["doing"] = e.doing }
+    } else if let a = workspaceApp(pid_t(pid)) {
+      // 本会话挡着它但它还没进 SharedState（刚 open、还没托管）——名字仍然是我们的，
+      // 只是来路标成 process table，好让面板/断言分得清这两种。
+      d["app"] = a.localizedName ?? a.bundleIdentifier ?? "pid \(pid)"
+      d["from"] = "process table"
+    } else {
+      d["app"] = "pid \(pid)"
+      d["from"] = "unknown"
+    }
+    return d
+  }
+}
+
+/// 别的 helper 此刻在挡几个 pid。读的是同一个协调点文件，**只数数、不取名字**。
+func frontGateOthersBlockedCount() -> Int {
+  // 自己那一条不算（它的宿主是本 helper 的子进程，helper pid 记在 `helper` 字段里）。
+  // 死条目由 liveUnion 在内存里滤掉，和宿主写名单时用的是同一组判据。
+  GateRegistry.liveUnion(excludingHelper: getpid()).others.count
+}
+
+// MARK: - 信号处理器里做得了的收尾（async-signal-safe）
+//
+// 处理器里能调的函数很少（`write(2)`、`unlink(2)`、`_exit(2)`、`signal`、`alarm` 这一类）。
+// 收尾原来那三件——`frontGate.releaseImmediately()` 分配 CFArray、`stage.retire()` 与
+// `shared.retire()` 取锁写文件——**一件都不是**。被信号打断的线程正握着 malloc 锁时，
+// 收尾会死锁在处理器里；helper 于是活过 SIGTERM，键盘 tap 还装着（2026-09-05 实测：
+// 一个这样的 axd 对 SIGTERM 毫无反应，还握着套件的 stderr 管道，整跑静默卡死）。
+// 当时的修法是 `alarm(2)` 兜底：做不完由内核收尾——**能保证进程退出，不能保证收尾发生**。
+//
+// 这里把收尾本身换成安全的形状。三件事各找到一条只用安全调用的路：
+//
+//   · **闸门**：不在处理器里调 LaunchServices，而是往闸门宿主的管道里写一行 `release`
+//     （`write(2)`）。名单的每一次写入本来就由宿主做，撤闸也归它；宿主收到就清，
+//     50ms 一拍。宿主已经不在时还有它自己的「父进程没了」兜底和下次启动的兜底 ①。
+//   · **共享状态文件**：路径预先 `strdup` 进一块定长扁平缓冲（下面这个），处理器里
+//     只 `unlink(2)`。**不能**从处理器里读 Swift 的 `[String]` 或 `URL`——那会碰 ARC。
+//   · **舞台**：搬回窗口这件事在处理器里做不了（AX 往返、取锁）。改由「舞台宿主是
+//     子进程」这条既有性质承担：helper 一走它就走，虚拟显示器随之消失（实测 302ms），
+//     上面的窗口由系统重新安置。正常退出路径（`atexit`）仍然照旧把窗口搬回原位。
+//
+// 代价写清楚：**信号退出时窗口不再被搬回原来的 frame**，由系统重新安置。换来的是
+// 「收尾一定发生」而不是「收尾可能死锁、由闹钟把进程打掉」。
+let SIG_SAFE_SLOTS = 8
+let SIG_SAFE_PATH_MAX = 1024
+/// 扁平缓冲：`slot i` 的路径在 `sigSafePaths + i * SIG_SAFE_PATH_MAX`，NUL 结尾。
+let sigSafePaths = UnsafeMutablePointer<CChar>.allocate(capacity: SIG_SAFE_SLOTS * SIG_SAFE_PATH_MAX)
+/// 处理器只读它。**先清零再填、填完再涨**：处理器随时可能在中间打断，宁可这一刻少
+/// unlink 一个文件（留下的注册文件会被 `everything()` 的过期清扫收掉，判据是 pid 没了），
+/// 也不能让它读到半个路径。
+var sigSafePathCount: Int32 = 0
+private let sigSafePathLock = NSLock()
+
+func sigSafeSetPaths(_ paths: [String]) {
+  sigSafePathLock.lock()
+  defer { sigSafePathLock.unlock() }
+  sigSafePathCount = 0
+  var n = 0
+  for p in paths where n < SIG_SAFE_SLOTS {
+    let bytes = Array(p.utf8CString)
+    guard bytes.count <= SIG_SAFE_PATH_MAX else { continue }
+    let dst = sigSafePaths.advanced(by: n * SIG_SAFE_PATH_MAX)
+    bytes.withUnsafeBufferPointer { _ = memcpy(dst, $0.baseAddress!, $0.count) }
+    n += 1
+  }
+  sigSafePathCount = Int32(n)
+}
+
 /// A managed window as seen from outside this process.
 struct SharedEntry {
   var pid: pid_t
@@ -8203,6 +9713,13 @@ final class SharedState {
       let text = String(data: data, encoding: .utf8)
     else { return }
     let target = selfFile
+    // 信号处理器的收尾材料在这里更新（见 sigSafeSetPaths）。每次发布都刷一遍，
+    // 因为 selfFile 会随 identify 改名、isOwner 会变。
+    var toUnlink = [target.path, inboxFile.path]
+    if let old = lastFile, old != target { toUnlink.append(old.path) }
+    if isOwner { toUnlink.append(ownerFile.path) }
+    for pid in claimed { toUnlink.append(claimFile(pid).path) }
+    sigSafeSetPaths(toUnlink)
     if let old = lastFile, old != target {
       try? FileManager.default.removeItem(at: old)  // renamed by identify — see lastFile
       lastPayload = ""
@@ -8291,13 +9808,16 @@ final class SharedState {
       // outright leaves its file behind, and pids get reused — if the number is
       // handed to another *application*, the check below says "still alive" and
       // the app becomes permanently unlockable with nothing the user can press to
-      // fix it. An age cap turns that from a wedge into a delay. (Reuse by a
-      // non-application already self-heals: NSRunningApplication does not know
-      // those pids, so the claim reads as stale.)
+      // fix it. An age cap turns that from a wedge into a delay.
+      //
+      // 存活判据问内核（`processIsGone`），不问 NSWorkspace 的进程表。原来这里是
+      // `!(NSRunningApplication(processIdentifier: ownerPid)?.isTerminated ?? true)`：
+      // 查表答不上来（对活着的进程实测会答 nil，见 processIsGone 的注释）就落到 `?? true`
+      // ——「查不到」被当成「它死了」，于是**别人正持着的托管被抢走**，两个 agent 同时
+      // 驱动一个应用，而这道闸存在的全部意义就是不让这件事发生。这个方向的失手必须朝
+      // 「尊重别人的托管」倒；崩掉的 helper 由 kill(pid,0) 和 12 小时上限一起清。
       let tooOld = writtenAt > 0 && Date().timeIntervalSince1970 - writtenAt > 12 * 3600
-      if ownerPid > 0, !tooOld,
-        !(NSRunningApplication(processIdentifier: ownerPid)?.isTerminated ?? true)
-      {
+      if ownerPid > 0, !tooOld, !processIsGone(ownerPid) {
         return ownerSession
       }
       try? FileManager.default.removeItem(at: claimFile(pid))  // stale, retry
@@ -8327,6 +9847,10 @@ final class SharedState {
   /// the file was deleted moments before the restore went looking for it.
   /// Read before you write; the ordering must be an invariant, not a hope.
   private var restoreAttempted = false
+  /// 进程表答不上来时，这一轮的还原留到下一次 identify（server 为拿对话标题最多重发六次）。
+  /// 有上限：查表要是一直答不上来，不能让「锁永远不落盘」变成新的丢锁方式。
+  private var restoreDeferrals = 0
+  private let RESTORE_DEFERRAL_CAP = 3
 
   func persistLocks() {
     guard !identity.session.isEmpty, restoreAttempted else { return }
@@ -8368,7 +9892,16 @@ final class SharedState {
       restoreReport.append("no session id yet")
       return
     }
-    defer { restoreAttempted = true }  // unblocks persisting; see restoreAttempted
+    // 只有这一轮把每一条都判明白了才解锁落盘：留了尾巴还落盘，等于用当前（缺一条的）
+    // 锁集覆盖掉文件，那条锁就真的没了。留尾巴的次数有上限，见 restoreDeferrals。
+    var allRowsDecided = true
+    defer {
+      if allRowsDecided || restoreDeferrals >= RESTORE_DEFERRAL_CAP {
+        restoreAttempted = true
+      } else {
+        restoreDeferrals += 1
+      }
+    }
     guard let data = try? Data(contentsOf: locksFile) else {
       restoreReport.append("no locks file at \(locksFile.lastPathComponent)")
       return
@@ -8392,8 +9925,19 @@ final class SharedState {
         restoreReport.append("\(name): already held")
         continue
       }
-      guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+      // 「没了」问内核，「是不是同一个应用」才问进程表——两件事，两个来源。
+      // 原来两件事都问进程表：它对活着的进程返回 nil 是实测过的，那一刻这条锁被当成
+      // 「进程没了」直接丢掉，遮罩和「接管」按钮一起消失、而且再也不回来。identify 会
+      // 重发最多六次，所以「这一轮答不上来」只要不丢，下一轮就补上了。
+      if processIsGone(pid) {
         restoreReport.append("\(name): process \(pidNum) is gone")
+        continue
+      }
+      guard let app = workspaceApp(pid), !app.isTerminated else {
+        allRowsDecided = false
+        restoreReport.append(
+          "\(name): pid \(pidNum) is alive but the process table did not answer for it — "
+            + "not restored this round; the locks file is kept so the next identify can retry")
         continue
       }
       let sameApp =
@@ -9282,6 +10826,11 @@ func cmdLock(_ params: [String: Any]) throws -> [String: Any] {
   // can fail, and "the user's keyboard is blocked" is the one claim this feature
   // is sold on — an agent told that falsely would trust a guard that isn't there.
   let kbActive = onMain { overlays.keyboardBlockActive }
+  // 闸门立刻对一次账，不等对账线程下一拍。实测（test/frontgate.mjs 第 8a 段）：不这么做
+  // 的话，从 `hold` 返回到名单真的立起来之间有 130–234ms 的空窗，那段里一张闸门都没有，
+  // 只有 FrontGuard 兜着——而对一个每 300ms 抢一次前台的应用，FrontGuard 按「反复抢就
+  // 停手」的边界会先放弃。见 FrontGate.engageNow。
+  frontGate.engageNow()
   var out: [String: Any] = ["locked": appInfo(app), "mode": mode.rawValue, "keyboard": kb && kbActive]
   if kb && !kbActive {
     out["keyboardBlockFailed"] =
@@ -9433,8 +10982,7 @@ struct DisplayInfo {
 
 func displaysAX() -> [DisplayInfo] {
   let screens = NSScreen.screens
-  let zero = screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
-  let H = zero?.frame.height ?? 0
+  let H = primaryScreenHeight()  // 唯一一处定义，见 primaryScreenHeight
   let mainScreen = NSScreen.main
   func flip(_ r: CGRect) -> CGRect {
     CGRect(x: r.minX, y: H - r.maxY, width: r.width, height: r.height)
@@ -9767,6 +11315,7 @@ func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
   // 窗口服务器的标题（kCGWindowName）要屏幕录制授权才给。一台新 Mac 上没这项授权时，
   // 未授权应用的窗口全是无题的——不说清楚，读起来像总览自己坏了。
   if !CGPreflightScreenCaptureAccess() {
+    requestScreenRecordingOnce()  // 见 requestScreenRecordingOnce：不请求就不会被列出来
     notes.append(
       "Screen Recording is NOT granted, so the window server returns no window titles: only "
         + "apps read through accessibility (axRead) carry a title here. Granting it (System Settings "
@@ -9904,13 +11453,18 @@ struct ReadWindowState {
   var timedOut = false
   var seen = Set<ElementKey>()
   var opaque: [[String: Any]] = []
+  /// 走到一半停下的地方：每条是「从哪个 path 继续、下面还有多少个没打开、为什么停」。
+  /// 有了它，一次超时/截断的读**是可以接着读的**——调用方拿其中一条当
+  /// `desktop_read_window {path}` 再读一次，而不是对着一句「scope with path」自己猜路径。
+  /// 这正是「30 秒超时」这条抱怨的实质：慢不是问题，问题是超时之后没有下一步。
+  var resume: [[String: Any]] = []
 }
 
 /// One node, described for a structural read: what it is, where it is, what can
 /// be done to it, and how to get back to it.
 func rwDescribe(
   _ el: AXUIElement, pid: pid_t, role: String, path: String, opts: ReadWindowOpts,
-  batch b: AXBatch
+  batch b: AXBatch, clip: CGRect? = nil
 ) -> [String: Any] {
   var d: [String: Any] = ["ref": refs.register(el, pid: pid), "role": role, "path": path]
   if let sub = b.string(kAXSubroleAttribute as String), !BORING_SUBROLES.contains(sub) {
@@ -9925,16 +11479,21 @@ func rwDescribe(
   if let v = b.string(kAXValueAttribute as String), !v.isEmpty {
     d["value"] = String(v.prefix(opts.full ? 400 : 160))
   }
-  // Same rule visibleRect applies — clipped to the window, then to a display —
-  // but with the window handed in rather than rediscovered per node.
+  // Same rule visibleRect applies — clipped to the ancestor scroll areas, then to
+  // the window, then to a display — but with the clip handed in rather than
+  // rediscovered per node.
+  // `frame` 是元素在文档坐标里的位置，滚出视口也照答；`visible` 只在它和 frame 不同
+  // （被裁掉了一部分）时出现，是此刻真能点到的那块；一点都不剩就只有 `offscreen`。
   if let f = b.frame {
     d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
     var r = f
-    if let wf = opts.windowFrame {
-      r = r.intersection(wf)
+    if let c = clip ?? opts.windowFrame {
+      r = r.intersection(c)
     }
     if r.isEmpty || !opts.screens.contains(where: { !$0.intersection(r).isEmpty }) {
       d["offscreen"] = true
+    } else if r != f {
+      d["visible"] = [Int(r.minX), Int(r.minY), Int(r.width), Int(r.height)]
     }
   } else {
     d["offscreen"] = true
@@ -9957,7 +11516,7 @@ func rwDescribe(
 
 func rwWalk(
   _ el: AXUIElement, pid: pid_t, depth: Int, path: String, opts: ReadWindowOpts,
-  state: inout ReadWindowState
+  state: inout ReadWindowState, clip: CGRect? = nil
 ) -> [String: Any]? {
   // 一个节点一次批读（描述属性 + 九个子列表），原来是二十来次往返——见 AXBatch。
   let b = AXBatch(el, RW_BATCH_ATTRS)
@@ -9981,8 +11540,14 @@ func rwWalk(
   // NOT the default here, and the comment above says why: on a Qt app that lens
   // deletes the entire timeline and then reports the read as complete.
   if !opts.includeInert, kids.isEmpty, !capability(el, role: role, batch: b).isActionable { return nil }
-  var d = rwDescribe(el, pid: pid, role: role, path: path, opts: opts, batch: b)
+  var d = rwDescribe(el, pid: pid, role: role, path: path, opts: opts, batch: b, clip: clip)
   state.emitted += 1
+  // 这一层往下的裁剪矩形：滚动区会裁掉自己的内容，行滚出视口后 AXPosition 照样答
+  // 文档坐标，只跟窗口求交拦不住（见 ancestorClip 上的实测）。
+  var childClip = clip
+  if CLIP_ROLES.contains(role), let f = b.frame {
+    childClip = childClip.map { $0.intersection(f) } ?? f
+  }
 
   if kids.isEmpty {
     // A leaf that covers real estate and whose role promises structure is not a
@@ -9998,6 +11563,12 @@ func rwWalk(
   }
   if depth >= opts.maxDepth {
     d["deeper"] = kids.count
+    for j in 0..<kids.count where state.resume.count < 40 {
+      state.resume.append([
+        "path": path.isEmpty ? String(j) : path + "." + String(j),
+        "why": "max_depth",
+      ])
+    }
     return d
   }
   var children: [[String: Any]] = []
@@ -10005,11 +11576,22 @@ func rwWalk(
     if state.emitted >= opts.maxNodes || state.timedOut {
       state.truncated = true
       d["more"] = kids.count - i
+      // 记的是**没打开的那几个孩子自己的 path**，不是父节点的 path。父节点的 path 传回去
+      // 会把已经读过的那半棵再读一遍，而根节点的 path 是空串——空串等于「不限定」，
+      // 于是最该能续读的那一条反而续不了。孩子的 path 原样传回去就是从没读到的地方开始。
+      for j in i..<kids.count where state.resume.count < 40 {
+        state.resume.append([
+          "path": path.isEmpty ? String(j) : path + "." + String(j),
+          "why": state.timedOut ? "time" : "max_nodes",
+        ])
+      }
       break
     }
     if state.seen.contains(ElementKey(el: k)) { continue }  // a cycle, or two lists sharing a child
     let childPath = path.isEmpty ? String(i) : path + "." + String(i)
-    if let cd = rwWalk(k, pid: pid, depth: depth + 1, path: childPath, opts: opts, state: &state) {
+    if let cd = rwWalk(
+      k, pid: pid, depth: depth + 1, path: childPath, opts: opts, state: &state, clip: childClip)
+    {
       children.append(cd)
     }
   }
@@ -10291,18 +11873,44 @@ func cmdReadWindow(_ params: [String: Any]) throws -> [String: Any] {
         + "agent-in-chrome's browser_* tools; otherwise look with desktop_screenshot and act with "
         + "desktop_pointer coordinates inside the region's frame.")
   }
+  // 走到一半停下时，**把接着读的入口给出来**。原来这里只说一句「scope with `path`」，
+  // 而 path 要调用方自己从树里翻——树恰恰是不完整的那一棵。现在每个没走完的地方都带着
+  // 自己的 path 和「下面还剩多少」，一条一条读下去就能把整棵树读完，不必把 timeout_ms
+  // 往上加到几十秒去赌一次读完（WebStorm 那次 30s 超时就是这么赌的）。
+  if !state.resume.isEmpty && state.truncated {
+    var seenPaths = Set<String>()
+    var entries: [[String: Any]] = []
+    for e in state.resume {
+      guard let p = e["path"] as? String, !p.isEmpty, seenPaths.insert(p).inserted else { continue }
+      entries.append(e)
+      if entries.count >= 20 { break }
+    }
+    if !entries.isEmpty {
+      out["resume"] = entries
+      out["resumeNote"] =
+        "each entry is a subtree this walk never opened. Pass its `path` back as "
+        + "desktop_read_window {path: \"…\"} to read it; `why` says what stopped the walk there "
+        + "(time = the timeout_ms budget, max_nodes = the node budget, max_depth = the depth cap). "
+        + "Reading these one at a time finishes the tree without raising any budget."
+    }
+  }
+  let resumeHint = (out["resume"] as? [[String: Any]])?.isEmpty == false
+    ? " `resume` lists exactly where the walk stopped: each entry is the `path` of a subtree that "
+      + "was never opened, ready to pass back as desktop_read_window {path: \"…\"}. Reading those "
+      + "one at a time finishes the tree without raising any budget."
+    : ""
   if state.timedOut {
     notes.append(
       "TIMED OUT after \(budgetMs)ms with \(state.emitted) node(s) read — this app answers "
         + "accessibility calls slowly (every field is an IPC call into it), NOT necessarily "
         + "because the window is large. What is below is real and usable; what is missing is "
-        + "unknown. Scope with `path` to a subtree, or raise timeout_ms if you are willing to "
-        + "wait. Never read the counts here as \"that is all there is\".")
+        + "unknown." + resumeHint
+        + " Never read the counts here as \"that is all there is\".")
   } else if state.truncated {
     notes.append(
       "TRUNCATED at max_nodes=\(opts.maxNodes): every count below is a lower bound, and `more` on "
-        + "a node says how many of its children were never opened. The answer is to scope, not to "
-        + "raise the budget — read again with `path` set to the subtree you care about.")
+        + "a node says how many of its children were never opened." + resumeHint
+        + " The answer is to scope, not to raise the budget.")
   }
   if isChromiumApp {
     notes.append(
@@ -10353,6 +11961,114 @@ func cmdTestGuardDelay(_ params: [String: Any]) throws -> [String: Any] {
   return ["guardRestoreDelayMs": ms, "heldKeyMaxHoldMs": Int(heldKeys.maxHoldS * 1000)]
 }
 
+/// 只读：扣住队列此刻的现场（长度、上限、扣住上限时长、累计重放/丢弃）。
+/// 见 `HeldKeys.snapshot()`——`test/keyhold.mjs` 用它直接对上限取样。
+func cmdTestHeldKeys(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  return heldKeys.snapshot()
+}
+
+/// 造一个「`kill(pid,0)` 说在、其实已经不能再执行任何代码」的进程，当场取样。
+///
+/// 为什么要造：`processIsGone` 的第二判据要覆盖两种形状（僵尸、卡在退出半路的 `UE`）。
+/// `UE` 不能按需造出来——它要一个卡在不可中断内核等待的驱动，本机此刻一个都没有
+/// （`ps -Ao stat | grep -c E` → 0）。**僵尸能**，而且走的是同一个字段族：
+/// `proc_pidinfo(PROC_PIDT_SHORTBSDINFO)`。所以断言用僵尸守这条判据，`UE` 那一半由
+/// 同一次读里的 `PROC_FLAG_INEXIT` 覆盖（僵尸这一步已经证明这条读法在本机可用且被产品采信）。
+///
+/// 做法：`posix_spawn` 一个立刻退出的 `/usr/bin/true` 且**不 wait**——于是它是本进程的
+/// 僵尸子进程。取完样再 `waitpid` 收掉，不留残留。
+/// 写钩子：把扣住队列置于扣住态若干毫秒，好让上限断言不再依赖一次真实的前台翻转。
+/// 见 `HeldKeys.testBeginHold`。
+/// 把一发合成按键喂给**真正的 tap 回调**，问它「会不会吞」——**不投到任何地方**。
+///
+/// 为什么需要它（`docs/TODO.md`「tapstall 的 long-stall 断言稳定跳过」）：那条断言要的是
+/// 「helper 主线程被堵过新鲜期之后，键盘阻断自己松开」。原来的验法是在堵塞中途投一发
+/// 真的 HID 按键，看它落没落进 fixture 的输入框——于是它需要 fixture 在前台。而堵着的
+/// 正是同一个 helper，`ensureFront()` 那条路走不通，`aom-hidkey --expect-front` 于是拒投，
+/// 整条用例稳定跳过（三次实测都是）。
+///
+/// 更要命的是：被断言的性质**根本不需要前台**。`shouldSuppressKey` 只看两件事——
+/// 有没有被阻断的 pid、快照新不新鲜（见它上面那段注释），一个字都没提前台。
+/// 所以这里直接构造一个 keyDown、走一遍 `keyTapCallback`，返回 nil 就是「会吞」。
+/// 不投递、不需要前台、不碰用户的键盘。
+///
+/// 走的是**回调本身**，不是把里面的判据抄一遍：抄一遍就成了两份会走形的规则，
+/// 而走形的那一半正好是「跑测说没事、产品在吞」。
+func cmdTestTapDecide(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  let code = (params["key"] as? Int) ?? 14  // 'E'
+  guard let src = CGEventSource(stateID: .hidSystemState),
+    let ev = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: true)
+  else { throw HelperError("could not build a synthetic key event") }
+  let before = overlays.diagSnapshot()
+  // proxy 在 keyDown 这条路上不被使用（只有 tapDisabled* 两种类型才用它去 re-enable），
+  // 所以给一个非空的占位指针是安全的；给 nil 不行——参数类型不可空。
+  let out = keyTapCallback(OpaquePointer(bitPattern: 1)!, .keyDown, ev, nil)
+  let after = overlays.diagSnapshot()
+  var delta: [String: Int] = [:]
+  for k in Set(before.keys).union(after.keys) { delta[k] = (after[k] ?? 0) - (before[k] ?? 0) }
+  return [
+    "key": code,
+    "swallowed": out == nil,
+    "snapshotAgeMs": overlays.snapshotAgeMs(),
+    "diagDelta": delta.filter { $0.value != 0 },
+  ]
+}
+
+func cmdTestHoldKeys(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  guard let pid = params["pid"] as? Int else { throw HelperError("test_hold_keys: missing pid") }
+  return heldKeys.testBeginHold(pid: pid_t(pid), ms: (params["ms"] as? Int) ?? 400)
+}
+
+func cmdTestZombieProbe(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  var pid: pid_t = 0
+  var argv: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
+  defer { free(argv[0]) }
+  let rc = posix_spawn(&pid, "/usr/bin/true", nil, nil, &argv, environ)
+  guard rc == 0, pid > 0 else { throw HelperError("posix_spawn failed (\(rc))") }
+  // 等它真的退出。上限 2s；它是 /usr/bin/true，正常几毫秒。
+  var waitedMs = 0
+  while waitedMs < 2000, processIsExiting(pid) == nil {
+    usleep(5_000)
+    waitedMs += 5
+  }
+  let reason = processIsExiting(pid)
+  let killSaysAlive = kill(pid, 0) == 0
+  let gone = processIsGone(pid)
+  var st: Int32 = 0
+  let reaped = waitpid(pid, &st, WNOHANG)
+  return [
+    "pid": Int(pid), "waitedMs": waitedMs,
+    "killZeroSaysAlive": killSaysAlive,  // 老判据的答案：还在
+    "exitingReason": reason as Any,  // 新判据看到的是什么
+    "processIsGone": gone,  // 产品此刻的答案
+    "reaped": Int(reaped),
+    // 本机此刻有没有真的 UE 进程。有的话把 pid 报出来，断言可以顺带对上真货。
+    "liveExitingPids": liveExitingPids().prefix(8).map(Int.init),
+  ]
+}
+
+/// 此刻机器上处于退出流程 / 僵尸态的 pid。取证用（`test_zombie_probe` 报它）。
+func liveExitingPids() -> [pid_t] {
+  let n = proc_listallpids(nil, 0)
+  guard n > 0 else { return [] }
+  var buf = [pid_t](repeating: 0, count: Int(n) + 64)
+  let got = proc_listallpids(&buf, Int32(buf.count * MemoryLayout<pid_t>.size))
+  guard got > 0 else { return [] }
+  return buf.prefix(Int(got)).filter { $0 > 0 && processIsExiting($0) != nil }
+}
+
 func cmdTestStallMain(_ params: [String: Any]) throws -> [String: Any] {
   guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
     throw HelperError("test hooks are not enabled")
@@ -10360,6 +12076,41 @@ func cmdTestStallMain(_ params: [String: Any]) throws -> [String: Any] {
   let ms = min((params["ms"] as? Int) ?? 500, 10_000)
   DispatchQueue.main.async { usleep(UInt32(ms) * 1000) }
   return ["stallingMainFor": ms]
+}
+
+/// 单元级钩子：把一组 frame 喂给 `primaryHeight` 那条规则，同时给出「数组第一块」
+/// 那个写错过的取法的答案，好让断言看见两者在乱序时**不一样**。
+///
+/// 存在的理由见 `primaryHeight`：这条规则错在哪只有在「原点屏不排第一」的摆法上才看得
+/// 见，而屏幕怎么摆不是套件能控制的。和别的钩子同规矩——`AGENT_ON_MAC_TEST_HOOKS=1`
+/// 才在，MCP 面上没有这个名字，不碰任何真实状态。
+func cmdTestScreenHeight(_ params: [String: Any]) throws -> [String: Any] {
+  guard ProcessInfo.processInfo.environment["AGENT_ON_MAC_TEST_HOOKS"] == "1" else {
+    throw HelperError("test hooks are not enabled")
+  }
+  let rows = (params["frames"] as? [[Double]]) ?? []
+  let frames = rows.compactMap { r -> CGRect? in
+    guard r.count == 4 else { return nil }
+    return CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+  }
+  guard frames.count == rows.count else {
+    throw HelperError("each frame must be [x, y, width, height]")
+  }
+  let mainHeight = (params["mainHeight"] as? Double).map { CGFloat($0) }
+  return [
+    "rule": Double(primaryHeight(frames: frames, mainHeight: mainHeight)),
+    "screensFirst": Double(frames.first?.height ?? (mainHeight ?? 0)),
+    "screens": frames.count,
+    // 真机上的那两个答案，一并报出来——本机它们相等，那本身就是「这台机器验不了」的证据
+    "live": [
+      "rule": Double(primaryScreenHeight()),
+      "screensFirst": Double(NSScreen.screens.first?.frame.height ?? 0),
+      "frames": NSScreen.screens.map {
+        [Double($0.frame.minX), Double($0.frame.minY), Double($0.frame.width),
+         Double($0.frame.height)]
+      },
+    ],
+  ]
 }
 
 // MARK: - main loop
@@ -10375,8 +12126,13 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "identify": return cmdIdentify(params)
   case "set_label": return try cmdSetLabel(params)
   case "test_stall_main": return try cmdTestStallMain(params)
+  case "test_screen_height": return try cmdTestScreenHeight(params)
   case "test_tap_diag": return try cmdTestTapDiag(params)
   case "test_guard_delay": return try cmdTestGuardDelay(params)
+  case "test_heldkeys": return try cmdTestHeldKeys(params)
+  case "test_zombie_probe": return try cmdTestZombieProbe(params)
+  case "test_hold_keys": return try cmdTestHoldKeys(params)
+  case "test_tap_decide": return try cmdTestTapDecide(params)
   case "apps": return cmdApps(params)
   case "query": return try cmdQueryUntil(params)
   case "do": return try cmdDo(params)
@@ -10391,6 +12147,7 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "cdp_port": return try cmdCdpPort(params)
   case "quit": return try cmdQuit(params)
   case "windows": return try cmdWindows(params)
+  case "cdp_modal": return try cmdCdpModal(params)
   case "overview": return try cmdOverview(params)
   case "read_window": return try cmdReadWindow(params)
   case "scroll": return try cmdScroll(params)
@@ -10408,6 +12165,7 @@ func handle(_ cmd: String, _ params: [String: Any]) throws -> [String: Any] {
   case "stage_release": return try cmdStageRelease(params)
   case "stage_move": return try cmdStageMove(params)
   case "stage_pip": return try cmdStagePip(params)
+  case "stage_ghost": return try cmdStageGhost(params)
   default: throw HelperError("unknown command \"\(cmd)\"")
   }
 }
@@ -10466,7 +12224,16 @@ let nsApp = NSApplication.shared
 nsApp.setActivationPolicy(.accessory)
 overlays.start()
 // 毫秒级前台守卫常驻：它只对被保护的 pid 动手，其余时间只是每 1ms 读一次前台。
+// 闸门宿主是**唯一**一个 helper 会主动往里写的管道。它要是先走了（被人 kill 掉），
+// 下一次写就是 SIGPIPE，默认动作是把 helper 打死——一个「防护层的宿主没了」变成
+// 「整个 helper 没了」的失效放大。忽略它，写失败退化成一个可以接住的错误。
+// 对既有路径没有影响：父进程走掉的判据一直是 stdin 读到 EOF（stdinThread 里的 exit(0)），
+// 不是 stdout 上的 SIGPIPE。
+signal(SIGPIPE, SIG_IGN)
 frontGuard.start()
+// 源头闸门：把「抢了再还」变成「抢不成」。start() 做的第一件事是**无条件清一次名单**
+// （兜底 ①：清掉上一条命的残留），然后起持有名单的宿主子进程（兜底 ③）。见 frontgate.swift。
+frontGate.start()
 // The one fixed place that answers "what is the agent doing on my machine" —
 // see StatusBarController. Installed for the helper's whole life, not just while
 // something is locked: a control you have to already be in a certain state to
@@ -10476,12 +12243,46 @@ overlays.updateTap()  // starts the timer that publishes state and claims the pa
 // Leave no ghosts: a helper that exits without clearing its state file would keep
 // its windows listed in every other agent's panel forever.
 // 舞台上的窗口在退出前搬回原位；显示器本身随进程消失（实测见 docs/NO-FOREGROUND-ROUTES.md）。
-atexit { stage.retire(); shared.retire() }
-for sig in [SIGTERM, SIGINT, SIGHUP] {
+// 闸门（frontGate）排在最前面撤：留着一张 LSPermittedFrontASNs 名单，用户会发现
+// 「新开的应用都上不了前台」，而且没有任何界面提示——这是退出路径上唯一的安全关键项
+// （兜底 ②的 helper 侧；宿主那边还有一份，两份互不依赖）。
+atexit { frontGate.releaseImmediately(); stage.retire(); shared.retire() }
+for sig in [SIGTERM, SIGINT, SIGHUP, SIGSEGV, SIGABRT, SIGILL, SIGBUS] {
   signal(sig) { _ in
-    stage.retire()
-    shared.retire()
-    exit(0)
+    // **先给自己上闹钟，再做收尾。**
+    //
+    // 下面这三件收尾一件都不是 async-signal-safe：`releaseImmediately()` 要分配一个
+    // CFArray、`stage.retire()` 与 `shared.retire()` 要取锁和写文件。被信号打断的那个
+    // 线程若正握着 malloc 锁，收尾就会**死锁在处理器里**——于是 helper 活过了 SIGTERM，
+    // 被 launchd 收养，键盘 tap 还装着，而 README 里「杀掉 helper 就能拿回键盘」那句话
+    // 当场作废。
+    //
+    // 实测（2026-09-05 全量第四遍）：一个这样的 axd（pid 50821）对 SIGTERM 毫无反应，
+    // `lsof` 显示它的 fd 2 就是套件那根 stderr 管道，对面是 `tee`——`tee` 于是永远等不到
+    // EOF，`scripts/test.sh` 卡死在两个套件之间，没有任何报错。只有 SIGKILL 收得掉。
+    //
+    // 修法是让收尾**自带时限**：`SIGALRM` 的默认动作就是终止进程，而 `signal` 与 `alarm`
+    // 都是 async-signal-safe 的。收尾在 2 秒内做完就照常 `_exit(0)`；做不完就由内核收尾，
+    // 名单那一层还有宿主子进程和下次启动时的兜底 ① 兜着。
+    signal(SIGALRM, SIG_DFL)
+    alarm(2)
+    // 从这里往下**只有 async-signal-safe 的调用**：write / unlink / _exit。
+    // 三件收尾各自的安全形状见 sigSafeSetPaths 上面那段。
+    //
+    // 1) 闸门：让持有名单的宿主撤闸。一次 write(2)，不经 LaunchServices。
+    let fd = frontGateHostWriteFd
+    if fd >= 0 {
+      let cmd: StaticString = "release\n"
+      _ = write(fd, cmd.utf8Start, cmd.utf8CodeUnitCount)
+    }
+    // 2) 共享状态：路径是预先 strdup 好的定长缓冲，这里只 unlink。
+    var i: Int32 = 0
+    while i < sigSafePathCount {
+      _ = unlink(sigSafePaths.advanced(by: Int(i) * SIG_SAFE_PATH_MAX))
+      i += 1
+    }
+    // 3) 舞台：显示器随宿主子进程消失，见上。
+    _exit(0)
   }
 }
 nsApp.run()

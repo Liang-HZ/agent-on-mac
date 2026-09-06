@@ -19,7 +19,7 @@
 | 4 | selector 不受预算限制 | `resolveSelector` 独立于 `maxNodes`，有自己的 IPC 上限 | primitives | 一致 |
 | 5 | Esc / Cmd-Tab / Cmd-` / Cmd-Space 永远放行 | `shouldSuppressKey`（键码 53；Cmd+48/50/49） | takeover | 一致 |
 | 6 | 终端默认拒绝文本注入 | `textInputRefused` + `guardTextInputAllowed` | tiering | 一致 |
-| 7 | 危险操作 60 秒无人回应 = 拒绝 | `CONFIRM_TIMEOUT_MS` + `ConfirmationCenter.ask` | destructive | 一致；server 侧预算由同一常数推导 |
+| 7 | 危险操作 25 秒无人回应 = 拒绝（刻意压在调用方 tools/call 超时以内） | `CONFIRM_TIMEOUT_MS` + `ConfirmationCenter.ask` | destructive | 一致；server 侧预算由同一常数推导 |
 | 8 | helper 卡死 2 秒键盘拦截自动松开 | `shouldSuppressKey` 的快照时效 | tapstall | 一致 |
 | 9 | 共享状态目录 0700、文件 0600 | `agentsDirURL` / `writePrivate` / claim 文件 `O_CREAT 0600`；trace 与 session-id 也是 0700/0600 | contention | 一致。`config.json` 由 `consentGrantForever` 以 umask 写（0644）——它是用户手编的配置，不是账本，不改 |
 | 10 | `overview` 永不弹授权面板 | 只对已授权应用问 AX；server `NEVER_PROMPTS` | overview | 一致 |
@@ -77,22 +77,39 @@
 
 ## 三、未修的问题（写明原因）
 
-- **`desktop_script` 首次触碰一个应用会弹 TCC 面板并抢前台**（NO-FOREGROUND-ROUTES 实验六）。
-  另一条线在做 Automation 权限预检，这里不动。
-- **`desktop_pointer` 拖拽不在删除类闸门覆盖内**——README/DESIGN/工具描述三处都已如实声明，
-  不算矛盾；缺一条对"放下"成立的规则，本轮不造。
-- **screenshot 在没有屏幕录制授权的新 Mac 上**：只查 `CGPreflightScreenCaptureAccess`，从不
-  `CGRequestScreenCaptureAccess`——宿主可能根本不出现在「屏幕录制」列表里，用户按 README 去设置
-  也找不到它。`screencapture` 子进程会不会替宿主触发登记，本机已授权、无法验证，所以没改代码；
-  总览里加了一条「没有屏幕录制授权时窗口服务器不给标题」的说明（见 五-3）。
-- **`cmdOpen` 按名字解析用 `contains` 兜底**（`open "Note"` 可能命中 "Sticky Notes"）。已有行为，
-  改了会动测试对名字的假设，只记下。
-- **`resolveApp` 每条命令读一次 `config.json`**（`configAppConsent`）。量了一下量级远低于任何
-  一次 AX 往返，不值得加缓存。
+- ~~**`desktop_script` 首次触碰一个应用会弹 TCC 面板并抢前台**~~ **已做（2026-09-06 补上断言）**：
+  面板是系统弹的（实验六实测：`8.86 s` 处前台变成 `UserNotificationCenter`），产品挡不住它出现，
+  能挡的是**不去触发它**。`AEDeterminePermissionToAutomateTarget(askUserIfNeeded:false)` 只查不弹，
+  没问过的默认回 `automation_consent_needed`，只有显式 `allow_prompt:true` 才放它弹。
+  断言在 `test/script.mjs` 第 3 段，用本机从没被脚本化过的应用（Google Chrome）真的走了一遍：
+  被拒、前台没动。
+- ~~**`desktop_pointer` 拖拽不在删除类闸门覆盖内**~~ **已修（2026-09-05）**：规则、词表与断言
+  见 `docs/TODO.md` 第 15 条与 `docs/DESIGN.md` 那一节。要点是只在**落点**命中词表时弹、
+  绝不 fail-closed（放下的落点通常本来就没有标签，照搬点击那一档会让正常拖放每次弹窗）。
+- ~~**screenshot 在没有屏幕录制授权的新 Mac 上**~~ **已改（2026-09-06）**：
+  `requestScreenRecordingOnce()` —— preflight 为 false 时**调一次** `CGRequestScreenCaptureAccess`，
+  把宿主登记进那张列表（列表只列请求过的进程）。三条边界：只在未授权时调、一个进程只调一次
+  （面板抢前台）、这一次仍然拒绝。**本机验不到「列表里出现了」**——唯一的验法是一台从未授权过的
+  Mac，或 `tccutil reset ScreenCapture`，而后者是改本机的安全设置，不做。能验的那一半验了：
+  `health.screenCaptureRequests` 在已授权的机器上恒为 0，断言在 `test/resilience.mjs` 第 12 段。
+- ~~**`cmdOpen` 按名字解析用 `contains` 兜底**~~ **已改（2026-09-06）**：四档——精确 >
+  大小写不敏感精确 > 前缀 > `contains`，后两档**要求答案唯一**，多于一个就抛 `ambiguous_app`
+  并列出候选。断言在新套件 `test/procstate.mjs`。
+- **`resolveApp` 每条命令读一次 `config.json`**（`configAppConsent`）：**已判定不做，数字在这里**
+  （2026-09-06，`docs/experiments/no-foreground/20260906-configread.swift`）：本机真实配置读一次
+  中位 **9.5 µs**（877 字节的配置 37.5 µs），一次 AX 属性读中位 **26.8 µs**（最大 29.5 ms），
+  一层走查 327 µs。真实配置下这次读是一次 AX 属性读的三分之一、一次最小走查的 1/35，
+  而一条真实命令的 AX 往返是几十到上百次。加缓存省下的在 0.1% 量级，换来的是「手改配置不重启
+  不生效」——而「改完就生效」是这个函数现在的一条明确性质。
 - **WebStorm（Java 无障碍桥）的 query 全量耗时没法给出可信的前后对比**：跑测时 WebStorm 自己
   占着 68% CPU（索引中），同一构建三次 4.3s / 14.0s / 18.0s。给得出的是它这棵树上的每元素成本
   （见 四-1），量的是同一批 300 个元素、安静循环。
-- `OPEN-FLAKES.md` 的两条偶发红：另一条线在查。
+- `OPEN-FLAKES.md` 的偶发红：**2026-09-06 全部有结论**，见那个文件的「收口时的状态」那张表。
+  Escape 那条不只查清、还修掉了：护栏原来问的是 `NSWorkspace.frontmostApplication`，而它在一个
+  不转 run loop 的进程里是**冻住的快照**（实测：3 秒里四次真实翻转，它一次都没动），派送目标却
+  由 WindowServer 决定；改成问 `SLPSGetFrontProcess` + 投完回读不对就重投之后，同条件 120 次
+  **全部到达、0 拒投、0 派给别人**，断言里那一档跳过已删。`continuity` 覆盖层 60/60 复现不了但
+  补了两条确定性断言；`tapstall` / `keyhold` 的稳定跳过都解了。
 
 ## 四、性能（改了什么、前后数据）
 

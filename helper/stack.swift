@@ -7,8 +7,17 @@
 // 一次空树意味着「还没醒」还是「真没有」（各栈的实测数字见 docs/STACKS.md）。
 //
 // 只用运行时判据：bundle 结构、Info.plist、主二进制的链接表。这个项目分发给别人用，
-// 别人机器上装了什么一概不知道，所以这里没有应用名表——任何写死的名字在别的机器上
+// 别人机器上装了什么一概不知道，所以判据尽量结构化——任何写死的名字在别的机器上
 // 都是错的。判定结果连同证据一起报出去，调用方能看到「凭什么这么说」。
+//
+// **一个例外，写在这里免得读者以为不存在**：`browser` 这一类用的是
+// `main.swift` 的 `BROWSER_BUNDLES`（十二个 bundle id）。浏览器在结构上和一个普通
+// 原生应用分不开——Chrome 的主二进制本机 `otool -L` 实测只链 libSystem，既不是
+// Electron 也不是 CEF——于是没有名字表就只能把它判成 native，然后把 AppKit 的数字
+// （47 节点 / 40 个带动作）报给一个实测 3/19 的应用。名字表在这里是**错得可见**
+// （没在表里的浏览器降级成 native，和以前一样），而结构判据是**错得不可见**。
+// 同一份表已经是 `read` 跳过 AXWebArea、以及移交 agent-in-chrome 的依据，两处共用
+// 一份，不再抄第二遍。
 //
 // 这里只做静态判定，不读 AX、不弹授权面板：desktop_app {op:"list"} 会对每个应用
 // 调一次，一次总览若走 AX 会连问二十几遍同意。唯一的网络动作是 JetBrains REST 的
@@ -109,8 +118,14 @@ func detectStack(bundleURL url: URL) -> StackInfo {
   let deviceFamily = (plist["UIDeviceFamily"] as? [Int]) ?? []
   let requiresIPhoneOS = (plist["LSRequiresIPhoneOS"] as? Bool) ?? false
   let bundleId = ((plist["CFBundleIdentifier"] as? String) ?? "").lowercased()
+  let rawBundleId = (plist["CFBundleIdentifier"] as? String) ?? ""
 
-  if hasElectronFw || links("Electron Framework.framework/") {
+  if BROWSER_BUNDLES.contains(rawBundleId) {
+    // 排在 Electron 前面：Chromium 系的浏览器带着 Framework 目录，按链接表会被判成
+    // 别的东西，而它们该走的路和别的栈都不一样（交给 agent-in-chrome）。
+    info.stack = "browser"
+    info.evidence.append("bundle id \(rawBundleId) 在浏览器名单里（见文件头：这是唯一一处名字表）")
+  } else if hasElectronFw || links("Electron Framework.framework/") {
     info.stack = "electron"
     info.evidence.append("Contents/Frameworks/Electron Framework.framework")
   } else if linksFlutter || hasFlutterFw {
@@ -188,6 +203,7 @@ func stackSummary(_ app: NSRunningApplication) -> (stack: String, channels: [Str
   guard let url = app.bundleURL else { return nil }
   let info = detectStack(bundleURL: url)
   var ch: [String] = []
+  if info.stack == "browser" { ch.append("handoff:agent-in-chrome") }
   if info.stack == "electron" || info.stack == "cef" { ch.append("cdp") }
   if info.sdef != nil { ch.append("sdef") }
   if info.appIntents { ch.append("app_intents") }
@@ -258,14 +274,41 @@ func stackDetail(_ app: NSRunningApplication) -> [String: Any] {
       "scope": "only a process THIS agent launched with a debugging port (desktop_app open); "
         + "an already-running instance cannot be attached to",
       "usableNow": launchedByAgent,
-      "foreground": "none (measured: 58 samples, zero flips while driving over CDP)",
+      "foreground": "none (measured: all 19 main matrix rows of electron-cdp ran with zero "
+        + "foreground flips and zero cursor moves)",
       "permission": "none beyond launching the app",
+      "limits": [
+        "the app opening a window of its own STEALS the target, and the failure does not say so: "
+          + "after the fixture popped a second window, click/read answered no_match and \"0 "
+          + "elements\" as if the page had changed. op:\"targets\" is the only thing that shows it "
+          + "— check it before believing a no_match",
+        "a Cmd/Ctrl chord reaches the renderer, but whether it also reaches the app's native "
+          + "menu is up to the app; if the item it hits opens a modal panel, the DevTools "
+          + "endpoint (same main thread) stops answering until the panel goes away. desktop_web "
+          + "answers modal_opened with the panel's text and buttons, read over AX, and "
+          + "dismiss:true clears it with one per-pid Escape",
+      ],
     ])
-    routes.append([
-      "tier": 0, "channel": "cdp",
-      "when": launchedByAgent ? "this process was launched by this agent" : "relaunch it through desktop_app open with a debugging port; not usable on the running instance",
-      "foreground": "none", "permission": "none",
-    ])
+    if launchedByAgent {
+      routes.append([
+        "tier": 0, "channel": "cdp",
+        "when": "this process was launched by this agent",
+        "foreground": "none", "permission": "none",
+      ])
+    } else {
+      // 已经在跑的实例接不上 CDP，而 AX 那条路**读得到、动不了**（矩阵 electron-ax
+      // 主行 7/19；失败的十二条里九条是「动作发出去了、应用的 status 一动不动」：
+      // 点、打字×2、复选、单选、切页、拖拽、右键、模态）。所以「重新拉起来拿 CDP」
+      // 是一条真正的路线，不该只在 cdp 通道的 when 里带一句。
+      routes.append([
+        "tier": 0, "channel": "cdp", "tool": "desktop_app {op:\"open\"} then desktop_web",
+        "when": "you can afford a SECOND instance: this running one has no debugging port and "
+          + "cannot be given one. Launching it through the agent is what turns 7/19 into 19/19",
+        "cost": "a second process and whatever the app does about a second instance (some refuse, "
+          + "some open a window in the existing one and you get nothing)",
+        "foreground": "none", "permission": "none",
+      ])
+    }
   }
   if let sdef = info.sdef {
     channels.append([
@@ -337,17 +380,19 @@ func stackDetail(_ app: NSRunningApplication) -> [String: Any] {
   case "electron":
     axNote = "measured: a shell only — 8-9 AXGroup nodes and 1-2 opaque web regions, on three running apps and one launched by the agent and given 15s; one running instance exposed no window at all. AXManualAccessibility is accepted and changes nothing. Content is reachable over CDP only"
   case "cef":
-    axNote = "not measured: no app with CEF as its main toolkit on the test machine (CEF was only ever embedded in a Qt or Flutter app)"
+    axNote = "measured on an EMBEDDED sample only — no app on the test machine has CEF as its main toolkit (178 bundles checked; CEF was only ever embedded in a Qt or Flutter app). The embedded panel that was measured (960x640, rendered by a CEF helper process) gives 6 AX nodes: the window, two groups and the three traffic lights, and no page content at all. Typing and clicking over the per-pid event record DO reach the page (proved by the panel screenshot changing, and by one click opening a new window in the app) - so: screenshots for content, event-record coordinates for action"
   case "qt":
     axNote = "measured: controls only — a 950x610 main window gave 24 nodes (12 static texts, 6 buttons); a 104x104 panel gave the window and no children. Content areas need desktop_pointer coordinates"
   case "flutter":
     axNote = "measured: complete but slow — 787 nodes, 132 with actions, in 8-14s per read_window; query with a role filter took 2.4-3.6s. Filter by role or scope with path"
   case "jvm":
-    axNote = "measured: complete but larger than a read — read_window hit the 30s timeout at 1437 nodes and the 2000-node cap at 24s; query visited 5021. Scope with path; the JetBrains REST server is the cheaper door"
+    axNote = "measured, and it DEPENDS ON THE WINDOW: one read_window of WebStorm came back in 480ms with 285 nodes and complete=true; another window of the same IDE hit the 30s timeout at 1437 nodes and the 2000-node cap at 24s (query visited 5021). So: READ ONCE FIRST, and only scope with path if that read truncates or times out — paying for segmentation up front costs you a 480ms answer. The JetBrains REST server is a cheaper door for files"
   case "catalyst":
-    axNote = "measured: query works (449ms); read_window crashed this helper (SIGTRAP) on all three tries — known, unfixed. Use desktop_query until it is"
+    axNote = "measured: read_window 89 nodes in 437ms, query 31 buttons in 130ms, screenshot 181ms. The SIGTRAP that used to kill this helper on every read is FIXED (2026-09-03): AXPosition answered (+inf,-inf) and the Int() conversion trapped; geometry now goes through axCoordUsable and such elements simply have no frame"
+  case "browser":
+    axNote = "measured: 3 of 19 matrix operations — a 17-node shell of AXGroups, no page content, selector never matches, click / type / checkbox all report the element is not in the tree. And it is not for want of trying: writing AXManualAccessibility returns -25205 and AXEnhancedUserInterface returns -25208, and a re-read after either still shows the same AXGroups. Page content is NOT in the macOS AX tree — hand it to agent-in-chrome"
   case "tauri":
-    axNote = "measured: window, one AXGroup and the title — 3 nodes; the WKWebView publishes nothing and there is no debugging port to attach to. desktop_pointer coordinates and screenshots"
+    axNote = "measured, and it depends on WHETHER THE WINDOW HAS EVER BEEN ACTIVATED. An accessory window that has never been to the front answers no_windows (3 nodes: window, one AXGroup, the title). After one activation the same app reads 164 nodes in 66ms, and selector (25ms), click_button (166ms), type_single (282ms), tabs (104ms), context_menu (238ms), modal (160ms) and shortcut (126ms) all work over AX. What does NOT work over AX even then: checkbox, radio, popup, slider, drag, menubar — those drop to tier 2 coordinates"
   default:
     axNote = info.embeds.contains("webkit")
       ? "measured on one sample: AppKit chrome plus one AXWebArea for the web content (14 nodes, 10 with actions)"
@@ -360,11 +405,35 @@ func stackDetail(_ app: NSRunningApplication) -> [String: Any] {
     "permission": "Accessibility for the host app, plus this helper's per-app consent",
     "note": axNote,
   ])
-  routes.append([
+  var axRoute: [String: Any] = [
     "tier": 1, "channel": "ax", "tool": "desktop_query / desktop_read_window / desktop_do",
     "foreground": "none for reads; app-initiated flips are reverted by the front guard",
     "permission": "Accessibility + per-app consent",
-  ])
+  ]
+  if info.stack == "electron", !agentOpenedPids.contains(app.processIdentifier) {
+    // 「走 AX 那几档」读起来像还能用。实测不是：读得到壳，动作无效。
+    axRoute["when"] =
+      "READS ONLY on an already-running Electron app. Measured: 12 nodes of shell, query answers "
+      + "10 AXButtons, one selector hit — and 12 of 19 matrix operations FAIL, every one of them "
+      + "an action (click, type, checkbox, radio, tabs, drag, right-click, modal) that returns "
+      + "success while the app's own state does not move. What is actually left is screenshot "
+      + "plus tier-2 coordinates"
+  }
+  if info.stack == "browser" {
+    axRoute["when"] =
+      "the NATIVE chrome only — file pickers, print sheets, permission dialogs, the tab bar. "
+      + "Page content is not in this tree at all (3/19 measured); hand that to agent-in-chrome"
+  }
+  routes.append(axRoute)
+  if info.stack == "browser" {
+    routes.insert([
+      "tier": 0, "channel": "handoff", "tool": "agent-in-chrome's browser_* tools",
+      "when": "anything INSIDE the page — this is not a fallback, it is the primary route for a "
+        + "browser window. The macOS AX tree does not carry web content and cannot be made to: "
+        + "AXManualAccessibility writes return -25205, AXEnhancedUserInterface -25208",
+      "foreground": "none", "permission": "whatever that tool needs",
+    ], at: 0)
+  }
   routes.append([
     "tier": 2, "channel": "event_record", "tool": "desktop_pointer / desktop_input",
     "when": "the element has a frame but no usable AX action (opaque regions, canvases, Qt lists)",
@@ -377,11 +446,41 @@ func stackDetail(_ app: NSRunningApplication) -> [String: Any] {
     "foreground": "TAKES it: the app is activated for the click and the window must be visible",
     "permission": "Accessibility",
   ])
+  // 上面三档只覆盖了「怎么动它」。还有两样在 routes 里一直没有名字，而它们各有一条
+  // 别处没有的前提条件，agent 撞上去才知道：
+  routes.append([
+    "tier": "cross-cutting", "channel": "screenshot", "tool": "desktop_screenshot",
+    "when": "the tree cannot describe what you need to see (canvases, custom-drawn views, "
+      + "anything an opaque region hides). Cuts across every tier — it is not a fallback FROM "
+      + "one of them",
+    "requires": "THE WINDOW MUST BE ON SCREEN. Minimised, on another Space, or menu-bar-only "
+      + "and this returns an error, not a picture (jvm/screenshot is the measured sample)",
+    "foreground": "none", "permission": "Screen Recording, on top of Accessibility",
+  ])
+  routes.append([
+    "tier": 4, "channel": "foreground", "tool": "desktop_app {op:\"activate\"} / desktop_input {activate:true}",
+    "when": "LAST. Only when a measured tier-1/2/3 route is known not to work — an AppKit table "
+      + "row will not take a coordinate click while its window is not key, for instance, though "
+      + "desktop_pointer now answers that one by selecting through AX instead",
+    "foreground": "TAKES it, and this is the ONLY step that will pull the user out of a full-screen "
+      + "Space. Everything above is free of that",
+    "permission": "Accessibility",
+    "note": "session-level machinery sits underneath this: the front guard hands the foreground "
+      + "back in 3-7ms when an APP grabs it, and the stage (a virtual display) can hold a window "
+      + "off-screen instead. Neither is something a route chooses — see desktop_session",
+  ])
   out["channels"] = channels
   out["routes"] = routes
   out["note"] =
-    "stack is decided from the bundle and the main binary's link table only — no app is named "
-    + "anywhere in this helper, so the answer is the same on any Mac. Coverage numbers per stack "
-    + "were measured on one machine (docs/STACKS.md); treat them as what to expect, not a promise."
+    "HOW TO USE THIS: (1) read `stack` and `routes` — routes are ordered by cost, take the first "
+    + "one whose `when` is true for you; (2) if a tier-0 object channel is listed as usableNow, "
+    + "use it and stop; (3) otherwise read the AX tree once and look at the SIZE of what came "
+    + "back — a window that answers only AXGroups and 12 or fewer nodes means the interface lives "
+    + "in a web view, so go back to step 2 for an object channel or hand it to agent-in-chrome; "
+    + "(4) a tree with real nodes but no usable action on the thing you want drops to tier 2 "
+    + "coordinates, and only then to tier 3/4. Stack is decided from the bundle and the main "
+    + "binary's link table, plus one bundle-id list for browsers (see the top of stack.swift for "
+    + "why), so the answer is the same on any Mac. Coverage numbers per stack were measured on "
+    + "one machine (docs/STACKS.md, docs/MATRIX.md); treat them as what to expect, not a promise."
   return out
 }

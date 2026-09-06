@@ -130,7 +130,20 @@ const shown = JSON.stringify([result.nodes || [], result.texts || []]);
 check("calculator: 7+35=42", shown.includes("42"), shown.slice(0, 160));
 
 const menus = await tool("desktop_query", { scope: "menubar", app: "Calculator" });
-check("calculator: menu paths", menus.items.some((i) => i.path.includes(" > ")));
+// 每个 scope 的结果都在 `nodes` 里。menubar 曾经只答 `items`，于是按统一形状读的
+// 调用方静默读到空——第一版矩阵因此把每个栈的菜单栏项都记成 0 项、全红。
+check("calculator: menu paths", (menus.nodes || []).some((i) => i.path.includes(" > ")));
+check(
+  "menubar 的结果放在 nodes 里（和其它 scope 一样）",
+  Array.isArray(menus.nodes) && menus.nodes.length > 0,
+  `nodes=${Array.isArray(menus.nodes) ? menus.nodes.length : typeof menus.nodes}`
+);
+check(
+  "…旧的 items 还在，作为一个版本的别名，内容一致且自己说了会消失",
+  JSON.stringify(menus.items) === JSON.stringify(menus.nodes) &&
+    /deprecated alias/.test(menus.itemsAlias || ""),
+  String(menus.itemsAlias)
+);
 await tool("desktop_app", { op: "quit", app: "Calculator" });
 
 // ---- error semantics

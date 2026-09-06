@@ -62,12 +62,14 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // tapstall, e2e's cmd+s micro-activations). Three layers, all sharing the same
 // goal: an attended machine is left alone.
 //
-//   idle gate     - aom-hidkey idle reads seconds since the last human input
-//                   from the HID system state. The suite asks before entering a
-//                   foreground section and skips (loudly, counted) if the person
-//                   is at the keyboard. CGEventPostToPid does not feed that
-//                   state, so the agent channel cannot make an attended machine
-//                   look idle.
+//   idle gate     - aom-hidkey useridle reads seconds since the last human input
+//                   from the HID system state, MINUS the events we posted
+//                   ourselves (see userIdleSeconds below). The suite asks before
+//                   entering a foreground section and skips (loudly, counted) if
+//                   the person is at the keyboard. CGEventPostToPid does not feed
+//                   that state, so the agent channel cannot make an attended
+//                   machine look idle; the events that CAN (our own cghidEventTap
+//                   posts) are the ones the shared record subtracts.
 //   expect-front  - aom-hidkey --expect-front refuses (exit 2, posts nothing)
 //                   unless the named app is frontmost at the instant of posting.
 //                   The caller's own frontmost check runs 1-2s earlier and the
@@ -104,11 +106,31 @@ export function humanIdleSeconds() {
   return Number(execSync(`"${HIDKEY}" idle`).toString().trim());
 }
 
+/// 同一个问题的**扣掉自己之后**的答案：距离**人**最后一次输入多久。
+///
+/// 为什么要有两个数：`idle` 读的是原始 HID 空闲计数，而我们自己投的键鼠是真实事件
+/// 类型，在那个计数器里和一只真手分不出来。于是**上一个套件自己打的合成事件会让
+/// 下一个套件以为「人回来了」**，整段用例静默不跑——实测连续跑 intercept 严格隔轮
+/// 跳过（8/8），前台竞争下 takeover 一轮能跳 10 条。
+///
+/// 修法不在这里，在共享的注入记录里（helper 的 `InjectMarker`、`aom-hidkey` 的同名
+/// 段、`health.idle` 的三个字段）：谁往 HID 流投事件谁就在投之前把「此刻最新那个
+/// 事件是谁的」折进一份跨进程的记录，于是任何一方都能算出「人最后一次输入」。
+/// 判据仍然是产品早就用的那条（真实输入比我们最后一次注入更新 + 0.25s 滞后缓冲），
+/// 只是记录从进程内存挪到了两个二进制共用的地方。
+///
+/// 失守的方向是**安全**的：记录缺失或读不出时它退化成 `humanIdleSeconds()`，也就是
+/// 今天的行为——多跳过，不会多跑。
+export function userIdleSeconds() {
+  ensureHidkey();
+  return Number(execSync(`"${HIDKEY}" useridle`).toString().trim());
+}
+
 /// True when the person is away: no key, click, move or scroll for IDLE_SECS.
 /// Exported so a suite can warn once ("fg assertions will wait for idle") and a
 /// caller can decide to sleep-and-retry instead of skipping outright.
 export const IDLE_SECS = 8;
-export const machineIdle = () => humanIdleSeconds() >= IDLE_SECS;
+export const machineIdle = () => userIdleSeconds() >= IDLE_SECS;
 
 /// How long a foreground section may wait for the machine to go idle before
 /// giving up and skipping (default 30s). Idle-wait turns "person is typing" from
@@ -157,14 +179,66 @@ export async function withForegroundRestored(snapshotName, isOurs, body) {
 export function postUserEvent(args, front) {
   ensureHidkey();
   const guarded = front ? `--expect-front "${front}" ` : "";
-  try {
-    execSync(`"${HIDKEY}" ${guarded}${args}`);
-    return true;
-  } catch (e) {
-    const out = String(e.stdout || e.stderr || e.message);
-    if (e.status === 2 && /GUARD/.test(out)) return false; // refused, not failed
-    throw e; // a real posting failure - the suite must hear about it
+  // 取证：AOM_HIDKEY_TRACE=<文件> 时把「护栏检查 → 投递 → 回读」之间 WindowServer 认的
+  // 前台序列追加到那个文件（1ms 采样，只记变化）。正式跑测不设这个变量。
+  const trace = process.env.AOM_HIDKEY_TRACE ? `--trace "${process.env.AOM_HIDKEY_TRACE}" ` : "";
+  // **返回值的含义只有一个：这一次调用有没有往 HID 流里投出事件。**
+  // 调用方（keyhold 数扣住了几个键、intercept 数点了几下）拿它当「投了没有」用，所以
+  // 「投过但可能偏了」绝不能报成 false——那会让调用方以为什么都没发生，而计数器里已经
+  // 多了一发。实测代价：2026-09-06 全量第一遍，`keyhold` 因此红一条、跳一条——round 1
+  // 报「用户路径注入被拒」而产品那边 `replayedKeys=1`（键其实投出去了、也被扣住重放了），
+  // 于是下一轮的基线少减了 1，上限那条断言读出 `held=65 cap=64`。
+  //
+  //   · 退出码 2（GUARD）  = **什么都没投**。前台被守卫还回来只要几十毫秒，值得重试；
+  //     试满了返回 false，调用方跳过依赖它的断言。
+  //   · 退出码 3（RETARGET）= **投了**，只是投完回读发现前台已经不是它了，这一发的派送
+  //     目标可能是别人。**不重投**——重投等于把一个用户事件发两遍，而调用方自己会看
+  //     「那一发到没到」（takeover 的 Escape 循环就是这么写的：没到就再来一轮）。
+  const tries = front ? Number(process.env.AOM_HIDKEY_TRIES || 4) : 1;
+  for (let i = 0; i < tries; i++) {
+    try {
+      execSync(`"${HIDKEY}" ${guarded}${trace}${args}`);
+      return true;
+    } catch (e) {
+      const out = String(e.stdout || e.stderr || e.message);
+      if (e.status === 3 && /RETARGET/.test(out)) {
+        console.log(`     （投出去了，但投完回读前台已经变了：${out.trim().split("\n")[0]}）`);
+        return true; // 投了就是投了
+      }
+      if (!(e.status === 2 && /GUARD/.test(out))) {
+        throw e; // a real posting failure - the suite must hear about it
+      }
+      if (i < tries - 1) execSync("sleep 0.3");
+    }
   }
+  return false; // 试满了还是没拿到前台，一发都没投出去
+}
+
+/// 一串**无副作用的** Shift，**不带前台护栏**。只给一种场合用：产品此刻正扣着键
+/// （`test_hold_keys` 把 `HeldKeys` 置成扣住态），tap 一律 `return nil` 吞掉，
+/// 所以这些事件**到不了任何应用**。
+///
+/// 为什么要有这条没护栏的路：`--expect-front` 是「投递那一刻某个应用必须在前台」，
+/// 而这一整条断言存在的意义正是**不再依赖一次真实的前台翻转**（见 helper 的
+/// `HeldKeys.testBeginHold`）。带着护栏就等于把刚去掉的依赖又加回来。
+///
+/// 三条边界，缺一条就不该用它：
+///   1. **只投 Shift**（`code 56` / `burst n`）。Shift 单独按下抬起在任何应用里都不做任何事，
+///      所以就算这一发真的落到了用户的窗口里，也不会改变任何东西。本文件历史上那次事故
+///      （跑测泄漏的 **Escape** 打到前台的 Claude 桌面端，报出来是「用户拒绝了工具调用」）
+///      的关键正是 Escape 有语义；这里在参数上把它挡死。
+///   2. 调用方必须**先**让产品进入扣住态，否则这些事件会照常派送。
+///   3. 只在测试钩子开着的 helper 上用。
+export function postInertShifts(args) {
+  if (!/^(code 56|burst \d+)$/.test(String(args).trim())) {
+    throw new Error(
+      `postInertShifts refuses ${JSON.stringify(args)} — this path has NO front guard, so it ` +
+        `only ever posts Shift (code 56 / burst n), which does nothing in any app.`
+    );
+  }
+  ensureHidkey();
+  execSync(`"${HIDKEY}" ${args}`);
+  return true;
 }
 
 let failed = 0;

@@ -13,6 +13,7 @@ import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { startClient, sleep, check, failures, skips, ROOT } from "./lib/client.mjs";
+import { reapOrphans, helperPidOf } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 const FIXTURE_SRC = join(ROOT, "test/fixture/FixtureApp.swift");
@@ -21,15 +22,18 @@ if (!existsSync(FIXTURE) || statSync(FIXTURE).mtimeMs < statSync(FIXTURE_SRC).mt
     stdio: "inherit",
   });
 }
-try {
-  execSync("pkill -f aom-fixture");
-} catch {}
+reapOrphans(["aom-fixture"]);
 let fixture = spawn(FIXTURE, [], { stdio: "ignore" });
 await sleep(1500);
 
 let c = startClient();
 await c.rpc("initialize", { protocolVersion: "2024-11-05" });
-const APP = { app: "aom-fixture" };
+// **按自己 spawn 的 pid 寻址，不按名字。** `aom-fixture` 这个名字在这台机器上有歧义：
+// 可以同时跑好几个 agent 会话、好几份检出，还有实验脚本会拉起自己的 fixture 实例。
+// 名字解析拿到的是进程表先给出来的那一个——读到别人的实例，断言读回的就是别人的状态
+// （2026-09-06 实测：一个并行会话的复现脚本拉起了第二个同名 fixture，reach 因此红了两次）。
+// 这和「按名字 pkill」是同一类错：按名字寻址别人的进程。
+const APP = { pid: fixture.pid };
 const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
   console.log("SKIP: Accessibility not granted");
@@ -122,7 +126,12 @@ check(
 // helper 重启之后：ref 全废，selector 照常 —— 这是 cua-driver 的 element_token
 // 想解决的问题，也是"长任务跨进程重启还能接着做"的前提
 const beforeRef = (await c.tool("desktop_query", { ...APP, selector: "Row[text~=Epsilon]" })).nodes[0].ref;
-execSync(`pkill -f 'axd' || true`);
+// **只重启这个客户端底下的那一个 helper**。原来这里是 `pkill -f 'axd'`——它会打死
+// 这台机器上每一个 helper，包括别的 agent 会话正在用的 `~/.agent-on-mac/runtime/bin/axd`。
+// `mcp/server.mjs` 把 axd 作为直接子进程 spawn，所以 pid 是问得出来的。
+const helperPid = helperPidOf(c);
+check("能问出本客户端底下那个 helper 的 pid（重启用例的前提）", !!helperPid, String(helperPid));
+if (helperPid) { try { process.kill(helperPid, "SIGKILL"); } catch {} }
 await sleep(1200);
 const deadRef = await fails(() => c.tool("desktop_do", { ref: beforeRef, select: true }));
 check("重启后旧 ref 失效（前提）", /stale_ref|dead_ref|app_gone/.test(deadRef), deadRef.slice(0, 120));

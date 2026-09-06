@@ -1,0 +1,152 @@
+[
+  {
+    "path": "/System/Applications/Stocks.app",
+    "stack": "catalyst",
+    "evidence": "主二进制链接 /System/iOSSupport 下的 UIKit",
+    "pid": 48608,
+    "alreadyRunning": false,
+    "selfActivationAttempts": 1,
+    "restoredMs": [
+      3
+    ],
+    "spaceSwitches": 0,
+    "read0": {
+      "ms": 168,
+      "nodes": 17,
+      "actionable": 15,
+      "noFrame": 0,
+      "truncated": false
+    },
+    "roles": "{\"AXWindow\":1,\"AXGroup\":3,\"AXHeading\":4,\"AXStaticText\":3,\"AXImage\":1,\"AXTextArea\":1,\"AXButton\":4}",
+    "read1": {
+      "ms": 71,
+      "nodes": 17,
+      "actionable": 15,
+      "noFrame": 0,
+      "truncated": false
+    },
+    "query": {
+      "ms": 55,
+      "nodes": 8,
+      "texts": 0
+    },
+    "queryActionable": {
+      "ms": 27,
+      "nodes": 8
+    },
+    "helperAlive": true,
+    "reaped": "sigterm"
+  },
+  {
+    "path": "/System/Applications/Clock.app",
+    "stack": "catalyst",
+    "evidence": "主二进制链接 /System/iOSSupport 下的 UIKit | Info.plist UIDeviceFamily 含 6",
+    "pid": 48671,
+    "alreadyRunning": false,
+    "selfActivationAttempts": 1,
+    "restoredMs": [
+      3
+    ],
+    "spaceSwitches": 0,
+    "read0": {
+      "ms": 131,
+      "nodes": 26,
+      "actionable": 22,
+      "noFrame": 0,
+      "truncated": false
+    },
+    "roles": "{\"AXWindow\":1,\"AXGroup\":9,\"AXHeading\":1,\"AXGenericElement\":2,\"AXStaticText\":2,\"AXToolbar\":1,\"AXRadioGroup\":1,\"AXRadioButton\":4,\"AXMenuButton\":2,\"AXButton\":3}",
+    "read1": {
+      "ms": 85,
+      "nodes": 26,
+      "actionable": 22,
+      "noFrame": 0,
+      "truncated": false
+    },
+    "query": {
+      "ms": 56,
+      "nodes": 17,
+      "texts": 0
+    },
+    "queryActionable": {
+      "ms": 39,
+      "nodes": 17
+    },
+    "helperAlive": true,
+    "reaped": "sigterm"
+  },
+  {
+    "path": "/System/Applications/Weather.app",
+    "stack": "catalyst",
+    "evidence": "主二进制链接 /System/iOSSupport 下的 UIKit | Info.plist UIDeviceFamily 含 6",
+    "pid": 48727,
+    "alreadyRunning": false,
+    "selfActivationAttempts": 1,
+    "restoredMs": [
+      5
+    ],
+    "spaceSwitches": 0,
+    "read0": {
+      "ms": 536,
+      "nodes": 89,
+      "actionable": 86,
+      "noFrame": 10,
+      "truncated": false
+    },
+    "roles": "{\"AXWindow\":1,\"AXGroup\":34,\"AXButton\":31,\"AXSplitter\":1,\"AXGenericElement\":12,\"AXImage\":3,\"AXStaticText\":5,\"AXToolbar\":1,\"AXTextField\":1}",
+    "read1": {
+      "ms": 239,
+      "nodes": 90,
+      "actionable": 86,
+      "noFrame": 10,
+      "truncated": false
+    },
+    "query": {
+      "ms": 145,
+      "nodes": 81,
+      "texts": 0
+    },
+    "queryActionable": {
+      "ms": 152,
+      "nodes": 81
+    },
+    "helperAlive": true,
+    "reaped": "sigterm"
+  },
+  {
+    "path": "/System/Applications/Podcasts.app",
+    "stack": "catalyst",
+    "evidence": "主二进制链接 /System/iOSSupport 下的 UIKit | Info.plist UIDeviceFamily 含 6",
+    "pid": 48892,
+    "alreadyRunning": false,
+    "selfActivationAttempts": 0,
+    "restoredMs": [],
+    "spaceSwitches": 0,
+    "read0": {
+      "ms": 171,
+      "nodes": 13,
+      "actionable": 12,
+      "noFrame": 0,
+      "truncated": false
+    },
+    "roles": "{\"AXSheet\":1,\"AXGroup\":6,\"AXStaticText\":3,\"AXButton\":2,\"AXImage\":1}",
+    "read1": {
+      "ms": 162,
+      "nodes": 13,
+      "actionable": 12,
+      "noFrame": 0,
+      "truncated": false
+    },
+    "query": {
+      "ms": 55,
+      "nodes": 9,
+      "texts": 0
+    },
+    "queryActionable": {
+      "ms": 26,
+      "nodes": 9
+    },
+    "helperAlive": true,
+    "reaped": "sigterm"
+  }
+]
