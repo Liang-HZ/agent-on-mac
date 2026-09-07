@@ -491,6 +491,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
   func comeToFront() {
     guard ProcessInfo.processInfo.environment["AOM_FIXTURE_NO_FRONT"] != "1" else { return }
     NSApp.unhide(nil)  // SIGUSR2 藏起来之后还能再被叫上来
+    // **上前台不等于在用户看得见的那个 Space 上。**
+    //
+    // 实测（2026-09-07，本机）：用户的前台应用是全屏的，于是那块显示器当前显示的是
+    // 它自己的 Space；这个 fixture 的窗口留在桌面 Space 上。这时候
+    // `CGWindowListCopyWindowInfo([.optionOnScreenOnly])` 对这个 pid **一扇窗都不返回**
+    // ——现场原话：`the window server has: no on-screen window for this pid at all`，
+    // 而同一时刻 AX 照常答 `40,352,560,668`、`frontmost` 照常是 true。
+    // 覆盖层因此无处可画（产品的判断是对的：一扇不在当前 Space 上的窗口，用户也看不见），
+    // 而依赖「遮罩此刻在屏幕上」的断言就红在一个与它无关的地方。
+    //
+    // `.moveToActiveSpace` 是真实应用被点一下时的行为：要么窗口跟到当前 Space，
+    // 要么系统切到窗口所在的 Space——两种结果都满足那条断言要的前提。
+    window.collectionBehavior.insert(.moveToActiveSpace)
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
   }

@@ -227,6 +227,15 @@ const TOOLS = [
       " or `nodes`) walks only that subtree — that is the answer to a truncated result, never" +
       " a bigger `max`. `until` turns the same query into a wait (appear / disappear / stable)" +
       " instead of sleeping and hoping." +
+      " What the actionable lens leaves out is COUNTED, not silently dropped: `stats.filteredOut`" +
+      " plus `filtered.roles` name the elements that were reached and then left out for having" +
+      " no action, and `stats.textNodes` accounts for the rest, so `visited` = emitted +" +
+      " filteredOut + textNodes and `complete:true` can only be read as \"the walk finished\"," +
+      " never as \"this is everything in the window\". A toolkit that draws its own controls" +
+      " (Qt/QML measured) publishes whole panels as inert text this way — filter:{actionable:" +
+      "false} gives them refs, desktop_read_window shows them as structure." +
+      " `max` and `max_texts` are independent budgets: spending the node budget stops nodes," +
+      " not the loose text." +
       " Costs nothing but AX reads: no focus change, no pointer, no activation." +
       ECOSYSTEM_NOTE,
     inputSchema: {
@@ -335,7 +344,12 @@ const TOOLS = [
             " What it displaces is counted in `containers[].elided` — scope to that ref to get it.",
         },
         max_depth: { type: "number", description: "Tree depth cap (default 40)." },
-        max_texts: { type: "number", description: "Loose-text cap (default 40)." },
+        max_texts: {
+          type: "number",
+          description:
+            "Loose-text cap (default 40). Independent of `max`: a small node budget does not" +
+            " shrink the text, and a small text cap does not shrink the nodes.",
+        },
         diff: {
           type: "boolean",
           description:
@@ -412,7 +426,10 @@ const TOOLS = [
       " alone." +
       " It also does not take the tree's word for it. A bounded hit-test sweep of the" +
       " window's own area finds elements no child list leads to (`hitTestFound` — they have" +
-      " refs, so they are usable; they have no path, because there is no path) and other" +
+      " refs, so they are usable; they have no path, because there is no path), elements whose" +
+      " ONLY edge is upward — reached by walking AXParent up from the focused element until the" +
+      " chain arrives at this window (`parentEdgeFound`; an embedded web view can hang native" +
+      " fields off the window this way, and no child list mentions them) — and other" +
       " windows of the same app sitting on top of this one (`otherWindowsOverThis` — a click" +
       " at those coordinates hits THEM). hit_test:false turns the sweep off." +
       " `opaqueRegions` names areas that cover real screen space and expose no elements at" +
@@ -494,6 +511,15 @@ const TOOLS = [
       " When there is no accessibility path this FAILS and names what the element does accept," +
       " rather than silently falling back to a synthetic click — that choice costs a visible" +
       " window and the user's pointer, so it is yours to make with desktop_pointer." +
+      " It does not take the accessibility API's word for it either. An action's success return" +
+      " means \"accepted\", not \"ran\": measured on a Qt app, EVERY action name comes back" +
+      " successful, including one that exists nowhere, while an AppKit control refuses that same" +
+      " name. So after an action the result carries `effect`: \"changed\" or \"none\", from a" +
+      " read-back of the element's own state, the app's window list (via the window server, not" +
+      " the app) and where focus sits. effect:\"none\" comes with `effectNote` saying what was" +
+      " compared and which route works instead — for a toolkit-drawn control that is a" +
+      " desktop_pointer click on the frame from desktop_read_window. Pass verify:false to skip" +
+      " the read-back." +
       AX_TEXT_WRITE_NOTE +
       DESTRUCTIVE_NOTE,
     inputSchema: {
@@ -518,6 +544,14 @@ const TOOLS = [
           description:
             "Attributes to write, e.g. {AXValue: \"text\"} · {AXSelectedRows: [\"ref_12\"]}." +
             " Values may be strings, numbers, booleans, [x,y] / [x,y,w,h], or refs.",
+        },
+        verify: {
+          type: "boolean",
+          description:
+            "Read back after an action to say whether anything observable changed (default" +
+            " true). Only on calls that perform an action; the result's `effectMs` reports what" +
+            " it cost (measured: ~100-250ms when something changed, up to ~800ms when nothing" +
+            " did, because that verdict waits out the full settle).",
         },
         focus: { type: "boolean", description: "Shorthand for set {AXFocused: true}." },
         select: { type: "boolean", description: "Shorthand for set {AXSelected: true}." },
@@ -943,7 +977,13 @@ const TOOLS = [
       " op stage: the agent's own display. A virtual display the user cannot see; windows moved" +
       " onto it are driven there (desktop_do / desktop_pointer / desktop_screenshot {stage:true}" +
       " all work on it), the user watches through a floating picture-in-picture with a 接管" +
-      " button, and nothing covers their screen. `stage` picks the action: create (once per task;" +
+      " button, and nothing covers their screen. The picture is INTERACTIVE, not a still: the" +
+      " user's clicks, drags, right-clicks, scrolling and typing inside it are forwarded to" +
+      " whatever window is under that point on the stage — including windows you did not put" +
+      " there, such as a system permission dialog that opened on the stage because the app you" +
+      " staged is the one it is about. So a prompt that lands on the stage is answerable by the" +
+      " user, and status reports what the panel received in `pip.input`. `stage` picks the action:" +
+      " create (once per task;" +
       " it triggers a display re-layout) · move {app|pid, window?, back?} · pip {show} · status ·" +
       " release (windows go back where they were, the display disappears) · ghost {show} (a ghost" +
       " cursor: a non-activating marker that shows WHERE your pointer actions land, since the" +
@@ -965,7 +1005,7 @@ const TOOLS = [
           enum: ["create", "move", "release", "status", "pip", "ghost"],
           description: "op stage: which stage action (default status).",
         },
-        width: { type: "number", description: "stage create: display width in points (default 1920)." },
+        width: { type: "number", description: "stage create: display width in points (default 1920). stage pip: how wide the picture-in-picture should be, in points (240 and up; height follows the stage's aspect plus the control bar, and the panel is kept inside the visible area of a screen the user can actually see)." },
         height: { type: "number", description: "stage create: display height (default 1080)." },
         hiDPI: { type: "boolean", description: "stage create: Retina-style 2x backing (default false)." },
         window: {
@@ -1481,7 +1521,8 @@ const FROM_APP = {
   desktop_script: ["result", "stderr", "note", "shortcuts"],
   // log lines are written BY the app: they are content, not the helper speaking
   desktop_app: ["apps", "windows", "lines", "note", "about"],
-  desktop_screenshot: ["image"], // the pixels ARE the app's content
+  // the pixels ARE the app's content；退回整屏抓时列出的外来窗口带的也是应用写的名字
+  desktop_screenshot: ["image", "foreignWindowsOnStage"],
   // Everything the renderer hands back — page titles, element names, text, eval
   // results, the pixels of a screenshot — is the app talking, exactly like window text.
   desktop_web: [
@@ -1499,7 +1540,12 @@ const FROM_APP = {
   // header and the regions the sweep found carry app-authored titles too.
   desktop_read_window: [
     "tree", "window", "opaqueRegions", "hitTestFound", "otherWindowsOverThis",
+    // 从焦点沿 AXParent 上溯捞回来的那一段，节点里的 name/value 同样是应用写的
+    "parentEdgeFound",
   ],
+  // 舞台的返回体里，窗口标题、应用名、以及画中画输入记录里那一行「投给了哪扇窗」
+  // （`kCGWindowOwnerName`）全是应用自己写的字。搬窗与搬回的每一条同样带标题。
+  desktop_session: ["windows", "pip", "moved", "movedBack", "failed"],
 };
 function markFromApp(name, data) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return data;

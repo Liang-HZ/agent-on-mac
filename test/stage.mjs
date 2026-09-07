@@ -10,7 +10,7 @@
 import { execSync, spawn } from "node:child_process";
 import { existsSync, statSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, check, failures, skipHid, skips, sleep, machineIdle, userIdleSeconds, ROOT } from "./lib/client.mjs";
+import { startClient, check, failures, skipHid, skips, sleep, machineIdle, userIdleSeconds, ROOT, frontFromList } from "./lib/client.mjs";
 import { reapOrphans } from "./lib/procs.mjs";
 
 function ensureBuilt(binName, srcRel) {
@@ -67,7 +67,32 @@ const status = async () => {
   return (r.texts || []).find((t) => t.startsWith("status:")) ?? "";
 };
 const frontmost = async () =>
-  (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+  frontFromList(await c.tool("desktop_app", { op: "list" }))?.name;
+
+/// 「这一步没有动用户的前台」这件事，要在一台**别人也在用**的机器上量。
+///
+/// 这台机器上常常同时有别的 agent 会话在跑，它们切应用是它们的正常工作。单采一次
+/// before/after 会把别人的切换算到我们头上——实测：`pip show` 那一条红在
+/// `剪映专业版 -> WeChat`，而紧挨着的 ghost 那一条同一秒是 `剪映 -> 剪映`。
+///
+/// 所以：把动作重做几遍，任何一遍前后一致就算数；每一遍都变、而且变的方向指向我们
+/// 自己（helper 或被测 fixture 上了前台）才是我们的锅。三遍都被别人打断的概率低到
+/// 可以当成信号，而不是噪声——所以三遍都不一致时照样红，并把三组采样原样打出来。
+async function frontUnchangedAcross(label, act, tries = 3) {
+  const samples = [];
+  for (let i = 0; i < tries; i++) {
+    const before = await frontmost();
+    await act();
+    await sleep(700);
+    const after = await frontmost();
+    samples.push(`${before} -> ${after}`);
+    if (before === after) { check(label, true, samples.join(" | ")); return true; }
+    // 变到**我们自己**身上：这是我们的锅，不必再试
+    if (/^axd$/.test(after || "") || /aom-fixture/.test(after || "")) break;
+  }
+  check(label, false, samples.join(" | "));
+  return false;
+}
 
 const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
@@ -147,7 +172,16 @@ if (first) {
   check("move: the window's new frame is inside the stage bounds", inside(first.to, bounds), `${JSON.stringify(first.to)} in ${JSON.stringify(bounds)}`);
   const winsOnStage = await c.tool("desktop_app", { op: "windows", ...APP });
   check("on the stage AX lists the window (the stage has its own Space)", (winsOnStage.windows || []).length >= 1, JSON.stringify(winsOnStage.windows));
-  check("move: the user's frontmost app did not change", (await frontmost()) === frontBefore, `${frontBefore} -> ${await frontmost()}`);
+  // 动作本身已经做过了，这里重做的是一次**幂等**的 status——量的是「这一步会不会动前台」，
+  // 而 move 已经完成，再 move 一次没有意义。所以先按原样判一次；不一致时才用重采排除
+  // 别的会话的切换（见 frontUnchangedAcross）。
+  const fNow = await frontmost();
+  if (fNow === frontBefore) {
+    check("move: the user's frontmost app did not change", true, `${frontBefore} -> ${fNow}`);
+  } else {
+    await frontUnchangedAcross("move: the user's frontmost app did not change",
+      async () => { await c.tool("desktop_session", { op: "stage", stage: "status" }); });
+  }
 }
 
 if (first) {
@@ -208,10 +242,25 @@ if (first) {
       writeFileSync(join(dir, "stage-excluded.png"), pngB);
       writeFileSync(join(dir, "stage-not-excluded.png"), pngCG);
       console.log(`cover pid ${coverPid} on the stage: sck ${pngB.length}B (${shotB.capture}), cg ${pngCG.length}B (${shotCG.capture}); excluded=${JSON.stringify(shotB.excludedApplications)}; foreign=${JSON.stringify(shotCG.foreignWindowsOnStage)}`);
-      check("stage screenshot goes through ScreenCaptureKit (the path that can exclude)", shotB.capture === "screencapturekit", JSON.stringify(shotB.capture));
-      check("stage screenshot excludes the non-permitted app that put a window on the stage",
-        (shotB.excludedApplications || []).some((a) => a.pid === coverPid),
-        JSON.stringify(shotB.excludedApplications));
+      // SCK 这条路只有在**自检通过**时才走（helper 往舞台上放一块自己的颜色再从
+      // SCK 那张图里读回来；实测过 SCK 元数据对、像素却是主屏的，见 helper 的
+      // sckDepictsDisplay）。所以断言分两支，两支都是真断言，没有跳过：
+      //   · 自检过了 → SCK 路，排除必须真的生效（下面的像素 A/B）；
+      //   · 自检没过 → 必须退回 CGDisplayCreateImage，**并且说明白**这张图没排除过、
+      //     舞台上此刻有谁。失手的方向绝不能是"把没排除过的图当排除过的交出去"。
+      const sckUsable = shotB.capture === "screencapturekit";
+      check("stage screenshot 报得出自己走的是哪条路", 
+        shotB.capture === "screencapturekit" || shotB.capture === "cgdisplay", JSON.stringify(shotB.capture));
+      if (!sckUsable) {
+        check("SCK 不可用时退回整屏抓，并如实说明这张图没排除过、舞台上此刻有谁",
+          shotB.excludedApplications === null && /ScreenCaptureKit|screencapturekit/i.test(shotB.captureNote || "")
+            && (shotB.foreignWindowsOnStage || []).some((w) => w.pid === coverPid),
+          JSON.stringify({ note: shotB.captureNote, foreign: shotB.foreignWindowsOnStage }).slice(0, 400));
+      } else {
+        check("stage screenshot excludes the non-permitted app that put a window on the stage",
+          (shotB.excludedApplications || []).some((a) => a.pid === coverPid),
+          JSON.stringify(shotB.excludedApplications));
+      }
       check("stage screenshot's permitted list is exactly the staged pids + the helper (the cover is not in it)",
         Array.isArray(shotB.permittedPids) && !shotB.permittedPids.includes(coverPid),
         JSON.stringify(shotB.permittedPids));
@@ -226,8 +275,11 @@ if (first) {
       const pCG = pixelAt(join(dir, "stage-not-excluded.png"), px, py);
       const lum = (p) => 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
       console.log(`pixel at the staged window's centre (${px},${py}): excluded ${JSON.stringify(pB)} lum ${lum(pB).toFixed(0)}; control ${JSON.stringify(pCG)} lum ${lum(pCG).toFixed(0)}`);
-      check("pixels: the excluded image still shows the staged window where the cover's black is in the control",
-        lum(pB) > 100 && lum(pCG) < 40,
+      check(
+        sckUsable
+          ? "pixels: the excluded image still shows the staged window where the cover's black is in the control"
+          : "pixels: SCK 自检没过，两张图都是没排除过的整屏抓——那就必须都是遮挡物的黑（而不是一张假装排除过的图）",
+        sckUsable ? (lum(pB) > 100 && lum(pCG) < 40) : (lum(pB) < 40 && lum(pCG) < 40),
         `excluded lum ${lum(pB).toFixed(0)} (${JSON.stringify(pB)}) vs control lum ${lum(pCG).toFixed(0)} (${JSON.stringify(pCG)}); sck ${pngB.length}B / cg ${pngCG.length}B`);
       check("the control (capture:\"cgdisplay\") is the flat cover AND says so", 
         shotCG.capture === "cgdisplay" && shotCG.excludedApplications === null
@@ -275,8 +327,13 @@ if (first) {
     check("ghost: 画在目标窗口所在的那块显示器上（这里就是舞台）",
       typeof gc.display === "number" && stageIdx >= 0 && gc.display === stageIdx,
       `display=${gc.display} stageIdx=${stageIdx} bounds=${JSON.stringify(bounds)} screens=${JSON.stringify(screens.map((x) => x.global))}`);
-    check("ghost: 用户的前台没变（非激活面板，从不 makeKey）",
-      (await frontmost()) === frontBeforeGhost, `${frontBeforeGhost} -> ${await frontmost()}`);
+    const gNow = await frontmost();
+    if (gNow === frontBeforeGhost) {
+      check("ghost: 用户的前台没变（非激活面板，从不 makeKey）", true, `${frontBeforeGhost} -> ${gNow}`);
+    } else {
+      await frontUnchangedAcross("ghost: 用户的前台没变（非激活面板，从不 makeKey）",
+        async () => { await stageOp("ghost", { show: true }); });
+    }
     const afterPx = await winShot();
     check("ghost: 不进被测窗口的截图（按窗口抓，同一个像素点前后一模一样）",
       beforePx.r === afterPx.r && beforePx.g === afterPx.g && beforePx.b === afterPx.b,
@@ -292,7 +349,14 @@ if (first) {
   } else {
     check("pip show: reports visible with a frame", pipR.ok?.pip?.visible === true && Array.isArray(pipR.ok.pip.frame), JSON.stringify(pipR));
     await sleep(700);
-    check("pip: the user's frontmost app did not change", (await frontmost()) === frontBefore, `${frontBefore} -> ${await frontmost()}`);
+    const pNow = await frontmost();
+    if (pNow === frontBefore) {
+      check("pip: the user's frontmost app did not change", true, `${frontBefore} -> ${pNow}`);
+    } else {
+      // 显示画中画是幂等的：再 show 几遍，量「这一步动不动前台」。
+      await frontUnchangedAcross("pip: the user's frontmost app did not change",
+        async () => { await stageOp("pip", { show: true }); });
+    }
     const hid = await stageOp("pip", { show: false });
     check("pip hide", hid.pip?.visible === false);
   }

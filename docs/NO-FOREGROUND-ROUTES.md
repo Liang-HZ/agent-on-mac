@@ -440,11 +440,99 @@ Obsidian 真实剧本（不是探针）：`read` 38 个元素 3.2 KB → `click`
 | `desktop_screenshot {stage:true}` | ScreenCaptureKit 1920×1080，PNG 120–124 KB，fixture 完整在内；**按授权名单排除**——舞台是一块真的显示器，别的进程也能往上面开窗，所以只留 agent 自己搬上去的那几个 pid（外加 helper），其余应用在 `SCContentFilter(display:excludingApplications:)` 里排掉。返回体带 `capture`（`screencapturekit` / `cgdisplay`）、`permittedPids`、`excludedApplications`。注意舞台有自己的一份菜单栏（前台应用名和状态图标会入镜），没有用户的窗口 |
 | 排除到底生不生效（A/B） | 同一时刻、同一块舞台：放一扇盖满整块显示器的**非授权**窗口（`aom-cover`）之后，SCK 那张图在被搬上舞台的窗口中心读到 **lum 238**（fixture 的浅色），强制走 `CGDisplayCreateImage` 的对照张同一点读到 **lum 0**（遮挡物的黑）。`excludedApplications` 里含 `aom-cover` 的 pid，`permittedPids` 里没有它 |
 | 幽灵光标 | 非激活 `NSPanel`（`.borderless + .nonactivatingPanel`、`canBecomeKey/Main` 都是 false、`ignoresMouseEvents`、`level = .statusBar`、`canJoinAllSpaces + fullScreenAuxiliary`），跟着每一次指针动作挪到落点、2.5 秒后淡出。**默认关着**（`desktop_session {op:"stage", stage:"ghost", show:true}` 或 `AGENT_ON_MAC_GHOST_CURSOR=1`）。实测：落在目标窗口所在的那块显示器上（舞台就是一块显示器，所以同一段代码覆盖）、用户前台不变、**不进按窗口抓的截图**（同一个像素点开关前后一模一样） |
-| 画中画 | `NSPanel` non-activating + `.canJoinAllSpaces/.fullScreenAuxiliary`，8 fps `CGDisplayCreateImage`；显示/隐藏前后前台应用不变 |
+| 画中画 | `NSPanel` non-activating + `.canJoinAllSpaces/.fullScreenAuxiliary`，8 fps `CGDisplayCreateImage`；显示/隐藏前后前台应用不变。**它是界面，不是一张图**——落在画面上的点击/拖拽/右键/滚轮/按键转给舞台上那一点的那扇窗，单发耗时 **1.6 ms**（见下面一段） |
 | `release` | 子进程 `terminate` 后 84–118 ms 显示器从活动列表消失；窗口先按记住的 frame 由 AX 搬回 (40,284) |
 | helper `kill -9` | 宿主子进程 200ms 轮询 `getppid()`，302 ms 后显示器消失 |
 | 释放对象能不能删显示器 | **不能**：运行时方法表里 `CGVirtualDisplay` 只有 `dealloc`；独立进程里把最后一个引用置 nil 等 5 秒，活动列表仍多一块。所以显示器由 `axd --stage-host` 子进程持有，退出即释放 |
 | 私有类桥接的坑 | `alloc` 不能拿 `AnyClass` bitcast 成指针再 `objc_msgSend`（段错误，Swift 的类存在型不是裸 Class 指针），走 `NSObject.perform`；描述符只给 name/maxPixels 时 `initWithDescriptor:` 返回 nil，vendor/product/serial/尺寸/三原色/白点/queue 都要给 |
+
+### 画中画是界面：面板里的一下 = 舞台上的一下
+
+画中画中间是一张 8fps 的舞台截图。图片不接受操作，所以"面板里什么都点不动"曾经是它的
+默认行为——舞台上的应用点不了，**舞台上弹出来的系统对话框也点不了**，而后者恰恰是用户
+最需要伸手的地方（授权面板落在目标应用的窗口所在的那块显示器上，应用在舞台上，面板就
+也在舞台上）。
+
+**这条路走的是按窗口的事件记录投递**（`postMouseToWindow` / `backgroundScroll`，
+和 `desktop_pointer` 的后台通道同一条）：
+
+```
+面板里的落点 (视图坐标, y 向上)
+  → 去掉 scaleProportionallyUpOrDown 的居中留白、按缩放比还原
+  → 翻成 CG 坐标 (y 向下)、映射到舞台显示器的全局坐标
+  → CGWindowListCopyWindowInfo 取那一点上最靠前的窗口（层级 ≥ 0，排掉 helper 自己）
+  → SLPSGetWindowOwner 拿 owner，事件记录写路由字段，SLPSPostEventRecordTo
+```
+
+三条性质是它被选中的原因，都实测：
+
+| 性质 | 实测 |
+|---|---|
+| 转发一发的耗时 | **1.61 ms**（面板收到 → 投递返回；`pip.input[].ms`，断言上限 20 ms） |
+| 不动光标 | 点完光标仍在用户点的地方 `[835,152]`，不在舞台范围 `[-1600,0,1600,900]` 内 |
+| 不换前台 | 点击、打字、滚轮、拖拽全程 `frontmostApplication` 不变 |
+| 目标不必是 agent 搬上去的 | 另一个进程开在舞台上的对话框（`bin/aom-stagealert`，pid 不在 `staged` 里）的 Allow 被按到；这条路**一层 AX 都不走**，所以 AX 看不见的窗口同样点得到 |
+
+**键盘**要面板成为 key，而 key 不等于前台：非激活面板 `makeKeyAndOrderFront` 之后
+`isKeyWindow=true`、`keyDown` 照常送到，而 `NSWorkspace.frontmostApplication` 在之前、
+之中、之后三次采样都没变。所以键盘是**要来的**：`wantsKey` 默认 false，用户在画面里点过
+一下才打开——不这样的话，随手点一下面板边框就把键盘从用户自己的应用那里拿走了，那和抢
+前台一样讨厌，只是更难看出来。按键**不按落点派送**，只送给第一响应者，所以镜像视图还得
+`makeFirstResponder`（漏了这一步的现象是：面板 isKey=true、keyDown 到了窗口、落点
+`(-589, 846)` 在内容视图之外、转发根本看不到它）。
+
+`isMovableByWindowBackground` 因此必须**关掉**：开着的话落在画面上的每一下按压都被
+AppKit 当成"拖窗口"，转发永远没有机会看到它。标题栏照常能拖。
+
+### 画中画绝不能摆到舞台上
+
+摆错屏的后果不是"看不见"那么简单：面板照样在窗口列表里、照样被截图截到，用户在截图里
+看得清清楚楚，可是光标没有办法走过去——**面板上的一切，包括那颗「接管」按钮，一下也点不动**。
+
+而位置**不是"设过就算数"**。实测（本机，主屏 1920×1080 + 内建 1512×982 + 一块舞台）：
+同一段代码请求主屏右下角 `(1424, 82)`，`orderFrontRegardless()` 之后回读到的是
+`(2936, 98)`——另一块显示器上；换一次运行（面板拉大到接近全屏那一档）回读到的是
+`(-1900, 86)`，**就在舞台那块虚拟显示器上**。同样的配置在别的时刻又一次都不挪，所以这
+不是某个 `collectionBehavior` 位引起的（`canJoinAllSpaces` / `fullScreenAuxiliary` /
+`ignoresCycle` / `.floating` / panel vs window / `orderFront` vs `orderFrontRegardless`
+九种组合逐个 A/B，都不挪），是窗口服务器按当时的显示器布局自己挪的。
+
+所以现在：
+
+- 候选屏先**按身份**排掉所有舞台。判据是 `CGDisplayVendorNumber == 0x1234 &&
+  CGDisplayModelNumber == 0x5678`（舞台 descriptor 里写死的那一对），所以别的会话开的
+  舞台一样排得掉——面板落到**任何**一块舞台上，用户都同样看不见、点不到。
+- 摆完**回读一遍**，不在目标屏上就再设，最多三次，每次都记账；三次还不对就把实情写进
+  `pip.placement`（`display` / `onStageDisplay` / `corrections` / `note`），不假装摆好了。
+- `NSApplication.didChangeScreenParametersNotification` 上再对一遍：插拔显示器、别的会话
+  建或撤舞台，都会重排。
+
+同一个后果还有第二条路：**面板自己长出去**。`pip {width}` 是"要多大"，可见区才是硬边界——
+只按宽高比算完就 `setFrame`、指望 AppKit 的 `constrainFrameRect` 收着是不行的，它只管顶边
+不越过菜单栏、**不管宽度**：实测 `width:4000` 之后面板 frame 是 `[2616,98,1451,944]`，而那块
+屏的可见区是 `[1920,32,1512,950]`，右边缘 4067 出界 635 点，「接管」按钮落在
+`[3919,950,138,27]`，光标根本走不到。所以宽高先收进目标屏的可见区（高度顶到边就反过来收
+宽度，画面比例不变），原点再往回挪。
+
+「接管」按钮跟着这两条走：面板宽 240 / 480 / 4000 三档，按钮的 CG 矩形都整个落在**用户看得见
+的**某块屏的可见区里，断言逐档验（宽 4000 那一档实测按钮在 `[3284,950,138,27]`，右边缘
+3422 ≤ 3432）。
+
+### 舞台上的外来窗口，收工时一并请回来
+
+舞台是一块真的显示器，任何进程都能往上面开窗：被托管的应用自己弹的对话框、系统的授权
+面板、别的应用碰巧落过去的窗口。它们不在 `staged` 里，所以"搬回原位"那一步原来一个都
+不管——收工之后它们留在一块马上就要消失的显示器上。
+
+现在 `move back`（`pid` 为空时，也就是接管和 `release` 走的那条）在搬完 `staged` 之后
+扫一遍：**和舞台范围相交、且不是 helper 自己的**窗口，按目标屏的可见区错开摆回去。两条
+路和搬上舞台时同一对——AX 看得见就 AX 写位置，看不见就先用 SkyLight 的 Space 桥接把它
+挪进目标屏的当前 Space、AX 随即看得见再写位置；两条都不成就进 `failed`，写清楚卡在哪一
+层（AX 有没有列出它、桥接的每一步 Space 列表），并指出在舞台释放之前它仍然可以在画中画
+里点。实测样本 `bin/aom-stagealert`：接管前在舞台 `[-1400,272,380,188]`，接管后
+`[544,569,380,188]`，在主屏上。
+
+断言全在 `test/pipinput.mjs`。
 
 ### 事件记录拖标题栏为什么搬不动窗口（2026-09-06 查清）
 

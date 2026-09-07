@@ -99,23 +99,39 @@ c.kill();
 await sleep(1800);
 c = startClient(ENV);
 await hello(c);
-await sleep(2800); // identity is probed just after the handshake; restore rides on it
-
+// 身份是在握手之后**异步**探的，锁的恢复搭的是同一趟车——所以这里不能睡一个固定的
+// 数就取样。原来睡 2800ms 取一次，全量里撞上过一次：那一次锁其实回来了，只是比
+// 2800ms 晚，于是这两条红、而紧随其后的「agent 仍然被拒」和覆盖层那两条全绿——
+// 一眼看去像自相矛盾。和这个文件下面那条前台断言同一个教训：**等到它真的到位再取样**，
+// 到不了就红，并把最后看到的那一份原样打出来。
 let view = await c.tool("desktop_session", { op: "status" });
+{
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    view = await c.tool("desktop_session", { op: "status" });
+    if (view.me?.session === sidBefore && (view.locks || []).some((l) => /fixture/i.test(l.name))) break;
+    await sleep(250);
+  }
+}
 check(
   "the session keeps its identity across a server restart",
   !!sidBefore && view.me?.session === sidBefore,
   `before=${sidBefore} after=${view.me?.session}`
 );
+// 锁没回来时，`locks: []` 本身什么都不说明。产品在 `lockRestore` 里逐条写了它做过
+// 的判断（认回来了 / 进程没了 / pid 被别的应用复用了 / 别的 agent 拿走了 / 根本没有
+// 那个文件），把它连同现场一起打出来——否则这条红只能靠重跑去猜。
+const why = (v) =>
+  `${JSON.stringify(v.locks)} · lockRestore=${JSON.stringify(v.lockRestore ?? null)}`;
 check(
   "the lock is still there after a server restart",
   (view.locks || []).some((l) => /fixture/i.test(l.name)),
-  JSON.stringify(view.locks)
+  why(view)
 );
 check(
   "the user's takeover is still in force after a server restart",
   (view.locks || []).find((l) => /fixture/i.test(l.name))?.mode === "user",
-  JSON.stringify(view.locks)
+  why(view)
 );
 const blockedAfter = await c.toolErr("desktop_input", { pid: fixture.pid, text: "LANDED" });
 check(

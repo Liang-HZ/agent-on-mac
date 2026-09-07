@@ -143,6 +143,11 @@ function pressMenu(row, item) {
 }
 const frontToBack = () =>
   execSync(`"${ZORDER}"`).toString().trim().split("\n").filter(Boolean);
+/// **这一个** helper 的覆盖层窗口。这台机器上常常同时有别的 agent 会话，它们的 helper
+/// 也叫 `axd`，托管中也会在屏幕上留下遮罩和角标——按名字判断会把别人的窗口算成我们的。
+/// 实测撞到过：全量里「杀掉 helper 之后覆盖层全消」红在另一个会话的角标上
+/// （`axd 1706,37,132,34`），而我们自己的窗口一个都不剩。zorder 的行尾就是 pid。
+const ourAxd = (l) => /^axd /.test(l) && l.endsWith(` ${HELPER_PID}`);
 
 reapOrphans(["aom-fixture"]);
 
@@ -236,11 +241,21 @@ async function fixtureIsFront() {
 /// front - which shows up as a phantom failure of the control case.
 /// When the gate closed (FG_GATE=null), this never activates: the person is at
 /// the keyboard, and every dependent assertion is skipped instead.
-async function waitFront(ms = 3000) {
+async function waitFront(ms = 12000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
     if (await fixtureIsFront()) return true;
     if (USER_APP === null) return false; // gate closed - do not fight them
+    // 两条路轮着来。`desktop_app activate` 是 agent 那条，它在**用户接管期间必然被拒**
+    // （activate ∈ MUTATING_COMMANDS），而这一套的后半段正好都在接管里；而且它不会把
+    // 窗口带到当前显示的那个 Space 上——用户停在一个全屏应用里时，这两件事一起让
+    // 「fixture 到前台」永远不成立，于是依赖它的那几条静默跳过（实测：全量里
+    // `helper-death assertions — fixture never became frontmost`）。
+    // SIGUSR1 是**应用自己**上前台那条（模拟"人点了这个应用"），它不经任何闸门，
+    // 而且 fixture 在那条路上会给窗口加 .moveToActiveSpace。
+    try { fixture.kill("SIGUSR1"); } catch {}
+    await sleep(250);
+    if (await fixtureIsFront()) return true;
     await c.tool("desktop_app", { op: "activate", ...(APP) });
     await sleep(300);
   }
@@ -309,9 +324,9 @@ check("lock_status: mode agent", entry?.mode === "agent");
 // doing whenever the agent drives something in the background, which is the
 // difference between marking a window and hijacking the screen.
 const stack = frontToBack();
-const scrimIdx = stack.findIndex((l) => l.startsWith("axd ") && !l.includes(",132,34"));
+const scrimIdx = stack.findIndex((l) => ourAxd(l) && !l.includes(",132,34"));
 const targetIdx = stack.findIndex((l) => l.startsWith("aom-fixture "));
-const chipIdx = stack.findIndex((l) => l.startsWith("axd ") && l.includes(",132,34"));
+const chipIdx = stack.findIndex((l) => ourAxd(l) && l.includes(",132,34"));
 check(
   "chip is above the scrim, which is directly above the covered window",
   chipIdx >= 0 && scrimIdx > chipIdx && targetIdx === scrimIdx + 1,
@@ -945,7 +960,7 @@ if (ta) {
     // exists to avoid.
     const s2 = frontToBack();
     const teIdx = s2.findIndex((l) => l.startsWith("TextEdit "));
-    const anyOverlayAbove = s2.slice(0, teIdx).some((l) => l.startsWith("axd "));
+    const anyOverlayAbove = s2.slice(0, teIdx).some(ourAxd);
     check(
       "a background lock's overlay stays behind the app the user is using",
       teIdx >= 0 && !anyOverlayAbove,
@@ -1166,8 +1181,8 @@ if (await waitFront()) {
     await sleep(1500);
     check(
       "killing the helper takes every overlay window with it",
-      !frontToBack().some((l) => l.startsWith("axd ")),
-      frontToBack().slice(0, 3).join(" | ")
+      !frontToBack().some(ourAxd),
+      `helper ${HELPER_PID} :: ` + frontToBack().slice(0, 4).join(" | ")
     );
     // the helper respawns on the next call; the user's keyboard must work again
     const fld = (await c.tool("desktop_query", { filter: { text: "Fixture Field" }, ...APP }))
@@ -1187,7 +1202,14 @@ if (await waitFront()) {
     skip("helper-death assertions — could not find the helper process");
   }
 } else {
-  skip("helper-death assertions — fixture never became frontmost");
+  // 跳过不是绿：这一段验的是「helper 一死，遮罩和键盘拦截一起消失」，是这个产品的
+  // 安全底线之一。前台是可以自己建起来的（见 waitFront 里的 SIGUSR1 那条），所以
+  // 建不起来就红，并说出那一刻在前台的是谁。
+  check(
+    "precondition: fixture 到得了前台（helper 之死那一段要它在前台才有意义）",
+    false,
+    `此刻前台=${frontmostName()} · USER_APP=${JSON.stringify(USER_APP)}`
+  );
 }
 
 // ------------------------------------- the lock dies with the app it was on

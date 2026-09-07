@@ -151,14 +151,37 @@ if (!(await waitMachineIdle())) {
 
 // ─────────────────────────────────── 1. 还回落地：扣住的键全部重放
 {
-  const r = await round(150);
+  // **这一轮是有竞态的，所以要重试，不能跳过。**
+  //
+  // 还回窗口是测试缝撑开的（`test_guard_delay`），而「探到翻转」和「键真的投出去」之间
+  // 还隔着一次 `aom-hidkey` 的进程启动——机器忙的时候这段就吃掉了整个窗口，键落在还回
+  // 之后，一个都扣不到。实测（全量）：`投出去了，但投完回读前台已经变了：
+  // RETARGET frontmost=Finder expected=aom-fixture`，于是两条断言红在一个与被测代码
+  // 无关的地方。
+  //
+  // 窗口从 150ms 放到 350ms：仍然**远小于**扣住上限 500ms（超过上限的键该被丢弃而不是
+  // 重放，那是另一条断言的事），所以验的还是同一条路径，只是不再和进程启动赛跑。
+  // 再加最多四轮重试；四轮都没扣到就**红**，并把每一轮的现场原样打出来。
+  let r = null;
+  const tries = [];
+  for (let i = 0; i < 4; i++) {
+    r = await round(350);
+    tries.push({ noFlip: r.noFlip ?? false, posted: r.posted ?? false, held: r.delta?.heldKey ?? 0 });
+    if (!r.noFlip && r.posted && (r.delta?.heldKey || 0) >= 1) break;
+    await sleep(400);
+  }
   if (r.noFlip || !r.posted) {
-    skipHid(`扣住—重放 — 前置条件没成立（${r.noFlip ? "fixture 没上前台" : "用户路径注入被拒"}）`);
+    check(
+      "precondition: fixture 上得了前台，且用户路径的注入投得出去（四轮）",
+      false,
+      JSON.stringify(tries)
+    );
   } else {
     const s = r.status;
     // 一个 Shift 是两个 flagsChanged；第二个可能落在还回落地之后（那时它该原样放行，
     // 不是扣住）。所以断言的是「至少扣到一个、扣到的全部重放」，不是恰好两个。
-    check("还回窗口里用户的键被 tap 扣住（一个 Shift = 两个 flagsChanged，至少扣到一个）", (r.delta.heldKey || 0) >= 1, JSON.stringify(r.delta));
+    check("还回窗口里用户的键被 tap 扣住（一个 Shift = 两个 flagsChanged，至少扣到一个）",
+      (r.delta.heldKey || 0) >= 1, `${JSON.stringify(r.delta)} · 四轮=${JSON.stringify(tries)}`);
     check("status 记下了 heldKeys（与 tap 侧一致）", s.heldKeys === r.delta.heldKey, JSON.stringify(s));
     check("落地后全部重放：replayedKeys == heldKeys，droppedKeys=0",
       s.replayedKeys === s.heldKeys && (s.droppedKeys || 0) === 0,

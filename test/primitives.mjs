@@ -9,7 +9,7 @@
 import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, sleep, check, failures, skips, ROOT } from "./lib/client.mjs";
+import { startClient, sleep, check, failures, skips, ROOT, frontFromList } from "./lib/client.mjs";
 import { reapOrphans } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
@@ -46,7 +46,7 @@ if (!health.axTrusted) {
   c.kill();
   process.exit(0);
 }
-const frontBefore = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+const frontBefore = frontFromList(await c.tool("desktop_app", { op: "list" }))?.name;
 const status = async () => {
   const q = await c.tool("desktop_query", { ...APP, filter: { actionable: false, text: "status:" } });
   const hit = (q.texts || []).find((t) => t.startsWith("status:"));
@@ -72,7 +72,7 @@ const sel = await c.tool("desktop_do", { ref: gamma.ref, select: true });
 await sleep(300);
 check("do{select} reports the AX channel", sel.method === "ax", JSON.stringify(sel));
 check("do{select} selected the row", (await status()) === "status: table:row2", await status());
-const frontAfter = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+const frontAfter = frontFromList(await c.tool("desktop_app", { op: "list" }))?.name;
 check("do never takes the foreground", frontAfter === frontBefore, `${frontBefore} -> ${frontAfter}`);
 
 // ── refs bind durably ────────────────────────────────────────────────────────
@@ -204,7 +204,7 @@ check(
   badTemplate.slice(0, 160)
 );
 
-const frontEnd = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+const frontEnd = frontFromList(await c.tool("desktop_app", { op: "list" }))?.name;
 check("the user's frontmost app is untouched by the whole suite", frontEnd === frontBefore,
   `${frontBefore} -> ${frontEnd}`);
 

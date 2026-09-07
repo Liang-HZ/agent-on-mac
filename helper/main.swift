@@ -197,7 +197,9 @@ struct AXBatch {
   func raw(_ n: String) -> CFTypeRef? { vals[n] }
   func string(_ n: String) -> String? { vals[n].flatMap(axStringValue) }
   func bool(_ n: String) -> Bool? { (vals[n] as? NSNumber)?.boolValue }
-  func elements(_ n: String) -> [AXUIElement] { (vals[n] as? [AXUIElement]) ?? [] }
+  /// 字典包装的元素也算元素——见 `axUnwrapElements`（AXSections 就是这个形状，
+  /// 而它是 CEF/Chromium 内容子树在读树里唯一走得通的那条边）。
+  func elements(_ n: String) -> [AXUIElement] { axUnwrapElements(vals[n]) }
   /// 与 `axPoint` 同一条规则，`axCoordUsable` 那一关也在。**这一关原来漏在批读这条路上**：
   /// Weather 那次打崩 helper 的根因是 `AXPosition` 答 `(+inf, -inf)` 之后 `Int(f.minX)`
   /// 触发 Swift 运行时陷阱（docs/STACKS.md catalyst 一行），修法写的是「AX 几何只有
@@ -249,9 +251,45 @@ func axBool(_ el: AXUIElement, _ name: String) -> Bool? {
   return (v as? NSNumber)?.boolValue
 }
 
+/// 侧门子列表：应用把内容挂在这两个属性下、而 AXChildren 答空的那一类。
+/// `AXSections` 的值是字典数组（元素在 SectionObject 下），`AXContents` 是元素数组。
+/// 单独成一组，是因为 query 只在「大容器答没有孩子」时才多付这一次批读——
+/// 见 queryWalk 里那一处。RW_CHILD_ATTRS 把它并进去，读树那条路上是白拿的。
+let SECTION_CHILD_ATTRS: [String] = ["AXSections", kAXContentsAttribute as String]
+
+/// 一个「子列表」属性值里真正的元素，字典包装拆开。
+///
+/// 子列表属性不都是元素数组。`AXSections` 回来的是**字典数组**——每条形如
+/// `{SectionDescription = Content; SectionObject = <AXUIElement>; SectionUniqueID = AXContent;}`，
+/// 元素藏在字典里。`as? [AXUIElement]` 对这种数组整体失败，于是这条边在读树里等于不存在。
+/// 实测（2026-09-06，企业微信 pid 612，bundle com.tencent.WeWorkMac，全局搜索面板是内嵌
+/// CEF 窗口）：那扇 AXWindow 的 AXChildren 只有一个铺满内容区的 AXGroup 加三个红绿灯按钮，
+/// AXContents 与 AXVisibleChildren 都答 null，可 AXSections 有 4 条，而应用的
+/// AXFocusedUIElement（搜索输入框，AXTextArea）沿 AXParent 上溯两级就是这扇窗——
+/// 内容子树一直在，只是**只有从 section 对象那条边才走得进去**，向下的孩子走查永远看不见。
+///
+/// 不写死 "SectionObject" 这个键名：拆的是「字典里的元素值」这一类形状，而不是
+/// AXSections 这一个属性。键按名字排序后取，同一棵树两次读出来的顺序才是同一个。
+func axUnwrapElements(_ v: CFTypeRef?) -> [AXUIElement] {
+  guard let v = v, let items = v as? [AnyObject] else { return [] }
+  var out: [AXUIElement] = []
+  var seen = Set<ElementKey>()
+  func take(_ o: AnyObject) {
+    if CFGetTypeID(o as CFTypeRef) == AXUIElementGetTypeID() {
+      let el = unsafeBitCast(o, to: AXUIElement.self)
+      if seen.insert(ElementKey(el: el)).inserted { out.append(el) }
+    } else if let d = o as? [AnyHashable: AnyObject] {
+      for k in d.keys.sorted(by: { "\($0)" < "\($1)" }) {
+        if let inner = d[k] { take(inner) }
+      }
+    }
+  }
+  for o in items { take(o) }
+  return out
+}
+
 func axChildren(_ el: AXUIElement) -> [AXUIElement] {
-  guard let v = axAttr(el, kAXChildrenAttribute as String) else { return [] }
-  return (v as? [AXUIElement]) ?? []
+  return axUnwrapElements(axAttr(el, kAXChildrenAttribute as String))
 }
 
 /// A coordinate this helper can do arithmetic on and hand out as an `Int`.
@@ -1057,8 +1095,29 @@ func runningApps() -> [NSRunningApplication] {
 
 /// Same story as runningApps(): frontmost is part of the same cache, and every
 /// interference check depends on it being current.
+///
+/// 而这份缓存**会答 nil**——切换的那一瞬、启动早期、进程表抖动的时候都会。答 nil 的
+/// 后果不是「没有前台」（屏幕上总有一个应用在前台），是这个工具**回答不了**「前台是谁」。
+/// 而缺失和「前台是别人」在调用方那里长得一模一样：`apps.find(a => a.frontmost)?.name`
+/// 读到 `undefined`。实测（2026-09-07 全量）：同一个形状在三处出现——`bgpointer` 的
+/// 「用户的前台应用没被动过 — WeChat -> undefined」、`destructive` 的「人在 33 秒里换了
+/// 应用（WeChat -> undefined）」、`e2e-controls` 注释里记的「Claude -> undefined」——
+/// 每一次都被写成了「前台变了」或者「人动手了」，而真相是那一读没答上来。
+///
+/// 所以缓存答不上来时问**窗口服务器**（`SLPSGetFrontProcess`，也就是决定这一发事件
+/// 派给谁的那一方，和 `FrontGuard` 用的是同一个口径），再按 pid 取回应用对象。
+/// 两条都答不上来才是真的不知道。
 func frontmostApp() -> NSRunningApplication? {
-  onMain { NSWorkspace.shared.frontmostApplication }
+  if let a = onMain({ NSWorkspace.shared.frontmostApplication }) { return a }
+  guard let pid = frontPidFromWindowServer(), pid > 0 else { return nil }
+  return NSRunningApplication(processIdentifier: pid)
+}
+
+/// 窗口服务器认的前台 pid（拿不到时 nil）。`frontmostApp` 与 `cmdAppList` 共用。
+func frontPidFromWindowServer() -> pid_t? {
+  guard let sky = SkyLightFront.shared else { return nil }
+  let pid = sky.frontPid()
+  return pid > 0 ? pid : nil
 }
 
 func appInfo(_ app: NSRunningApplication) -> [String: Any] {
@@ -1571,10 +1630,19 @@ func cmdHealth(_ params: [String: Any]) -> [String: Any] {
 }
 
 func cmdApps(_ params: [String: Any]) -> [String: Any] {
+  // 「谁在前台」问一次，两处共用。`NSRunningApplication.isActive` 来自那份通知驱动的
+  // 缓存，会整份答不上来（见 frontmostApp 上的实测），而 `apps[].frontmost` 一旦跟着它
+  // 全体为假，调用方的 `find(a => a.frontmost)` 就读到 undefined——那不是"没人在前台"，
+  // 是这一栏没答上来。两处必须是同一个口径。
+  let front = frontmostApp()
+  let frontPid = front?.processIdentifier
   let apps = runningApps()
     .filter { $0.activationPolicy == .regular }
     .map { a -> [String: Any] in
       var d = appInfo(a)
+      if let fp = frontPid {
+        if a.processIdentifier == fp { d["frontmost"] = true } else { d.removeValue(forKey: "frontmost") }
+      }
       // 栈与通道（helper/stack.swift）：只看 bundle 和二进制，不读 AX、不弹面板。
       if let s = stackSummary(a) {
         d["stack"] = s.stack
@@ -1592,7 +1660,7 @@ func cmdApps(_ params: [String: Any]) -> [String: Any] {
   // 而这一栏存在的全部意义正是「点击落到别人窗口上了吗」。
   // 实测现场：`test/trace.mjs` 的「trace: records who was in front」红过一次
   //（`typed.frontmost` 为 undefined），紧接着重跑两次都绿，差别只在那一刻前台是谁。
-  if let f = frontmostApp() {
+  if let f = front {
     var fd = appInfo(f)
     fd["frontmost"] = true
     fd["activationPolicy"] =
@@ -2101,11 +2169,27 @@ func unlistedWindowRoots(pid: pid_t, covered: [CGRect], limit: Int = 3)
       abs($0.minX - f.minX) < 4 && abs($0.minY - f.minY) < 4 && abs($0.width - f.width) < 4
         && abs($0.height - f.height) < 4
     }) { continue }
+    // 两条命中测试，按可靠性排：
+    //   · system-wide 的那条答的是「这一点上最前面的窗口里是什么」，所以**别的应用的
+    //     窗口盖在上面时它答的是那扇窗**。实测（2026-09-07）：`aom-blindwindows` 的窗口
+    //     被用户自己的窗口盖住时，命中回的是那个应用的元素，pid 对不上，于是这扇窗
+    //     被跳过，整条查询报成 `no_windows`——而这个函数存在的意义正是把它读出来。
+    //   · 按 pid 的那条问的是**这个应用自己**，遮挡与它无关。这里要找的正是「这个应用
+    //     藏起来、但窗口服务器看得见」的窗口，所以按 pid 问才是对的问题；system-wide
+    //     那条留在前面，因为它顺带排除了「窗口其实在别的 Space 上」这类情形。
+    let axAppHit = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(axAppHit, 1.0)
     var hit: AXUIElement?
-    guard
-      AXUIElementCopyElementAtPosition(sys, Float(f.midX), Float(f.midY), &hit) == .success,
-      let h = hit, elementPid(h) == pid
-    else { continue }
+    if !(AXUIElementCopyElementAtPosition(sys, Float(f.midX), Float(f.midY), &hit) == .success
+      && hit != nil && elementPid(hit!) == pid)
+    {
+      hit = nil
+      guard
+        AXUIElementCopyElementAtPosition(axAppHit, Float(f.midX), Float(f.midY), &hit) == .success,
+        let h2 = hit, elementPid(h2) == pid
+      else { continue }
+    }
+    guard let h = hit else { continue }
     // Climb to the window the hit belongs to, and require it to BE this window:
     // a hit that walked out into some other window of the app would otherwise
     // graft that window's tree in twice.
@@ -2461,6 +2545,15 @@ struct QueryState {
   var emitted = 0  // budget counts what the caller RECEIVES, not slots we reserved
   var visited = 0
   var truncated = false
+  /// 走查彻底停下了（两个预算都满，或者走过的节点数到了硬上限）。和 `truncated`
+  /// 分开：节点预算满只让 `truncated` 立起来，走查还要继续替 `max_texts` 收文本。
+  var stopped = false
+  /// 这次走查见过的文本节点数。`max_texts` 的停止条件按它算。
+  var textsSeen = 0
+  /// 走到了、但被「只要能操作的」这面镜头滤掉的节点数，以及它们的角色分布。
+  /// 报出来是为了让 `complete:true` 不再被读成「这就是全部」。
+  var filtered = 0
+  var filteredRoles: [String: Int] = [:]
   var webAreasSkipped = 0
   var looseDropped = 0
   var containers: [String: [String: Any]] = [:]  // ref -> {role, name, count}
@@ -2568,11 +2661,26 @@ func queryWalk(
   _ el: AXUIElement, pid: pid_t, depth: Int, container: String?, opts: QueryOpts,
   state: inout QueryState, clipFrame: CGRect? = nil
 ) -> [String] {
-  if state.truncated { return [] }
+  if state.stopped { return [] }
   state.visited += 1
-  if state.emitted >= opts.maxNodes || state.visited > max(20000, opts.maxNodes * 40) {
+  // 走查的两个预算是**分开**的，因为它们答的是两个问题：`max` 是「给我几个能操作的
+  // 节点」，`max_texts` 是「顺带把没人认领的文字给我」。原来它们是一个：节点预算一满
+  // 就 `truncated = true` 并且**整条走查立刻返回空**，于是那之后的散文本一个也收不到——
+  // 而散文本恰恰是从下往上冒的，越靠后越多。实测（本机 aom-fixture，2026-09-07）：
+  // `{max:3, max_texts:400}` 回 3 节点 **1** 条文本，同一时刻 `{max:400}` 回 71 节点
+  // **3** 条；剪映（Qt）上同一对是 0 条对 30+ 条——一个小 max 把整扇窗的文字吞掉了。
+  // 现在节点预算满了只停止**发节点**，走查继续收文本，直到文本预算也满。
+  if state.visited > max(20000, opts.maxNodes * 40) {
     state.truncated = true
+    state.stopped = true
     return []
+  }
+  if state.emitted >= opts.maxNodes {
+    state.truncated = true
+    if state.textsSeen >= opts.maxLooseTexts {
+      state.stopped = true
+      return []
+    }
   }
   if depth > opts.maxDepth { return [] }
   // 先批第一档：role、子树、正文（见 AXBatch.fetch 上为什么分两档）。
@@ -2588,6 +2696,10 @@ func queryWalk(
     if let v = b.string(kAXValueAttribute as String) ?? b.string(kAXTitleAttribute as String),
       !v.trimmingCharacters(in: .whitespaces).isEmpty
     {
+      // 数在这里，不在返回处：文本预算是走查的**停止条件**之一（见上面那一段），
+      // 所以它要在文本产生的那一刻就长。冒上去的路上被某个节点认领掉也照数——
+      // 认领掉的那些同样是这次走查付过的代价。
+      state.textsSeen += 1
       return [v]
     }
     return []
@@ -2620,6 +2732,21 @@ func queryWalk(
   }
 
   var children = b.elements(kAXChildrenAttribute as String)
+  // 大块头容器答「没有孩子」时，先走一遍 section 那条边——比接缝探测便宜得多，
+  // 也在它前面。代价只有一次批读，而且**只在这一处付**：有孩子的节点根本进不来
+  // （query 的走查里绝大多数节点都有孩子或者根本不够大），所以正常路径零新增往返。
+  // 为什么不干脆把 SECTION_CHILD_ATTRS 并进 NODE_BATCH_TIER1：那是每个节点都要付的，
+  // 而 Java 桥（WebStorm）的批读成本随属性个数线性涨（见 AXBatch.fetch 上的实测）。
+  if children.isEmpty, SEAM_PROBE_ROLES.contains(role),
+    !(role == "AXWebArea" && opts.skipWebAreas),
+    let sf0 = { b.fetch(el, NODE_BATCH_TIER2); return b.frame }(), sf0.width >= 80,
+    sf0.height >= 80
+  {
+    b.fetch(el, SECTION_CHILD_ATTRS)
+    for name in SECTION_CHILD_ATTRS { children += b.elements(name) }
+    var seen = Set<ElementKey>()
+    children = children.filter { seen.insert(ElementKey(el: $0)).inserted }
+  }
   // A sizeable container that answers "no children" is the cross-process seam
   // shape (see MARK: cross-process seams). Probe it — every time, uncached: the
   // probe's availability flips on the same app within minutes, so a remembered
@@ -2652,6 +2779,16 @@ func queryWalk(
 
   let cap = capability(el, role: role, batch: b)
   let isNode = cap.isActionable || !opts.actionableOnly
+  // 被「只要能操作的」这面镜头滤掉的节点要**数出来**。它们不是不存在，是这次没要；
+  // 而 `complete:true` 单独读起来正好是"这就是全部"。实测（剪映 11.3.0，Qt，首页窗口，
+  // 2026-09-07）：同一扇窗 `desktop_query` 回 10 个节点 `complete:true`，
+  // `desktop_read_window` 同一时刻回 28 个——差的 18 个是 15 个 AXStaticText 加 3 个
+  // AXGroup，Qt 把草稿卡片整条发成没有动作的 AXStaticText，于是它们只作为散文本出现、
+  // 没有 ref、点不了，而结果里没有一个字提过这件事。
+  if !isNode {
+    state.filtered += 1
+    state.filteredRoles[role, default: 0] += 1
+  }
   // A window, a scroll area or a table is structure: it is addressable (a window
   // can be raised) but it is not the LABEL of everything inside it. Without this
   // the outermost node swallows the whole window's text and every row's caption
@@ -2698,7 +2835,9 @@ func queryWalk(
     if state.emitted >= opts.maxNodes {
       state.truncated = true
       state.nodes[slot] = [:]
-      return claimsText ? [] : childText
+      // 预算满而没发出去的节点，它认领的文字要还给上面当散文本——不然这段字既不在
+      // `nodes` 里也不在 `texts` 里，两头都看不见（同一个「max 把文字吞掉」的形状）。
+      return childText
     }
     let owner = container  // the container this node sits IN, not one it opens
     if let c = owner, (state.perContainer[c] ?? 0) >= opts.maxPerContainer {
@@ -3273,8 +3412,39 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       // When the walk stopped early, every count here is a LOWER BOUND — saying so
       // is the difference between "that is all there is" and "that is all I looked at".
       "complete": !state.truncated,
+      // 走到了、但被镜头滤掉的。`complete` 说的是「走查走完了」，不是「窗口里就这些」；
+      // 这个数是两者之间的全部差额。
+      "filteredOut": state.filtered,
+      // 走查见过的纯文本节点。有了它，`visited` 就有了完整的去向：
+      // visited = emitted + filteredOut + textNodes（+ 被容器配额挤掉的那些，见 `elided`）。
+      // 少了任何一项，「窗口里到底有多少东西」这个问题就只能靠猜。
+      "textNodes": state.textsSeen,
     ],
   ]
+  // 这段话只在**镜头真的改变了画面**时才付：滤掉的比留下的还多（且至少 3 个）。
+  // 不加这一刀的话每一次普通查询都要拖着一段七百字的说明——实测 `diff` 那条
+  // 「没变化时应该很便宜」的断言当场红了（5847 → 1593 字符）。数字（`stats.filteredOut`
+  // 与 `stats.textNodes`）永远都在，贵的只有这段散文。
+  if state.filtered >= max(3, nodes.count), opts.actionableOnly, opts.roleFilter == nil,
+    opts.textFilter == nil
+  {
+    let roles = state.filteredRoles.sorted { $0.value > $1.value }.prefix(6)
+      .map { "\($0.key) x\($0.value)" }.joined(separator: ", ")
+    out["filtered"] = [
+      "count": state.filtered,
+      "roles": state.filteredRoles,
+      "why": "these elements were reached and then left out because they advertise no action, "
+        + "no selection and no editable value — desktop_query answers \"what can I act on\". "
+        + "They are NOT absent from the window, and `complete:true` above means the walk "
+        + "finished, not that this is everything: \(roles). Their text, when they have any, is "
+        + "in `texts` (without a ref). To see them as structure use desktop_read_window; to get "
+        + "refs for them anyway use filter:{actionable:false}. A toolkit that draws its own "
+        + "controls publishes them this way — measured on 剪映 11.3.0 (Qt): every draft card on "
+        + "the home page arrives as a bare AXStaticText, so the actionable lens leaves the "
+        + "window looking empty. For those, a coordinate click (desktop_pointer) on the frame "
+        + "read from desktop_read_window is the route that works.",
+    ]
+  }
   if let h = noWindowHint { out["hint"] = h }
   if !texts.isEmpty { out["texts"] = texts }
   if let t = windowTitle { out["window"] = t }
@@ -3371,6 +3541,9 @@ func cmdQueryOnce(_ params: [String: Any]) throws -> [String: Any] {
       return out
     }
     out.removeValue(forKey: "nodes")
+    // diff 答的是"变了什么"，那段"镜头滤掉了什么"是关于整幅画面的，不该跟着每一次
+    // 增量一起发。
+    out.removeValue(forKey: "filtered")
     let added = nodes.filter { !prev.contains(signature($0)) }
     let removed = prev.subtracting(sigs)
     out["diff"] = [
@@ -3488,6 +3661,235 @@ func refFromSelector(_ params: [String: Any], sel: String, requireOne: Bool) thr
   return refs.register(el, pid: pid)
 }
 
+/// 一发动作到底有没有发生——**回读，不听返回值**。
+///
+/// `AXUIElementPerformAction` 的返回值在有的工具包上不带任何信息。实测 A/B
+/// （2026-09-07，本机）：
+///
+/// | 应用 | `AXPress` | 一个根本不存在的动作 `AXNoSuchActionAtAll` |
+/// |---|---|---|
+/// | AppKit（`bin/aom-fixture` 的 Plain Button） | success，按钮真的响应 | **AXError -25205**（actionUnsupported） |
+/// | Qt（剪映 11.3.0，pid 49283，`automationrecycleBinBtn`） | success，**什么也没发生** | **success** |
+///
+/// 也就是说 Qt 的 macOS 无障碍桥对**任意**动作名都答成功。于是 `ok:true` 是一句
+/// 空话，而调用方会拿它当"点到了"继续往下走——这是这个通道上最贵的一种错。
+///
+/// 所以动作之后取一份可观测签名比一比。签名要便宜，也要**独立于那座桥**：
+///   · 元素自己的状态（一次批读：值 / 标题 / 选中 / 焦点 / 可用 / 位置 / 大小 / 子节点数）；
+///   · 这个 pid 此刻的窗口（`CGWindowListCopyWindowInfo`，一次系统调用，完全不经 AX）
+///     ——对话框、菜单、弹层开出来都在这里现形；
+///   · 应用的焦点元素是谁。
+/// 三样都没动，就报 `effect:"none"`，并说清比过什么、下一步走哪。
+enum ActionEffect {
+  static let elementAttrs: [String] = [
+    kAXValueAttribute as String, kAXTitleAttribute as String, kAXDescriptionAttribute as String,
+    kAXSelectedAttribute as String, kAXFocusedAttribute as String, kAXEnabledAttribute as String,
+    kAXPositionAttribute as String, kAXSizeAttribute as String, kAXChildrenAttribute as String,
+  ]
+
+  /// 这个 pid 此刻的窗口，按窗口号 + 层级 + 位置 + 标题。不走 AX。
+  static func windowSignature(_ pid: pid_t) -> String {
+    guard
+      let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]]
+    else { return "?" }
+    var parts: [String] = []
+    for w in infos {
+      guard (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init) == pid else { continue }
+      let id = (w[kCGWindowNumber as String] as? Int) ?? -1
+      let layer = (w[kCGWindowLayer as String] as? Int) ?? -1
+      let title = (w[kCGWindowName as String] as? String) ?? ""
+      var box = ""
+      if let bd = w[kCGWindowBounds as String] as? [String: Any],
+        let r = CGRect(dictionaryRepresentation: bd as CFDictionary)
+      {
+        box = "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height))"
+      }
+      parts.append("\(id)/\(layer)/\(box)/\(title)")
+    }
+    // **不排序**：窗口服务器给的就是从前到后的顺序，而这个顺序本身是信息——
+    // `AXRaise` 这类动作除了 z 序什么也不改，排一遍就把它唯一的痕迹抹掉了。
+    // 只看这一个 pid 的窗口，所以别的应用的起落不会混进来。
+    return parts.joined(separator: "|")
+  }
+
+  /// 这扇窗此刻长什么样，压成一行。深度优先、**有上限**（节点数与墙钟各一道），
+  /// 每个节点一次批读拿角色 / 标题 / 值 / 孩子。
+  ///
+  /// 为什么非要它不可：一发按下最常见的效果不在被按的那个元素上，而在**窗口里别处**——
+  /// 状态栏的一行字、列表里多出来的一项、旁边亮起来的一个勾。实测（`bin/aom-fixture`，
+  /// 2026-09-07）：按 Plain Button 之后按钮自己、窗口清单、焦点三样一动不动，变的是
+  /// 另一个 AXStaticText（`status: ready` → `status: clicked:plain`）。没有这一份签名，
+  /// 那一发会被报成 `effect:"none"`——**把做成了的事说成没做**，比不报还坏。
+  ///
+  /// 两道上限都必要：节点数管住宽的窗，墙钟管住慢的桥（Java / Electron 的一次 AX 往返
+  /// 可以到十几毫秒）。两次取样都把实际覆盖到的节点数带出来，覆盖不一致时**不判定
+  /// "变了"**——那是我们自己看的深浅不同，不是应用变了。
+  static func windowTreeSignature(_ el: AXUIElement) -> (sig: String, nodes: Int, capped: Bool) {
+    // 找这扇窗：`AXWindow` 是标准答案，但**不是每座桥都答**——实测（剪映 11.3.0，Qt，
+    // 2026-09-07）它对 `AXWindow` 和 `AXTopLevelUIElement` 都答 null，于是子树这一半
+    // 整个消失，而话里还写着"比过 0 个节点"。所以退回沿 AXParent 往上找。
+    var rootOpt = axAttr(el, kAXWindowAttribute as String).map { $0 as! AXUIElement }
+      ?? axAttr(el, kAXTopLevelUIElementAttribute as String).map { $0 as! AXUIElement }
+    if rootOpt == nil {
+      var cursor: AXUIElement? = el
+      for _ in 0..<20 {
+        guard let cu = cursor else { break }
+        if axString(cu, kAXRoleAttribute as String) == (kAXWindowRole as String) {
+          rootOpt = cu
+          break
+        }
+        cursor = axAttr(cu, kAXParentAttribute as String).map { $0 as! AXUIElement }
+      }
+    }
+    guard let root = rootOpt else { return ("", 0, false) }
+    let deadline = Date().addingTimeInterval(0.06)
+    let cap = 160
+    var parts: [String] = []
+    var visited = 0
+    var seen = Set<ElementKey>()
+    var capped = false
+    var stack: [(AXUIElement, Int)] = [(root, 0)]
+    while let (cur, depth) = stack.popLast() {
+      if visited >= cap || Date() > deadline {
+        capped = true
+        break
+      }
+      guard seen.insert(ElementKey(el: cur)).inserted, depth <= 8 else { continue }
+      visited += 1
+      let b = AXBatch(
+        cur,
+        [
+          kAXRoleAttribute as String, kAXTitleAttribute as String, kAXValueAttribute as String,
+          kAXChildrenAttribute as String,
+        ])
+      let role = b.string(kAXRoleAttribute as String) ?? "?"
+      let title = b.string(kAXTitleAttribute as String) ?? ""
+      let value = describeForDiff(b.raw(kAXValueAttribute as String))
+      // **只记带字的节点，而且不记深度。** 两条都是为了不把 AppKit 自己的抖动当成效果：
+      // 树里会凭空多出没有任何文字的装饰节点（实测 `bin/aom-inert`：标题栏缩放按钮
+      // 下面那个空 AXGroup 会在某一次读之后出现），而它一出现，按位置比的行就整体错位，
+      // 于是每一发动作都被报成"有效果"——和这段代码要修的毛病正好凑成一对。
+      // 一次人看得见的变化，总会落在某个带字的节点、或者元素自己的状态、或者窗口清单上。
+      if !title.isEmpty || (value != "nil" && !value.isEmpty) {
+        parts.append("\(role):\(title):\(value)")
+      }
+      let kids = b.elements(kAXChildrenAttribute as String)
+      for k in kids.reversed() { stack.append((k, depth + 1)) }
+    }
+    return (parts.joined(separator: "\n"), visited, capped)
+  }
+
+  /// 一次取样：便宜的那部分（元素自己 + 窗口清单 + 焦点）和窗口子树分开存，
+  /// 因为它们的可比性不一样——见 `differs`。
+  struct Snapshot {
+    let elem: String
+    let windows: String
+    let focus: String
+    let tree: String
+    let nodes: Int
+    let capped: Bool
+  }
+
+  static func signature(el: AXUIElement, axApp: AXUIElement, pid: pid_t) -> Snapshot {
+    let b = AXBatch(el, elementAttrs)
+    var parts: [String] = []
+    for name in elementAttrs {
+      if name == (kAXChildrenAttribute as String) {
+        parts.append("children=\(b.elements(name).count)")
+      } else {
+        parts.append("\(name)=\(describeForDiff(b.raw(name)))")
+      }
+    }
+    var focus = "nil"
+    if let f = axAttr(axApp, kAXFocusedUIElementAttribute as String) {
+      let fe = f as! AXUIElement
+      focus = "\(axString(fe, kAXRoleAttribute as String) ?? "?")/\(nodeName(fe) ?? "")"
+    }
+    let t = windowTreeSignature(el)
+    return Snapshot(
+      elem: parts.joined(separator: ";"), windows: windowSignature(pid), focus: focus,
+      tree: t.sig, nodes: t.nodes, capped: t.capped)
+  }
+
+  /// 变的是哪一样。返回 nil = 没变。报出来，是因为「变了」本身还不够——
+  /// 调用方下一步要看哪里，取决于变的是这个元素、是窗口清单、是焦点，还是窗口里别处。
+  static func whatDiffers(_ a: Snapshot, _ b: Snapshot, useTree: Bool = true) -> String? {
+    if a.elem != b.elem { return "this element's own state" }
+    if a.windows != b.windows { return "the app's window list" }
+    if a.focus != b.focus { return "which element has focus" }
+    guard useTree else { return nil }
+    if !a.capped && !b.capped, a.tree != b.tree { return "this window's subtree" }
+    if a.capped || b.capped, a.nodes == b.nodes, a.tree != b.tree { return "this window's subtree" }
+    return nil
+  }
+
+  /// 动作**之前**的基线，取两次。
+  ///
+  /// 为什么非取两次不可：第一次走这棵树会**把树本身变大**——AppKit 的一些子元素是
+  /// 被读出来的那一刻才实例化的。实测（`bin/aom-inert`，2026-09-07）：同一扇窗第一次
+  /// 走查 28 个节点，紧接着第二次 29 个，多出来的是标题栏缩放按钮下面那个 AXGroup。
+  /// 拿第一次当基线，任何动作之后都会看到"多了一个节点"，于是**每一发都报成有效果**——
+  /// 和它要修的那个毛病正好是一对。
+  ///
+  /// 顺带得到一件更有用的东西：两次基线自己就不一样的话，这棵树**在自己动**
+  /// （动画、跑秒、闪烁的光标），拿它判有没有效果就不成立。那种情况下子树这一半退出
+  /// 判决，只留元素 / 窗口清单 / 焦点三样，并且在话里说明白。
+  static func baseline(el: AXUIElement, axApp: AXUIElement, pid: pid_t)
+    -> (snap: Snapshot, treeUsable: Bool, ms: Double)
+  {
+    let began = Date()
+    let first = signature(el: el, axApp: axApp, pid: pid)
+    let second = signature(el: el, axApp: axApp, pid: pid)
+    let stable = first.nodes == second.nodes && first.tree == second.tree
+    return (second, stable, Date().timeIntervalSince(began) * 1000)
+  }
+
+  /// 两次取样算不算"变了"。子树那一半只在**两次看得一样深**时才拿来判——上限截断的
+  /// 位置会随机器忙闲移动，拿深浅不同的两份比会把我们自己的抖动报成应用的变化。
+
+
+  /// 只求一个稳定的字符串，不求好看：这份东西唯一的用途是和另一份比。
+  static func describeForDiff(_ v: CFTypeRef?) -> String {
+    guard let v = v else { return "nil" }
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    if let a = v as? NSAttributedString { return a.string }
+    if CFGetTypeID(v) == AXValueGetTypeID() {
+      let av = unsafeBitCast(v, to: AXValue.self)
+      switch AXValueGetType(av) {
+      case .cgPoint:
+        var p = CGPoint.zero
+        AXValueGetValue(av, .cgPoint, &p)
+        return "\(Int(p.x)),\(Int(p.y))"
+      case .cgSize:
+        var z = CGSize.zero
+        AXValueGetValue(av, .cgSize, &z)
+        return "\(Int(z.width))x\(Int(z.height))"
+      default: return "axvalue"
+      }
+    }
+    return "\(v)"
+  }
+
+  /// 动作之后等着看有没有变。变了就立刻返回——常见路径上这一步只花第一档的时间。
+  /// 三档累计 450ms：界面动起来通常在头一档之内，而一扇要开的对话框慢一点。
+  static func settle(
+    before: Snapshot, treeUsable: Bool, el: AXUIElement, axApp: AXUIElement, pid: pid_t
+  ) -> (what: String?, ms: Double, capped: Bool, nodes: Int) {
+    let began = Date()
+    var after = before
+    var what: String? = nil
+    for step in [50_000, 150_000, 250_000] as [UInt32] {
+      usleep(step)
+      after = signature(el: el, axApp: axApp, pid: pid)
+      what = whatDiffers(before, after, useTree: treeUsable)
+      if what != nil { break }
+    }
+    return (what, Date().timeIntervalSince(began) * 1000, before.capped || after.capped, after.nodes)
+  }
+}
+
 func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   // 前台守卫的基线必须在动作**之前**取：动作后的写入会拖延取点，翻转可能已经发生
@@ -3552,6 +3954,16 @@ func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
           + "the pointer.")
     }
   }
+  // 动作之前的签名（见 ActionEffect）。只在真的要执行动作时取——写属性那条路
+  // 自己已经有回读（`ax_set_ignored`），不必再付这一次。
+  let axAppForEffect = AXUIElementCreateApplication(pid)
+  // 核对是**观测**，不是操作：应用卡住时它必须自己退出来，不能把 desktop_do 挂住。
+  // 每一次 AX 往返 1 秒封顶，走查本身另有节点数和墙钟两道上限（见 windowTreeSignature）。
+  AXUIElementSetMessagingTimeout(axAppForEffect, 1.0)
+  AXUIElementSetMessagingTimeout(el, 1.0)
+  let verify = (params["verify"] as? Bool) ?? true
+  let baseline: (snap: ActionEffect.Snapshot, treeUsable: Bool, ms: Double)? =
+    (action != nil && verify) ? ActionEffect.baseline(el: el, axApp: axAppForEffect, pid: pid) : nil
   if let action = action {
     let err = AXUIElementPerformAction(el, action as CFString)
     guard err == .success else {
@@ -3607,6 +4019,47 @@ func cmdDo(_ params: [String: Any]) throws -> [String: Any] {
         ? "ax_select" : "ax_focus"
   }
   var out: [String: Any] = ["ok": true, "method": method, "applied": applied]
+  // 动作发出去之后，回读比一比。`ok` 说的是"这一发被接受了"，`effect` 说的是
+  // "接受之后有没有任何我看得见的东西变了"——在 Qt 这类对任意动作名都答成功的桥上，
+  // 前者是空话，后者才是答案。
+  if let base = baseline, let performed = action {
+    let before = base.snap
+    let r = ActionEffect.settle(
+      before: before, treeUsable: base.treeUsable, el: el, axApp: axAppForEffect, pid: pid)
+    out["effect"] = r.what != nil ? "changed" : "none"
+    // 动作**前**那两次取样也是这次核对的代价，一起报——只报后半段会让这条路看起来
+    // 比它实际便宜。
+    out["effectMs"] = ((r.ms + base.ms) * 10).rounded() / 10
+    if let what = r.what { out["effectChanged"] = what }
+    if r.what == nil {
+      out["effectNote"] =
+        "\(performed) was accepted and NOTHING observable changed in \(Int(r.ms))ms: not this "
+        + "element's value, title, description, selected/focused/enabled state, position, size or "
+        + "child count; "
+        + (base.treeUsable
+          ? (r.nodes > 0
+            ? "not the \(r.nodes) node(s) of this window's own subtree that were compared"
+              + (r.capped ? " (the sweep hit its bound, so the comparison covers the part it reached)" : "")
+            : "this element's window could not be reached at all (neither AXWindow nor "
+              + "AXTopLevelUIElement nor the AXParent chain led to one), so the subtree was not "
+              + "part of the comparison")
+          : "the window's subtree was left out of this comparison because it changes on its own "
+            + "even with nothing pressed (an animation, a clock, a blinking caret), so it cannot "
+            + "tell an effect from noise")
+        + "; "
+        + "not the app's window list (a dialog, menu or popover opening would show there — that "
+        + "list comes from the window server, not from the app's accessibility bridge); and not "
+        + "which element the app says has focus. A success return does NOT mean the control ran: "
+        + "measured 2026-09-07, a Qt app (剪映 11.3.0) answers success for EVERY action name, "
+        + "including one that exists nowhere (AXNoSuchActionAtAll), while an AppKit control "
+        + "refuses that same name with AXError -25205. If this control is drawn by its toolkit "
+        + "rather than by AppKit, press it the way a person does: desktop_pointer with the "
+        + "frame from desktop_read_window (the background channel posts straight to the window, "
+        + "so it neither moves the cursor nor changes the front app). Some presses legitimately "
+        + "change nothing visible (re-selecting what is already selected); this says what was "
+        + "compared so you can tell the two apart."
+    }
+  }
   // 动作层前台守卫：AXPress 落在菜单域目标上时观察一个有界窗口，翻转则如实上报并
   // 一次性还回（见 observePostActionFocus 顶部注释）。其他路径安静且零附加成本。
   if applied.contains(where: { ($0["action"] as? String) == kAXPressAction as String }),
@@ -3669,6 +4122,17 @@ func axValueDescription(_ v: CFTypeRef?, pid: pid_t) -> Any {
       out.append(axValueDescription(unsafeBitCast(p, to: CFTypeRef.self), pid: pid))
     }
     return ["count": n, "items": out]
+  }
+  if tid == CFDictionaryGetTypeID() {
+    // 字典值里常常裹着真元素——AXSections 的每一条就是
+    // `{SectionDescription; SectionObject = <AXUIElement>; SectionUniqueID}`。
+    // 落到下面那句 `"\(v)"` 就变成一串 `<AXUIElement 0x… {pid=612}>` 文本：
+    // 看得见、拿不到，因为没有 ref。递归下去，元素照常发 ref。
+    var out: [String: Any] = [:]
+    if let d = v as? [AnyHashable: AnyObject] {
+      for (k, val) in d { out["\(k)"] = axValueDescription(val as CFTypeRef, pid: pid) }
+    }
+    return out
   }
   if tid == CFBooleanGetTypeID() { return (v as! CFBoolean) == kCFBooleanTrue }
   return "\(v)"
@@ -5326,6 +5790,9 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   // the pid from its ref; this is the same rule.)
   var pid = app.processIdentifier
   var refPid: pid_t? = nil
+  /// 指名寻址时解析到的那个元素。落区这一侧要留着——删除闸拿它当**确定的**落区，
+  /// 而不是去猜一个可能被遮挡的命中测试（见 dropIntent）。
+  var resolvedEl: [String: AXUIElement] = [:]
   func pointFrom(_ prefix: String) throws -> CGPoint {
     var refOpt = params[prefix + "_ref"] as? String
     if refOpt == nil, let sel = params[prefix + "_selector"] as? String {
@@ -5334,6 +5801,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
     if let ref = refOpt {
       guard let (el, p) = try refs.lookup(ref) else { throw HelperError("stale_ref: \(ref)") }
       refPid = p
+      resolvedEl[prefix] = el
       return try pointerPoint(el, ref: ref)
     }
     guard let x = params[prefix + "_x"] as? Double, let y = params[prefix + "_y"] as? Double
@@ -5350,7 +5818,7 @@ func cmdDrag(_ params: [String: Any]) throws -> [String: Any] {
   // 「放下」这一档的删除闸（审计 A-8 / TODO 15）。必须在这里而不是 resolveApp 里：
   // 判据是**落点**，而落点在两端都解析完之前不存在。应用同意 / 接管 / 托管那几道闸
   // 早在 resolveApp 里过完了，这一道只补删除类确认，走的是同一个 guard。
-  try guardDestructiveDrop(pid: pid, from: from, to: to)
+  try guardDestructiveDrop(pid: pid, from: from, to: to, dropElement: resolvedEl["to"])
 
   // 拖拽和点击是同一件事的两半，没有理由一半后台一半抢焦点。条件是两端落在**同一个
   // 窗口**里：事件记录是按窗口寻址的，跨窗口的拖拽（把东西拖到另一个应用里）没法用
@@ -6985,6 +7453,8 @@ final class AppLock {
   var chipButton: NSButton?
   var observer: AXObserver?
   var windowEl: AXUIElement?
+  /// 覆盖层此刻没画在屏幕上的原因（画着就是空串）。见 applyVisibility。
+  var overlayNote: String = ""
   /// CGWindowID of the window we are covering, so the overlay can be ordered
   /// directly above THAT window instead of floating above everything.
   var targetWindowNumber: Int?
@@ -7222,6 +7692,7 @@ final class OverlayManager: NSObject {
         "pid": l.pid, "name": l.name, "mode": l.mode.rawValue,
         "keyboard": l.blockKeyboard, "frontmost": l.pid == frontPid,
       ]
+      if !l.overlayNote.isEmpty { d["overlayHidden"] = l.overlayNote }
       // 源头闸门此刻挡不挡这个应用。托管的每一拍闸门都可能开合（用户一动手就撤，
       // 1.2s 后再立），所以这是**此刻**的读数，不是这次托管的性质。
       switch frontGate.state() {
@@ -7407,10 +7878,48 @@ final class OverlayManager: NSObject {
     // as a stray box at the screen origin, so hiding is the only honest option.
     let target = l.suppressed ? nil : onscreenTargetWindow(l)
     guard let targetNum = target, targetCocoaFrame(l) != nil else {
+      // **说出为什么没画。** 一把看不见的锁和一把不存在的锁，在返回体里原来长得
+      // 一模一样（`chip` / `scrim` 都没有），而它们要查的地方完全不同。这条路上
+      // 每一种退出都留一句话，`lock_status` 原样报成 `overlayHidden`。
+      if l.suppressed {
+        l.overlayNote = "the overlay is deliberately suppressed for this moment (an agent action "
+          + "is being taken on this window)"
+      } else if l.windowEl == nil {
+        l.overlayNote = "this app publishes no AX window right now, so there is nothing to draw "
+          + "the overlay on; it will appear as soon as one shows up"
+      } else if target == nil {
+        // 把两边的数一起报出来：「对不上」这句话不带数字的话，下一次还是只能靠猜。
+        var axPart = "unreadable"
+        if let el = l.windowEl, let p = axPoint(el, kAXPositionAttribute as String),
+          let z = axSize(el, kAXSizeAttribute as String)
+        {
+          axPart = "\(Int(p.x)),\(Int(p.y)),\(Int(z.width)),\(Int(z.height))"
+        }
+        var server: [String] = []
+        if let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+          as? [[String: Any]]
+        {
+          for w in infos where (w[kCGWindowOwnerPID as String] as? Int) == Int(l.pid) {
+            let layer = (w[kCGWindowLayer as String] as? Int) ?? -1
+            let b = w[kCGWindowBounds as String] as? [String: CGFloat] ?? [:]
+            server.append(
+              "layer \(layer) @ \(Int(b["X"] ?? 0)),\(Int(b["Y"] ?? 0)),"
+                + "\(Int(b["Width"] ?? 0)),\(Int(b["Height"] ?? 0))")
+            if server.count >= 4 { break }
+          }
+        }
+        l.overlayNote = "the app's AX window (\(axPart)) does not match any on-screen window the "
+          + "window server lists for it (minimised, on another Space, or its AX frame and its real "
+          + "frame disagree), so there is nowhere on screen to put the overlay. The window server "
+          + "has: \(server.isEmpty ? "no on-screen window for this pid at all" : server.joined(separator: " | "))"
+      } else {
+        l.overlayNote = "the AX window's frame could not be read, so the overlay has no geometry"
+      }
       l.scrim?.orderOut(nil)
       l.chip?.orderOut(nil)
       return
     }
+    l.overlayNote = ""
     l.targetWindowNumber = targetNum
     ensureWindows(l)
     styleForMode(l)
@@ -8553,13 +9062,18 @@ func elementAtScreenPointCached(_ point: CGPoint, pid: pid_t) -> AXUIElement? {
 //     （DESTRUCTIVE_TERMS 头上那段话说的就是这件事）。
 //  2. **判据是落点，不是起点**。起点是「拖了什么」，落点才是「拖去哪了」，而不可逆的是
 //     后者：同一个文件拖进另一个文件夹是移动，拖进废纸篓是删除。
-//  3. 落点读三层：**落点元素本身 + 它 ≤2 层祖先**的 title / description / role
+//  3. 调用方**指名**落区时（`to_ref` / `to_selector`），先读那个元素自己——它是确定的，
+//     而下面那次命中测试是会答错的猜测（见规则 4 和 dropIntent 里的实测）。按坐标拖没有
+//     这个事实，仍然只靠命中测试。
+//  3b. 落点读三层：**落点元素本身 + 它 ≤2 层祖先**的 title / description / role
 //     （AX 里废纸篓那类落区常常是一个没标题的容器，标题在它外面那层上），外加**落点那扇
 //     窗口的标题**（把整扇「删除」面板当落区的应用）。任一命中词表就走确认闸。
 //  4. 落点可能**不在这个应用里**（拖到 Dock 的废纸篓、拖进另一个应用的窗口），所以命中
 //     测试用 system-wide 的 AXUIElementCopyElementAtPosition，不是按 pid 的那条。
 //     `elementAtScreenPoint` 头上记着这条 API 在被完全遮挡的窗口上会答错——那条记录成立，
-//     代价也认：这里答错的方向是「读到一个没标签的祖先」，也就是不弹，与规则 1 同向。
+//     而它的代价这一轮兑现过一次：主显示器被两扇全屏窗口盖满时，命中测试读回的是**盖在
+//     上面那扇窗**的元素，标着「删除」的落区一句话都没说就放行了。所以有 ref 时先读 ref
+//     （规则 3）；只有按坐标拖的那一档才还得认这个代价，答错的方向仍然是不弹。
 //  5. **起点是文件 / 邮件那类行、而落点落在另一个应用的窗口里，算「移动」不算删除**——
 //     这条不是一个额外的放行开关（规则 1 之下本来就只有命中词表才弹），它是说明这种
 //     跨应用拖放**不该**被补一条 fail-closed 的例外：把 Finder 里一行拖进另一个应用，
@@ -8597,7 +9111,7 @@ func dropTargetIsDestructive(_ raw: String) -> Bool {
 
 /// 拖拽两端，由 cmdDrag 在算完之后填、过完闸就清。只在 stdin 线程上用，和
 /// `lastPointHit` 同一条线程规矩。
-var pendingDrop: (from: CGPoint, to: CGPoint)? = nil
+var pendingDrop: (from: CGPoint, to: CGPoint, element: AXUIElement?)? = nil
 
 /// 落点那扇窗口的标题（不限本应用）——窗口服务器答，没有屏幕录制授权时它不给标题，
 /// 那时这一路读到的是空串，规则退化成只看元素标签。
@@ -8617,16 +9131,15 @@ func windowTitleAtPoint(_ p: CGPoint) -> String? {
 }
 
 /// 放下这一发，构成删除吗。
-func dropIntent(pid: pid_t, from: CGPoint, to: CGPoint) -> (op: String, label: String)? {
+func dropIntent(pid: pid_t, from: CGPoint, to: CGPoint, dropElement: AXUIElement? = nil)
+  -> (op: String, label: String)?
+{
   var cands: [String] = []
-  let sys = AXUIElementCreateSystemWide()
-  AXUIElementSetMessagingTimeout(sys, 1.0)
-  var hit: AXUIElement?
-  if AXUIElementCopyElementAtPosition(sys, Float(to.x), Float(to.y), &hit) == .success,
-    let el = hit
-  {
-    var cursor: AXUIElement? = el
-    for _ in 0...2 {  // 落点本身 + 两层祖先
+  /// 一个元素和它 ≤2 层祖先身上的标签。落区在 AX 里常常是一个没标题的容器，
+  /// 标题在外面那层上。
+  func labels(_ start: AXUIElement) {
+    var cursor: AXUIElement? = start
+    for _ in 0...2 {
       guard let c = cursor else { break }
       for key in [
         kAXTitleAttribute as String, kAXDescriptionAttribute as String,
@@ -8639,6 +9152,24 @@ func dropIntent(pid: pid_t, from: CGPoint, to: CGPoint) -> (op: String, label: S
       cursor = axAttr(c, kAXParentAttribute as String).map { $0 as! AXUIElement }
     }
   }
+  // 调用方**指名**了落区（`to_ref` / `to_selector`）时，先读它自己。
+  //
+  // 这不是给命中测试加个备胎，是把一个已知会答错的猜测换成一个确定的事实：
+  // system-wide 的 `AXUIElementCopyElementAtPosition` 在被遮挡的窗口上会答**盖在上面
+  // 那扇窗**的元素（这条 API 的记录写在 `elementAtScreenPoint` 头上）。实测
+  // （2026-09-07，本机）：主显示器此刻是一块别的会话建的虚拟显示器，上面盖着两扇
+  // 1920×1080 的全屏窗口，fixture 的窗口整个在它们底下——往标着「删除」的落区拖，
+  // 命中测试读回的是盖在上面那扇窗的元素，闸一句话都没说就放行了，东西真的被删掉。
+  // 而那一刻我们手里明明有 `to_ref` 指着那个落区。
+  if let el = dropElement { labels(el) }
+  let sys = AXUIElementCreateSystemWide()
+  AXUIElementSetMessagingTimeout(sys, 1.0)
+  var hit: AXUIElement?
+  if AXUIElementCopyElementAtPosition(sys, Float(to.x), Float(to.y), &hit) == .success,
+    let el = hit
+  {
+    labels(el)
+  }
   if let t = windowTitleAtPoint(to) { cands.append(t) }
   guard let bad = cands.first(where: dropTargetIsDestructive) else { return nil }
   return (
@@ -8649,8 +9180,8 @@ func dropIntent(pid: pid_t, from: CGPoint, to: CGPoint) -> (op: String, label: S
 
 /// cmdDrag 在两端都算完之后过的第二道闸。除了「意图怎么算」不同，走的是同一个
 /// `guardDestructiveConfirmed`——同一个 mode、同一块面板、同一份 本会话允许。
-func guardDestructiveDrop(pid: pid_t, from: CGPoint, to: CGPoint) throws {
-  pendingDrop = (from, to)
+func guardDestructiveDrop(pid: pid_t, from: CGPoint, to: CGPoint, dropElement: AXUIElement?) throws {
+  pendingDrop = (from, to, dropElement)
   defer { pendingDrop = nil }
   try guardDestructiveConfirmed(pid: pid, element: nil)
 }
@@ -8705,7 +9236,7 @@ func destructiveIntent(pid: pid_t, element: AXUIElement?) -> (op: String, label:
     // 闸挂在目标解析上的规矩没变（应用那道闸照旧在 resolveApp 里过），这一条额外的
     // 判定必须等到落点存在才可能成立，所以它是 cmdDrag 里显式的第二次过闸。
     guard let d = pendingDrop else { return nil }
-    return dropIntent(pid: pid, from: d.from, to: d.to)
+    return dropIntent(pid: pid, from: d.from, to: d.to, dropElement: d.element)
   case "script":
     // 脚本没有控件标签可读，证据是脚本正文。词表是子串匹配（不像控件标签那样前缀锚定）：
     // 一段脚本里 "delete" 出现在哪都算——这里宁可多问。
@@ -9524,9 +10055,33 @@ func configFileURL() -> URL { stateDirURL.appendingPathComponent("config.json") 
 
 /// Write owner-only. `Data.write(to:)` obeys the umask (0644 on a default macOS
 /// account), so the mode has to be set rather than assumed.
+/// 写一份只有自己读得到的状态文件，**原子地**。
+///
+/// 原来是 `data.write(to:)`——就地截断再写。helper 和 MCP server 同生共死，而客户端
+/// 随时会回收 server，所以「写到一半进程没了」不是理论上的：那一刻文件被留成半份，
+/// 下一个 helper 读它时 `JSONSerialization` 抛错，锁**整份丢掉**。实测（2026-09-07 全量）：
+/// continuity 六条断言同时红，`lockRestore` 报的正是 `locks file unreadable`——用户按下的
+/// 接管就这么蒸发了，而这套持久化存在的全部意义就是不让它蒸发。
+///
+/// 先写同目录下的临时文件、设好权限，再 `rename(2)`。rename 在同一个文件系统上是原子的：
+/// 读的人要么看见旧的一整份，要么看见新的一整份，没有第三种。权限在**改名之前**设，
+/// 所以也不存在「新文件短暂地是 0644」那个窗口。
 func writePrivate(_ data: Data, to url: URL) {
-  try? data.write(to: url)
-  try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  let tmp = url.deletingLastPathComponent()
+    .appendingPathComponent(".\(url.lastPathComponent).\(getpid()).tmp")
+  func inPlace() {
+    try? data.write(to: url)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+  guard (try? data.write(to: tmp)) != nil else {
+    inPlace()  // 临时文件都建不出来时，宁可非原子地写成功，也不要什么都不写
+    return
+  }
+  try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+  if rename(tmp.path, url.path) != 0 {
+    try? FileManager.default.removeItem(at: tmp)
+    inPlace()
+  }
 }
 
 /// 闸门此刻挡着的 pid **是谁**——只回答本会话自己挡的那几个。
@@ -9907,7 +10462,12 @@ final class SharedState {
       return
     }
     guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-      restoreReport.append("locks file unreadable")
+      // 带上现场：多大、开头是什么。半份文件和「格式变了」在这一行原来长得一样。
+      let head = String(data: data.prefix(80), encoding: .utf8) ?? "<not utf8>"
+      restoreReport.append(
+        "locks file unreadable — \(data.count) byte(s), starts with \(head.debugDescription). "
+          + "A half-written file means it was truncated by a crash mid-write; writePrivate now "
+          + "writes through a temp file and rename(2), so this should not recur")
       return
     }
     if let at = (obj["at"] as? String).flatMap({ ISO8601DateFormatter().date(from: $0) }),
@@ -10935,12 +11495,22 @@ func cmdLockStatus(_ params: [String: Any]) -> [String: Any] {
     ]
     return (me, others)
   }
-  return [
+  var out: [String: Any] = [
     "locks": onMain { overlays.status() },
     "openedByAgent": opened,
     "me": me,
     "otherAgents": others,
   ]
+  // 上一次「认回自己的锁」都做了什么判断。
+  //
+  // 这份报告一直在写，却**从来没有被读出来过**——而它头上那句注释写的正是「这里的
+  // 静默跳过和『本来就没什么可认』长得一模一样，而两者的区别就是这个功能的全部」。
+  // 于是 helper 重启之后锁没回来时，`locks: []` 是唯一的现场，什么原因都看不见
+  //（实测：全量里 continuity 六条断言同时红，报出来只有一个空数组）。现在它出现在
+  // status 里：每一条锁一句话，说清是认回来了，还是被哪一道闸挡了。
+  let report = shared.restoreReport
+  if !report.isEmpty { out["lockRestore"] = report }
+  return out
 }
 
 // MARK: - overview: the whole desktop in one look
@@ -11166,7 +11736,9 @@ func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
   // A survey whose `frontmost` names an app that does not appear in `apps` reads
   // as a bug in the survey; the real situation — full-screen on another Space, so
   // none of its windows are on this one — is a fact worth stating out loud.
-  let frontPid = front?.processIdentifier
+  // pid 这一层也要有后备：`NSRunningApplication` 在启停密集时会对活着的进程返回 nil
+  //（见 processIsGone 上的实测），而「谁在前台」这个问题此刻仍然有答案。
+  let frontPid = front?.processIdentifier ?? frontPidFromWindowServer()
   if let f = frontPid { pids.insert(f) }
 
   for pid in pids {
@@ -11273,7 +11845,9 @@ func cmdOverview(_ params: [String: Any]) throws -> [String: Any] {
     var ad: [String: Any] = ["pid": Int(pid), "windows": wd]
     ad["name"] = app?.localizedName ?? wins.first?.owner ?? "pid \(pid)"
     if let b = app?.bundleIdentifier { ad["bundleId"] = b }
-    if app?.isActive == true { ad["frontmost"] = true }
+    // `isFront` 而不是 `app?.isActive`：前者有窗口服务器兜底（见 frontmostApp），
+    // 后者在 NSRunningApplication 读不到时会把「前台是谁」整个丢掉。
+    if isFront { ad["frontmost"] = true }
     if app?.activationPolicy == .accessory { ad["accessory"] = true }
     if let a = app, let s = stackSummary(a) {
       ad["stack"] = s.stack
@@ -11393,8 +11967,8 @@ let RW_CHILD_ATTRS: [String] = [
   kAXVisibleChildrenAttribute as String,
   kAXRowsAttribute as String,
   kAXColumnsAttribute as String,
-  "AXSections",
-  kAXContentsAttribute as String,
+]
+  + SECTION_CHILD_ATTRS + [
   kAXSplittersAttribute as String,
   kAXTabsAttribute as String,
 ]
@@ -11703,6 +12277,18 @@ func rwHitTestSweep(
   return (missed, Array(others.values))
 }
 
+/// 同一个节点字典，去掉整棵子树的 `path`。
+/// 从根走不到的子树里，路径是不存在的东西——留着 "0.1" 这种串会和真树上的路径撞名，
+/// 而 `desktop_read_window {path}` 拿它去解析会解析到**另一个**节点上去。
+func rwStripPaths(_ d: [String: Any]) -> [String: Any] {
+  var e = d
+  e.removeValue(forKey: "path")
+  if let kids = d["children"] as? [[String: Any]] {
+    e["children"] = kids.map(rwStripPaths)
+  }
+  return e
+}
+
 func cmdReadWindow(_ params: [String: Any]) throws -> [String: Any] {
   try requireTrust()
   let app = try resolveApp(params)
@@ -11855,6 +12441,55 @@ func cmdReadWindow(_ params: [String: Any]) throws -> [String: Any] {
         "\(sweep.otherWindows.count) other window(s) of this same app cover part of the area this "
           + "window occupies — a dialog, sheet or panel sitting on top. Anything clicked at those "
           + "coordinates hits THEM, not this window. Read them by title with desktop_read_window.")
+    }
+  }
+  // 只有一条**向上**的边的元素：从窗口往下走查（九个子列表全问过）到不了它，
+  // 而它的 AXParent 链一路上溯就是这扇窗。
+  //
+  // 实测 2026-09-06，企业微信 pid 612（com.tencent.WeWorkMac，全局搜索面板是内嵌 CEF
+  // 窗口，frame [0,25,960,640]）：搜索输入框是 AXTextArea [65,63,805,28]，AXValue 可写，
+  // 它的父是 AXScrollArea，父的父就是这扇 AXWindow。而这扇窗的 AXChildren 只有 4 个
+  // （一个铺满内容区的 AXGroup 加三个红绿灯），AXChildrenInNavigationOrder 同样 4 个，
+  // AXContents / AXVisibleChildren 答 null，AXSections 的两个 section 对象走查里已经到过
+  // ——九个子列表的并集里没有那个 AXScrollArea。8x6 的命中测试网格也拿不到它：网格点
+  // (180, 78) 正落在输入框上，返回的却是盖在上面、已经走过的 CEF 组。
+  // 应用级 AXFocusedUIElement 是唯一还剩的入口，代价是一次属性读加链深度那几次读。
+  //
+  // 报成独立的一段而不是塞进 tree：它们没有 path（从根走不到，路径就不存在），
+  // 和 `hitTestFound` 同一个约定——有 ref 能用，没有 path 不假装有。
+  if opts.hitTest, !state.truncated, scopedPath == nil,
+    let raw = axAttr(axApp, kAXFocusedUIElementAttribute as String)
+  {
+    let focused = raw as! AXUIElement
+    if !state.seen.contains(ElementKey(el: focused)) {
+      var chain: [AXUIElement] = []
+      var cursor: AXUIElement? = focused
+      var inThisWindow = false
+      for _ in 0..<40 {
+        guard let cu = cursor else { break }
+        if CFEqual(cu, window) || state.seen.contains(ElementKey(el: cu)) {
+          inThisWindow = true
+          break
+        }
+        // 另一扇窗里的焦点，不是这扇窗漏掉的东西
+        if axString(cu, kAXRoleAttribute as String) == (kAXWindowRole as String) { break }
+        chain.append(cu)
+        cursor = axAttr(cu, kAXParentAttribute as String).map { $0 as! AXUIElement }
+      }
+      if inThisWindow, let top = chain.last,
+        let d = rwWalk(top, pid: pid, depth: 0, path: "", opts: opts, state: &state)
+      {
+        out["parentEdgeFound"] = [rwStripPaths(d)]
+        notes.append(
+          "`parentEdgeFound` holds a subtree that IS inside this window and that no child list "
+            + "leads to: it was reached by taking the app's focused element and walking AXParent "
+            + "UP until the chain arrived at this window. Its nodes have refs and frames like any "
+            + "other node and can be read and acted on; what they do not have is a `path`, "
+            + "because there is no downward path to them. Its presence means the tree above is a "
+            + "LOWER BOUND on what is in this window — an embedded web view can hang native "
+            + "fields off the window this way (measured on WeCom's CEF search panel: the search "
+            + "input is only reachable like this).")
+      }
     }
   }
   if !state.opaque.isEmpty {

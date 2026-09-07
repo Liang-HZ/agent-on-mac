@@ -1,4 +1,4 @@
-# 技术栈 × 交互类型 矩阵实测（2026-09-06，本机 macOS 14.5）
+# 技术栈 × 交互类型 矩阵实测（2026-09-07，本机 macOS 14.5）
 
 每格四件事：**走的通道 / 耗时 ms / 前台翻转 / 光标动没动**。
 前台由一根 1ms 采样器（`test/fixture/mxsampler.swift`，问 SkyLight 的 `SLPSGetFrontProcess`）
@@ -6,57 +6,57 @@
 断言一律回读 fixture 自己写出来的 `status:` / `count:` 文本，不看截图。
 原始数据：`test/results/matrix-<date>.json`（每格都能从那里复现）。
 
-采样基线前台：`Finder`；采样器共记录 45 条变化。
+采样基线前台：`Finder`；采样器共记录 50 条变化。
 `backgroundPointer`="available"，`frontGuard`="available"。
 
 ## 各栈的 fixture
 
 | 栈 | 说明 | 进程 | 备注 |
 |---|---|---|---|
-| `appkit` | Swift / AppKit 原生 | 96661 | 起来到能读 1844ms；托管：held；挑衅开关回读 provoke:on |
-| `swiftui` | SwiftUI 原生 | 96723 | 起来到能读 615ms；托管：held；挑衅开关回读 provoke:on |
-| `tauri` | Tauri v2（accessory） | 96830 | 起来到能读 1292ms；托管：held；挑衅开关回读 delayed:shown |
-| `electron-cdp` | Electron（应用对象通道 CDP） | 96926 | CDP 端口 59742（1936ms 就绪）；托管：held；挑衅开关回读 provoke:on |
-| `electron-ax` | Electron（同一个进程，改走 AX） | 96926 | 托管：held；挑衅开关回读 menu:save |
-| `browser` | 浏览器里的网页（独立 profile 的 Chrome） | 97017 | 起来到能读 676ms |
-| `qt` | Qt（只读） | 97083 | 只读：Free Download Manager |
+| `appkit` | Swift / AppKit 原生 | 29563 | 起来到能读 1173ms；托管：held；挑衅开关回读 provoke:on |
+| `swiftui` | SwiftUI 原生 | 29837 | 起来到能读 1430ms；托管：held；挑衅开关回读 provoke:on |
+| `tauri` | Tauri v2（accessory） | 30243 | 起来到能读 1617ms；托管：held；挑衅开关回读 delayed:shown |
+| `electron-cdp` | Electron（应用对象通道 CDP） | 30494 | CDP 端口 54026（1898ms 就绪）；托管：held；挑衅开关回读 provoke:on |
+| `electron-ax` | Electron（同一个进程，改走 AX） | 30494 | 托管：held；挑衅开关回读 menu:save |
+| `browser` | 浏览器里的网页（独立 profile 的 Chrome） | 31133 | 起来到能读 719ms |
+| `qt` | Qt（只读） | 31310 | 只读：Free Download Manager |
 | `jvm` | JVM / JetBrains（只读，只在已经跑着时） | 628 | 只读：WebStorm |
 | `flutter` | Flutter（只读，只在已经跑着时） | 612 | 只读：WeCom |
-| `catalyst` | Catalyst（只读，系统自带） | 97377 | 只读：Weather |
+| `catalyst` | Catalyst（只读，系统自带） | 31722 | 只读：Weather |
 
 ## 矩阵
 
 | 交互 | `appkit` | `swiftui` | `tauri` | `electron-cdp` | `electron-ax` | `browser` | `qt` | `jvm` | `flutter` | `catalyst` |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 读树 read_window | ✅ ax · 105ms · 前台0 · 光标0 | ✅ ax · 254ms · 前台0 · 光标0 | ✅ ax · 195ms · 前台0 · 光标0 | ✅ cdp · 46ms · 前台0 · 光标0 | ✅ ax · 47ms · 前台0 · 光标0 | ✅ ax · 112ms · 前台**离开 112ms → Google Chrome（翻 0 次）** · 光标0 | ✅ ax · 97ms · 前台0 · 光标0 | ✅ ax · 642ms · 前台0 · 光标0 | ✅ ax · 188ms · 前台0 · 光标0 | ✅ ax · 436ms · 前台0 · 光标0 |
-| query 过滤 | ✅ ax · 94ms · 前台0 · 光标0 | ✅ ax · 237ms · 前台0 · 光标0 | ✅ ax · 61ms · 前台0 · 光标0 | ✅ cdp · 22ms · 前台0 · 光标0 | ✅ ax · 61ms · 前台0 · 光标0 | ✅ ax · 28ms · 前台**离开 28ms → Google Chrome（翻 0 次）** · 光标0 | ✅ ax · 39ms · 前台0 · 光标0 | ✅ ax · 168ms · 前台0 · 光标0 | ✅ ax · 269ms · 前台0 · 光标0 | ✅ ax · 154ms · 前台0 · 光标0 |
-| selector 寻址 | ✅ ax · 33ms · 前台0 · 光标0 | ✅ ax · 131ms · 前台0 · 光标0 | ✅ ax · 31ms · 前台0 · 光标0 | ✅ cdp · 98ms · 前台0 · 光标0 | ✅ ax · 35ms · 前台0 · 光标0 | ✅ ax · 57ms · 前台**离开 57ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 点按钮 | ✅ ax · 421ms · 前台0 · 光标0 | ✅ ax · 900ms · 前台0 · 光标0 | ✅ ax · 218ms · 前台0 · 光标0 | ✅ cdp · 90ms · 前台0 · 光标0 | ❌ ax · 4334ms · 前台0 · 光标0 | ❌ ax · 169ms · 前台**离开 169ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 单行打字 | ✅ ax · 346ms · 前台0 · 光标0 | ✅ ax · 657ms · 前台0 · 光标0 | ✅ ax · 327ms · 前台0 · 光标0 | ✅ cdp · 61ms · 前台0 · 光标0 | ❌ ax · 4424ms · 前台0 · 光标0 | ❌ ax · 117ms · 前台**离开 117ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 多行打字（换行+中文） | ✅ ax · 211ms · 前台0 · 光标0 | ✅ ax · 1023ms · 前台0 · 光标0 | ✅ ax · 644ms · 前台0 · 光标0 | ✅ cdp · 56ms · 前台0 · 光标0 | ❌ ax · 4292ms · 前台0 · 光标0 | ❌ ax · 164ms · 前台**离开 164ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 复选 | ✅ ax · 257ms · 前台0 · 光标0 | ✅ ax · 427ms · 前台0 · 光标0 | ❌ ax · 4157ms · 前台0 · 光标0 | ✅ cdp · 71ms · 前台0 · 光标0 | ❌ ax · 4076ms · 前台0 · 光标0 | ❌ ax · 111ms · 前台**离开 111ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 单选 | ✅ ax · 257ms · 前台0 · 光标0 | ✅ ax · 457ms · 前台0 · 光标0 | ❌ ax · 4077ms · 前台0 · 光标0 | ✅ cdp · 49ms · 前台0 · 光标0 | ❌ ax · 4112ms · 前台0 · 光标0 | ❌ ax · 113ms · 前台**离开 113ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 下拉选项 | ✅ ax · 1136ms · 前台0 · 光标0 | ✅ ax · 1692ms · 前台0 · 光标0 | ❌ ax · 2849ms · 前台0 · 光标0 | ✅ cdp/eval · 45ms · 前台0 · 光标0 | ❌ ax · 2825ms · 前台0 · 光标0 | ❌ ax · 116ms · 前台**离开 116ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 滑块设值 | ✅ ax · 215ms · 前台0 · 光标0 | ❌ ax · 219ms · 前台0 · 光标0 | ❌ ax · 130ms · 前台0 · 光标0 | ✅ cdp/eval · 43ms · 前台0 · 光标0 | ❌ ax · 129ms · 前台0 · 光标0 | ❌ ax · 143ms · 前台**离开 143ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 滚到第 50 行并点它 | ✅ ax_select_row · 1098ms · 前台0 · 光标0 | ❌ pointer/scroll · 6054ms · 前台0 · 光标0 | ❌ pointer/scroll · 3426ms · 前台0 · 光标0 | ✅ cdp · 272ms · 前台0 · 光标0 | ❌ ax（坐标点击不生效） · 5897ms · 前台0 · 光标0 | ❌ ax · 174ms · 前台**离开 174ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 切标签页 | ✅ ax · 152ms · 前台0 · 光标0 | ✅ ax · 557ms · 前台0 · 光标0 | ✅ ax · 132ms · 前台0 · 光标0 | ✅ cdp · 51ms · 前台0 · 光标0 | ❌ ax · 4242ms · 前台0 · 光标0 | ❌ ax · 135ms · 前台**离开 135ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 拖拽 | ✅ event_record · 622ms · 前台0 · 光标0 | ❌ event_record · 4899ms · 前台0 · 光标0 | ❌ event_record · 4257ms · 前台0 · 光标0 | ✅ cdp · 257ms · 前台0 · 光标0 | ❌ event_record · 4252ms · 前台0 · 光标0 | ❌ ax · 346ms · 前台**离开 346ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 右键菜单 | ✅ event_record · 1292ms · 前台0 · 光标0 | ✅ event_record · 1681ms · 前台0 · 光标0 | ✅ event_record · 362ms · 前台0 · 光标0 | ✅ cdp · 116ms · 前台0 · 光标0 | ❌ event_record · 4398ms · 前台0 · 光标0 | ❌ ax · 185ms · 前台**离开 185ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 打开模态并关闭 | ✅ ax · 742ms · 前台0 · 光标0 | ✅ ax · 1039ms · 前台0 · 光标0 | ✅ ax · 198ms · 前台0 · 光标0 | ✅ cdp · 276ms · 前台0 · 光标0 | ❌ ax · 5338ms · 前台0 · 光标0 | ❌ ax · 113ms · 前台**离开 113ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 菜单栏项 | ✅ ax/menubar · 905ms · 前台0 · 光标0 | ✅ ax/menubar · 1040ms · 前台0 · 光标0 | ❌ ax/menubar · 15ms · 前台0 · 光标0 | ✅ ax/menubar（CDP 够不到） · 886ms · 前台0 · 光标0 | ✅ ax/menubar · 893ms · 前台0 · 光标0 | ❌ ax/menubar · 18ms · 前台**离开 18ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 快捷键 cmd+s | ✅ menu_item · 916ms · 前台0 · 光标0 | ✅ menu_item · 1070ms · 前台0 · 光标0 | ✅ key · 146ms · 前台0 · 光标0 | ✅ cdp/key · 50ms · 前台0 · 光标0 | ✅ menu_item · 918ms · 前台0 · 光标0 | ❌ menu_item · 6220ms · 前台**离开 6220ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 等 500ms 后出现的元素 | ✅ ax/until · 670ms · 前台0 · 光标0 | ✅ ax/until · 1029ms · 前台0 · 光标0 | ✅ ax/until · 614ms · 前台0 · 光标0 | ✅ cdp/notify · 531ms · 前台0 · 光标0 | ✅ ax/until · 122ms · 前台0 · 光标0 | ❌ ax · 11116ms · 前台**离开 11116ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
-| 截图 | ✅ screencapture · 144ms · 前台0 · 光标0 | ✅ screencapture · 138ms · 前台0 · 光标0 | ✅ screencapture · 147ms · 前台0 · 光标0 | ✅ cdp · 64ms · 前台0 · 光标0 | ✅ screencapture · 136ms · 前台0 · 光标0 | ✅ screencapture · 159ms · 前台**离开 159ms → Google Chrome（翻 0 次）** · 光标0 | ✅ screencapture · 127ms · 前台0 · 光标0 | ❌ screencapture · 28ms · 前台0 · 光标0 | ❌ screencapture · 28ms · 前台0 · 光标0 | ❌ screencapture · 31ms · 前台0 · 光标0 |
-| 挑衅开着（未托管）：点按钮 | ✅ ax · 400ms · 前台**离开 400ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 858ms · 前台**离开 858ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ✅ ax · 249ms · 前台0 · 光标0 | ✅ cdp · 98ms · 前台0 · 光标0 | ❌ ax · 4347ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅开着（未托管）：单行打字 | ✅ ax · 362ms · 前台**离开 362ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 769ms · 前台**离开 769ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ❌ ax · 4329ms · 前台**离开 3460ms → Safari（翻 1 次）** · 光标0 | ✅ cdp · 58ms · 前台0 · 光标0 | ❌ ax · 4443ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅开着（未托管）：复选 | ✅ ax · 258ms · 前台**离开 258ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 486ms · 前台**离开 486ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ❌ ax · 4144ms · 前台**离开 4144ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 74ms · 前台0 · 光标0 | ❌ ax · 4239ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅开着（未托管）：下拉选项 | ✅ ax · 744ms · 前台**离开 744ms → aom-mx-appkit（翻 0 次）** · 光标0 | ❌ ax · 5878ms · 前台**离开 5878ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ❌ ax · 2850ms · 前台**离开 2850ms → Safari（翻 0 次）** · 光标0 | ✅ cdp/eval · 43ms · 前台0 · 光标0 | ❌ ax · 2868ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅开着（未托管）：读树 read_window | ✅ ax · 20ms · 前台**离开 20ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 265ms · 前台**离开 265ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ✅ ax · 78ms · 前台**离开 78ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 18ms · 前台0 · 光标0 | ✅ ax · 80ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅+托管：点按钮 | ✅ ax · 452ms · 前台0 · 光标0 | ✅ ax · 1016ms · 前台0 · 光标0 | ✅ ax · 249ms · 前台**离开 249ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 92ms · 前台0 · 光标0 | ❌ ax · 4248ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅+托管：单行打字 | ✅ ax · 371ms · 前台0 · 光标0 | ❌ ax · 4499ms · 前台**离开 935ms → aom-mx-swiftui（翻 2 次）** · 光标0 | ❌ ax · 4393ms · 前台**离开 4393ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 55ms · 前台0 · 光标0 | ❌ ax · 4315ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅+托管：复选 | ✅ ax · 327ms · 前台0 · 光标0 | ✅ ax · 478ms · 前台0 · 光标0 | ❌ ax · 4181ms · 前台**离开 4181ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 76ms · 前台0 · 光标0 | ❌ ax · 4119ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅+托管：下拉选项 | ❌ ax · 2817ms · 前台0 · 光标0 | ✅ ax · 3668ms · 前台0 · 光标0 | ❌ ax · 2886ms · 前台**离开 2886ms → Safari（翻 0 次）** · 光标0 | ✅ cdp/eval · 45ms · 前台0 · 光标0 | ❌ ax · 2848ms · 前台0 · 光标0 | — | — | — | — | — |
-| 挑衅+托管：读树 read_window | ✅ ax · 28ms · 前台0 · 光标0 | ✅ ax · 24ms · 前台0 · 光标0 | ✅ ax · 87ms · 前台**离开 87ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 18ms · 前台0 · 光标0 | ✅ ax · 82ms · 前台0 · 光标0 | — | — | — | — | — |
+| 读树 read_window | ✅ ax · 104ms · 前台0 · 光标0 | ✅ ax · 208ms · 前台0 · 光标0 | ✅ ax · 22ms · 前台0 · 光标0 | ✅ cdp · 54ms · 前台0 · 光标0 | ✅ ax · 100ms · 前台0 · 光标0 | ✅ ax · 128ms · 前台**离开 128ms → Google Chrome（翻 0 次）** · 光标0 | ✅ ax · 70ms · 前台0 · 光标0 | ✅ ax · 466ms · 前台0 · 光标0 | ✅ ax · 1777ms · 前台0 · 光标0 | ✅ ax · 389ms · 前台0 · 光标0 |
+| query 过滤 | ✅ ax · 66ms · 前台0 · 光标0 | ✅ ax · 146ms · 前台0 · 光标0 | ✅ ax · 136ms · 前台0 · 光标0 | ✅ cdp · 18ms · 前台0 · 光标0 | ✅ ax · 50ms · 前台0 · 光标0 | ✅ ax · 41ms · 前台**离开 41ms → Google Chrome（翻 0 次）** · 光标0 | ✅ ax · 42ms · 前台0 · 光标0 | ✅ ax · 127ms · 前台0 · 光标0 | ✅ ax · 1622ms · 前台0 · 光标0 | ✅ ax · 148ms · 前台0 · 光标0 |
+| selector 寻址 | ✅ ax · 27ms · 前台0 · 光标0 | ✅ ax · 105ms · 前台0 · 光标0 | ✅ ax · 24ms · 前台0 · 光标0 | ✅ cdp · 94ms · 前台0 · 光标0 | ✅ ax · 25ms · 前台0 · 光标0 | ✅ ax · 33ms · 前台**离开 33ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 点按钮 | ✅ ax · 842ms · 前台0 · 光标0 | ✅ ax · 788ms · 前台0 · 光标0 | ✅ ax · 237ms · 前台0 · 光标0 | ✅ cdp · 63ms · 前台0 · 光标0 | ❌ ax · 4688ms · 前台0 · 光标0 | ❌ ax · 126ms · 前台**离开 126ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 单行打字 | ✅ ax · 287ms · 前台0 · 光标0 | ✅ ax · 509ms · 前台0 · 光标0 | ✅ ax · 268ms · 前台0 · 光标0 | ✅ cdp · 45ms · 前台0 · 光标0 | ❌ ax · 4808ms · 前台0 · 光标0 | ❌ ax · 85ms · 前台**离开 85ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 多行打字（换行+中文） | ✅ ax · 165ms · 前台0 · 光标0 | ✅ ax · 819ms · 前台0 · 光标0 | ✅ ax · 584ms · 前台0 · 光标0 | ✅ cdp · 45ms · 前台0 · 光标0 | ❌ ax · 4213ms · 前台0 · 光标0 | ❌ ax · 126ms · 前台**离开 126ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 复选 | ✅ ax · 316ms · 前台0 · 光标0 | ✅ ax · 501ms · 前台0 · 光标0 | ❌ ax · 4252ms · 前台0 · 光标0 | ✅ cdp · 50ms · 前台0 · 光标0 | ❌ ax · 4623ms · 前台0 · 光标0 | ❌ ax · 89ms · 前台**离开 89ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 单选 | ✅ ax · 312ms · 前台0 · 光标0 | ✅ ax · 506ms · 前台0 · 光标0 | ❌ ax · 4741ms · 前台0 · 光标0 | ✅ cdp · 38ms · 前台0 · 光标0 | ❌ ax · 4663ms · 前台0 · 光标0 | ❌ ax · 83ms · 前台**离开 83ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 下拉选项 | ✅ ax · 1663ms · 前台0 · 光标0 | ✅ ax · 2338ms · 前台0 · 光标0 | ❌ ax · 3293ms · 前台0 · 光标0 | ✅ cdp/eval · 35ms · 前台0 · 光标0 | ❌ ax · 3347ms · 前台0 · 光标0 | ❌ ax · 88ms · 前台**离开 88ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 滑块设值 | ✅ ax · 165ms · 前台0 · 光标0 | ❌ ax · 154ms · 前台0 · 光标0 | ❌ ax · 106ms · 前台0 · 光标0 | ✅ cdp/eval · 32ms · 前台0 · 光标0 | ❌ ax · 143ms · 前台0 · 光标0 | ❌ ax · 111ms · 前台**离开 111ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 滚到第 50 行并点它 | ✅ ax_select_row · 991ms · 前台0 · 光标0 | ❌ pointer/scroll · 5007ms · 前台0 · 光标0 | ❌ pointer/scroll · 3239ms · 前台0 · 光标0 | ✅ cdp · 279ms · 前台0 · 光标0 | ❌ ax（坐标点击不生效） · 5894ms · 前台0 · 光标0 | ❌ ax · 133ms · 前台**离开 133ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 切标签页 | ✅ ax · 204ms · 前台0 · 光标0 | ✅ ax · 607ms · 前台0 · 光标0 | ✅ ax · 176ms · 前台0 · 光标0 | ✅ cdp · 40ms · 前台0 · 光标0 | ❌ ax · 4653ms · 前台0 · 光标0 | ❌ ax · 84ms · 前台**离开 84ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 拖拽 | ✅ event_record · 490ms · 前台0 · 光标0 | ❌ event_record · 4461ms · 前台0 · 光标0 | ❌ event_record · 4265ms · 前台0 · 光标0 | ✅ cdp · 250ms · 前台0 · 光标0 | ❌ event_record · 4308ms · 前台0 · 光标0 | ❌ ax · 250ms · 前台**离开 250ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 右键菜单 | ✅ event_record · 1702ms · 前台0 · 光标0 | ✅ event_record · 2112ms · 前台0 · 光标0 | ✅ event_record · 302ms · 前台0 · 光标0 | ✅ cdp · 89ms · 前台0 · 光标0 | ❌ event_record · 4740ms · 前台0 · 光标0 | ❌ ax · 128ms · 前台**离开 128ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 打开模态并关闭 | ✅ ax · 853ms · 前台0 · 光标0 | ✅ ax · 1166ms · 前台0 · 光标0 | ✅ ax · 291ms · 前台0 · 光标0 | ✅ cdp · 275ms · 前台0 · 光标0 | ❌ ax · 5801ms · 前台0 · 光标0 | ❌ ax · 84ms · 前台**离开 84ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 菜单栏项 | ✅ ax/menubar · 1381ms · 前台0 · 光标0 | ✅ ax/menubar · 1474ms · 前台0 · 光标0 | ❌ ax/menubar · 12ms · 前台0 · 光标0 | ✅ ax/menubar（CDP 够不到） · 1373ms · 前台0 · 光标0 | ✅ ax/menubar · 1370ms · 前台0 · 光标0 | ❌ ax/menubar · 14ms · 前台**离开 14ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 快捷键 cmd+s | ✅ menu_item · 907ms · 前台0 · 光标0 | ✅ menu_item · 1001ms · 前台0 · 光标0 | ✅ key · 128ms · 前台0 · 光标0 | ✅ cdp/key · 41ms · 前台0 · 光标0 | ✅ menu_item · 920ms · 前台0 · 光标0 | ❌ menu_item · 5322ms · 前台**离开 5322ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 等 500ms 后出现的元素 | ✅ ax/until · 757ms · 前台0 · 光标0 | ✅ ax/until · 1041ms · 前台0 · 光标0 | ✅ ax/until · 613ms · 前台0 · 光标0 | ✅ cdp/notify · 533ms · 前台0 · 光标0 | ✅ ax/until · 591ms · 前台0 · 光标0 | ❌ ax · 9205ms · 前台**离开 9205ms → Google Chrome（翻 0 次）** · 光标0 | — | — | — | — |
+| 截图 | ✅ screencapture · 127ms · 前台0 · 光标0 | ✅ screencapture · 130ms · 前台0 · 光标0 | ✅ screencapture · 127ms · 前台0 · 光标0 | ✅ cdp · 48ms · 前台0 · 光标0 | ✅ screencapture · 121ms · 前台0 · 光标0 | ✅ screencapture · 125ms · 前台**离开 125ms → Google Chrome（翻 0 次）** · 光标0 | ✅ screencapture · 137ms · 前台0 · 光标0 | ❌ screencapture · 23ms · 前台0 · 光标0 | ❌ screencapture · 31ms · 前台0 · 光标0 | ❌ screencapture · 29ms · 前台0 · 光标0 |
+| 挑衅开着（未托管）：点按钮 | ✅ ax · 887ms · 前台**离开 887ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 825ms · 前台**离开 825ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ✅ ax · 275ms · 前台0 · 光标0 | ✅ cdp · 74ms · 前台0 · 光标0 | ❌ ax · 4788ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅开着（未托管）：单行打字 | ✅ ax · 302ms · 前台**离开 302ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 654ms · 前台**离开 654ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ❌ ax · 4336ms · 前台**离开 3767ms → Safari（翻 1 次）** · 光标0 | ✅ cdp · 46ms · 前台0 · 光标0 | ❌ ax · 4868ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅开着（未托管）：复选 | ✅ ax · 338ms · 前台**离开 338ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 539ms · 前台**离开 539ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ❌ ax · 4252ms · 前台**离开 4252ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 61ms · 前台0 · 光标0 | ❌ ax · 4628ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅开着（未托管）：下拉选项 | ❌ ax · 6230ms · 前台**离开 6230ms → aom-mx-appkit（翻 0 次）** · 光标0 | ❌ ax · 5885ms · 前台**离开 5885ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ❌ ax · 3342ms · 前台**离开 3342ms → Safari（翻 0 次）** · 光标0 | ✅ cdp/eval · 32ms · 前台0 · 光标0 | ❌ ax · 3291ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅开着（未托管）：读树 read_window | ✅ ax · 76ms · 前台**离开 76ms → aom-mx-appkit（翻 0 次）** · 光标0 | ✅ ax · 181ms · 前台**离开 181ms → aom-mx-swiftui（翻 0 次）** · 光标0 | ✅ ax · 57ms · 前台**离开 57ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 15ms · 前台0 · 光标0 | ✅ ax · 61ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅+托管：点按钮 | ✅ ax · 985ms · 前台0 · 光标0 | ✅ ax · 954ms · 前台0 · 光标0 | ✅ ax · 269ms · 前台**离开 269ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 80ms · 前台0 · 光标0 | ❌ ax · 4714ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅+托管：单行打字 | ❌ ax · 4392ms · 前台**离开 971ms → aom-mx-appkit（翻 2 次）** · 光标0 | ❌ ax · 4626ms · 前台**离开 1135ms → aom-mx-swiftui/pid0（翻 3 次）** · 光标0 | ❌ ax · 4288ms · 前台**离开 4288ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 49ms · 前台0 · 光标0 | ❌ ax · 4843ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅+托管：复选 | ✅ ax · 340ms · 前台0 · 光标0 | ✅ ax · 531ms · 前台0 · 光标0 | ❌ ax · 4623ms · 前台**离开 4623ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 57ms · 前台0 · 光标0 | ❌ ax · 4659ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅+托管：下拉选项 | ❌ ax · 4306ms · 前台0 · 光标0 | ✅ ax · 4282ms · 前台0 · 光标0 | ❌ ax · 3315ms · 前台**离开 3315ms → Safari（翻 0 次）** · 光标0 | ✅ cdp/eval · 33ms · 前台0 · 光标0 | ❌ ax · 3275ms · 前台0 · 光标0 | — | — | — | — | — |
+| 挑衅+托管：读树 read_window | ✅ ax · 71ms · 前台0 · 光标0 | ✅ ax · 21ms · 前台0 · 光标0 | ✅ ax · 58ms · 前台**离开 58ms → Safari（翻 0 次）** · 光标0 | ✅ cdp · 13ms · 前台0 · 光标0 | ✅ ax · 64ms · 前台0 · 光标0 | — | — | — | — | — |
 
 ## 用户的键盘有没有被吞
 
@@ -76,100 +76,102 @@
 
 ### 走不通的格
 
-- `appkit` / **下拉选项**（ax，2817ms）：菜单打开了但树里没有 MX Opt Two
-- `swiftui` / **滑块设值**（ax，219ms）：ax_set_failed: AXValue on ref_201 returned AXError -25200 (attribute is not settable on this element). Use desktop_ax {op:"attributes"} to see what this element accepts.
-- `swiftui` / **滚到第 50 行并点它**（pointer/scroll，6054ms）：滚了 13 轮仍然没把第 50 行带进视口（行 y=1080，视口 351–441）
-- `swiftui` / **拖拽**（event_record，4899ms）：status=tab:two
-- `swiftui` / **下拉选项**（ax，5878ms）：status=check:off（从  选到 MX Opt Two）
-- `swiftui` / **单行打字**（ax，4499ms）：status=clicked:button
-- `tauri` / **复选**（ax，4157ms）：status=multi:29 期望 check:on
-- `tauri` / **单选**（ax，4077ms）：status=multi:29
-- `tauri` / **下拉选项**（ax，2849ms）：菜单打开了但树里没有 MX Opt Two
-- `tauri` / **滑块设值**（ax，130ms）：ax_set_ignored: ref_6812 accepted the AXValue write and did not keep it (the element ignores value writes). Do it the way a person would: desktop_do {ref, focus:true} then desktop_input — click + type
-- `tauri` / **滚到第 50 行并点它**（pointer/scroll，3426ms）：滚了 13 轮仍然没把第 50 行带进视口（行 y=1299，视口 318–410）
-- `tauri` / **拖拽**（event_record，4257ms）：status=tab:two
-- `tauri` / **菜单栏项**（ax/menubar，15ms）：MXActions 菜单里没有 MX Do Thing（0 项：）
-- `tauri` / **单行打字**（ax，4329ms）：status=clicked:button
-- `tauri` / **复选**（ax，4144ms）：status=clicked:button 期望 check:on
-- `tauri` / **下拉选项**（ax，2850ms）：菜单打开了但树里没有 MX Opt Two
-- `tauri` / **单行打字**（ax，4393ms）：status=clicked:button
-- `tauri` / **复选**（ax，4181ms）：status=clicked:button 期望 check:on
-- `tauri` / **下拉选项**（ax，2886ms）：菜单打开了但树里没有 MX Opt Two
-- `electron-ax` / **点按钮**（ax，4334ms）：status=provoke:off count 4→4
-- `electron-ax` / **单行打字**（ax，4424ms）：status=provoke:off
-- `electron-ax` / **多行打字（换行+中文）**（ax，4292ms）：status=provoke:off 期望 multi:29
-- `electron-ax` / **复选**（ax，4076ms）：status=provoke:off 期望 check:on
-- `electron-ax` / **单选**（ax，4112ms）：status=provoke:off
-- `electron-ax` / **下拉选项**（ax，2825ms）：菜单打开了但树里没有 MX Opt Three
-- `electron-ax` / **滑块设值**（ax，129ms）：ax_set_ignored: ref_7046 accepted the AXValue write and did not keep it (the element ignores value writes). Do it the way a person would: desktop_do {ref, focus:true} then desktop_input — click + type
-- `electron-ax` / **滚到第 50 行并点它**（ax（坐标点击不生效），5897ms）：滚了 0 轮到 frame=1351,323,220,19，坐标点击(event_record)送达但没选中；AX select 选中了 → provoke:off
-- `electron-ax` / **切标签页**（ax，4242ms）：status=provoke:off
-- `electron-ax` / **拖拽**（event_record，4252ms）：status=provoke:off
-- `electron-ax` / **右键菜单**（event_record，4398ms）：送达=rightclick:160,35 最终=rightclick:160,35
-- `electron-ax` / **打开模态并关闭**（ax，5338ms）：模态开了但树里没有 MX Confirm
-- `electron-ax` / **点按钮**（ax，4347ms）：status=menu:save count 4→4
-- `electron-ax` / **单行打字**（ax，4443ms）：status=menu:save
-- `electron-ax` / **复选**（ax，4239ms）：status=menu:save 期望 check:on
-- `electron-ax` / **下拉选项**（ax，2868ms）：菜单打开了但树里没有 MX Opt Three
-- `electron-ax` / **点按钮**（ax，4248ms）：status=menu:save count 4→4
-- `electron-ax` / **单行打字**（ax，4315ms）：status=menu:save
-- `electron-ax` / **复选**（ax，4119ms）：status=menu:save 期望 check:on
-- `electron-ax` / **下拉选项**（ax，2848ms）：菜单打开了但树里没有 MX Opt Three
-- `browser` / **点按钮**（ax，169ms）：树里没有 MX Button
-- `browser` / **单行打字**（ax，117ms）：没有 MX Field
-- `browser` / **多行打字（换行+中文）**（ax，164ms）：没有 MX Multi
-- `browser` / **复选**（ax，111ms）：没有 MX Check
-- `browser` / **单选**（ax，113ms）：没有 MX Radio B
-- `browser` / **下拉选项**（ax，116ms）：没有 MX Popup
-- `browser` / **滑块设值**（ax，143ms）：没有 MX Slider
-- `browser` / **滚到第 50 行并点它**（ax，174ms）：没有 MX List（或它没有 frame）
-- `browser` / **切标签页**（ax，135ms）：没有 MX Tab Two
-- `browser` / **拖拽**（ax，346ms）：拖拽的两端至少一端没有 frame
-- `browser` / **右键菜单**（ax，185ms）：没有 MX CtxPad
-- `browser` / **打开模态并关闭**（ax，113ms）：没有 MX Modal
-- `browser` / **菜单栏项**（ax/menubar，18ms）：MXActions 菜单里没有 MX Do Thing（0 项：）
-- `browser` / **快捷键 cmd+s**（menu_item，6220ms）：status=<none> method=menu_item item=File > Save Page As…
-- `browser` / **等 500ms 后出现的元素**（ax，11116ms）：没有 MX Delay
+- `appkit` / **下拉选项**（ax，6230ms）：status=check:off（从  选到 MX Opt Two）
+- `appkit` / **单行打字**（ax，4392ms）：status=clicked:button
+- `appkit` / **下拉选项**（ax，4306ms）：status=check:on（从  选到 MX Opt Two）
+- `swiftui` / **滑块设值**（ax，154ms）：ax_set_failed: AXValue on ref_202 returned AXError -25200 (attribute is not settable on this element). Use desktop_ax {op:"attributes"} to see what this element accepts.
+- `swiftui` / **滚到第 50 行并点它**（pointer/scroll，5007ms）：滚了 13 轮仍然没把第 50 行带进视口（行 y=1080，视口 351–441）
+- `swiftui` / **拖拽**（event_record，4461ms）：status=tab:two
+- `swiftui` / **下拉选项**（ax，5885ms）：status=check:off（从  选到 MX Opt Two）
+- `swiftui` / **单行打字**（ax，4626ms）：status=clicked:button
+- `tauri` / **复选**（ax，4252ms）：status=multi:29 期望 check:on
+- `tauri` / **单选**（ax，4741ms）：status=multi:29
+- `tauri` / **下拉选项**（ax，3293ms）：菜单打开了但树里没有 MX Opt Two
+- `tauri` / **滑块设值**（ax，106ms）：ax_set_ignored: ref_7414 accepted the AXValue write and did not keep it (the element ignores value writes). Do it the way a person would: desktop_do {ref, focus:true} then desktop_input — click + type
+- `tauri` / **滚到第 50 行并点它**（pointer/scroll，3239ms）：滚了 13 轮仍然没把第 50 行带进视口（行 y=1299，视口 318–410）
+- `tauri` / **拖拽**（event_record，4265ms）：status=tab:two
+- `tauri` / **菜单栏项**（ax/menubar，12ms）：MXActions 菜单里没有 MX Do Thing（0 项：）
+- `tauri` / **单行打字**（ax，4336ms）：status=clicked:button
+- `tauri` / **复选**（ax，4252ms）：status=clicked:button 期望 check:on
+- `tauri` / **下拉选项**（ax，3342ms）：菜单打开了但树里没有 MX Opt Two
+- `tauri` / **单行打字**（ax，4288ms）：status=clicked:button
+- `tauri` / **复选**（ax，4623ms）：status=clicked:button 期望 check:on
+- `tauri` / **下拉选项**（ax，3315ms）：菜单打开了但树里没有 MX Opt Two
+- `electron-ax` / **点按钮**（ax，4688ms）：status=provoke:off count 4→4
+- `electron-ax` / **单行打字**（ax，4808ms）：status=provoke:off
+- `electron-ax` / **多行打字（换行+中文）**（ax，4213ms）：status=provoke:off 期望 multi:29
+- `electron-ax` / **复选**（ax，4623ms）：status=provoke:off 期望 check:on
+- `electron-ax` / **单选**（ax，4663ms）：status=provoke:off
+- `electron-ax` / **下拉选项**（ax，3347ms）：菜单打开了但树里没有 MX Opt Three
+- `electron-ax` / **滑块设值**（ax，143ms）：ax_set_ignored: ref_7651 accepted the AXValue write and did not keep it (the element ignores value writes). Do it the way a person would: desktop_do {ref, focus:true} then desktop_input — click + type
+- `electron-ax` / **滚到第 50 行并点它**（ax（坐标点击不生效），5894ms）：滚了 0 轮到 frame=1351,322,205,19，坐标点击(event_record)送达但没选中；AX select 选中了 → provoke:off
+- `electron-ax` / **切标签页**（ax，4653ms）：status=provoke:off
+- `electron-ax` / **拖拽**（event_record，4308ms）：status=provoke:off
+- `electron-ax` / **右键菜单**（event_record，4740ms）：送达=rightclick:160,35 最终=rightclick:160,35
+- `electron-ax` / **打开模态并关闭**（ax，5801ms）：模态开了但树里没有 MX Confirm
+- `electron-ax` / **点按钮**（ax，4788ms）：status=menu:save count 4→4
+- `electron-ax` / **单行打字**（ax，4868ms）：status=menu:save
+- `electron-ax` / **复选**（ax，4628ms）：status=menu:save 期望 check:on
+- `electron-ax` / **下拉选项**（ax，3291ms）：菜单打开了但树里没有 MX Opt Three
+- `electron-ax` / **点按钮**（ax，4714ms）：status=menu:save count 4→4
+- `electron-ax` / **单行打字**（ax，4843ms）：status=menu:save
+- `electron-ax` / **复选**（ax，4659ms）：status=menu:save 期望 check:on
+- `electron-ax` / **下拉选项**（ax，3275ms）：菜单打开了但树里没有 MX Opt Three
+- `browser` / **点按钮**（ax，126ms）：树里没有 MX Button
+- `browser` / **单行打字**（ax，85ms）：没有 MX Field
+- `browser` / **多行打字（换行+中文）**（ax，126ms）：没有 MX Multi
+- `browser` / **复选**（ax，89ms）：没有 MX Check
+- `browser` / **单选**（ax，83ms）：没有 MX Radio B
+- `browser` / **下拉选项**（ax，88ms）：没有 MX Popup
+- `browser` / **滑块设值**（ax，111ms）：没有 MX Slider
+- `browser` / **滚到第 50 行并点它**（ax，133ms）：没有 MX List（或它没有 frame）
+- `browser` / **切标签页**（ax，84ms）：没有 MX Tab Two
+- `browser` / **拖拽**（ax，250ms）：拖拽的两端至少一端没有 frame
+- `browser` / **右键菜单**（ax，128ms）：没有 MX CtxPad
+- `browser` / **打开模态并关闭**（ax，84ms）：没有 MX Modal
+- `browser` / **菜单栏项**（ax/menubar，14ms）：MXActions 菜单里没有 MX Do Thing（0 项：）
+- `browser` / **快捷键 cmd+s**（menu_item，5322ms）：status=<none> method=menu_item item=File > Save Page As…
+- `browser` / **等 500ms 后出现的元素**（ax，9205ms）：没有 MX Delay
 - `browser` / **provoke:armed**（-，undefinedms）：打不开挑衅开关
-- `jvm` / **截图**（screencapture，28ms）：no on-screen window for pid 628 — it may be on another Space, minimized, or have only a menu-bar item. desktop_overview {other_spaces:true} says which.
-- `flutter` / **截图**（screencapture，28ms）：no on-screen window for pid 612 — it may be on another Space, minimized, or have only a menu-bar item. desktop_overview {other_spaces:true} says which.
-- `catalyst` / **截图**（screencapture，31ms）：no on-screen window for pid 97377 — it may be on another Space, minimized, or have only a menu-bar item. desktop_overview {other_spaces:true} says which.
+- `jvm` / **截图**（screencapture，23ms）：no on-screen window for pid 628 — it may be on another Space, minimized, or have only a menu-bar item. desktop_overview {other_spaces:true} says which.
+- `flutter` / **截图**（screencapture，31ms）：no on-screen window for pid 612 — it may be on another Space, minimized, or have only a menu-bar item. desktop_overview {other_spaces:true} says which.
+- `catalyst` / **截图**（screencapture，29ms）：no on-screen window for pid 31722 — it may be on another Space, minimized, or have only a menu-bar item. desktop_overview {other_spaces:true} says which.
 
 ### 走通了但抢了前台的格
 
-- `browser` / **wait_delayed**：这一格里前台有 11116ms 不在基线上（Google Chrome），翻 0 次，最长连续 11116ms，Space 变化 0 次
-- `browser` / **shortcut**：这一格里前台有 6220ms 不在基线上（Google Chrome），翻 0 次，最长连续 6220ms，Space 变化 0 次
-- `swiftui` / **provoke:popup**：这一格里前台有 5878ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 5878ms，Space 变化 0 次
-- `tauri` / **hold+provoke:type_single**：这一格里前台有 4393ms 不在基线上（Safari），翻 0 次，最长连续 4393ms，Space 变化 0 次
-- `tauri` / **hold+provoke:checkbox**：这一格里前台有 4181ms 不在基线上（Safari），翻 0 次，最长连续 4181ms，Space 变化 0 次
-- `tauri` / **provoke:checkbox**：这一格里前台有 4144ms 不在基线上（Safari），翻 0 次，最长连续 4144ms，Space 变化 0 次
-- `tauri` / **provoke:type_single**：这一格里前台有 3460ms 不在基线上（Safari），翻 1 次，最长连续 3460ms，Space 变化 0 次
-- `tauri` / **hold+provoke:popup**：这一格里前台有 2886ms 不在基线上（Safari），翻 0 次，最长连续 2886ms，Space 变化 0 次
-- `tauri` / **provoke:popup**：这一格里前台有 2850ms 不在基线上（Safari），翻 0 次，最长连续 2850ms，Space 变化 0 次
-- `jvm` / **stage_move_back**：这一格里前台有 1495ms 不在基线上（WebStorm），翻 1 次，最长连续 1495ms，Space 变化 5 次
-- `flutter` / **stage_move_back**：这一格里前台有 1252ms 不在基线上（WeCom），翻 1 次，最长连续 1252ms，Space 变化 5 次
-- `swiftui` / **hold+provoke:type_single**：这一格里前台有 935ms 不在基线上（aom-mx-swiftui），翻 2 次，最长连续 935ms，Space 变化 0 次
-- `swiftui` / **provoke:click_button**：这一格里前台有 858ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 858ms，Space 变化 0 次
-- `swiftui` / **provoke:type_single**：这一格里前台有 769ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 769ms，Space 变化 0 次
-- `appkit` / **provoke:popup**：这一格里前台有 744ms 不在基线上（aom-mx-appkit），翻 0 次，最长连续 744ms，Space 变化 0 次
-- `swiftui` / **provoke:checkbox**：这一格里前台有 486ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 486ms，Space 变化 0 次
-- `appkit` / **provoke:click_button**：这一格里前台有 400ms 不在基线上（aom-mx-appkit），翻 0 次，最长连续 400ms，Space 变化 0 次
-- `appkit` / **provoke:type_single**：这一格里前台有 362ms 不在基线上（aom-mx-appkit），翻 0 次，最长连续 362ms，Space 变化 0 次
-- `browser` / **drag**：这一格里前台有 346ms 不在基线上（Google Chrome），翻 0 次，最长连续 346ms，Space 变化 0 次
-- `swiftui` / **provoke:read_window**：这一格里前台有 265ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 265ms，Space 变化 0 次
+- `browser` / **wait_delayed**：这一格里前台有 9205ms 不在基线上（Google Chrome），翻 0 次，最长连续 9205ms，Space 变化 0 次
+- `appkit` / **provoke:popup**：这一格里前台有 6230ms 不在基线上（aom-mx-appkit），翻 0 次，最长连续 6230ms，Space 变化 0 次
+- `swiftui` / **provoke:popup**：这一格里前台有 5885ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 5885ms，Space 变化 0 次
+- `browser` / **shortcut**：这一格里前台有 5322ms 不在基线上（Google Chrome），翻 0 次，最长连续 5322ms，Space 变化 0 次
+- `tauri` / **hold+provoke:checkbox**：这一格里前台有 4623ms 不在基线上（Safari），翻 0 次，最长连续 4623ms，Space 变化 0 次
+- `tauri` / **hold+provoke:type_single**：这一格里前台有 4288ms 不在基线上（Safari），翻 0 次，最长连续 4288ms，Space 变化 0 次
+- `tauri` / **provoke:checkbox**：这一格里前台有 4252ms 不在基线上（Safari），翻 0 次，最长连续 4252ms，Space 变化 0 次
+- `tauri` / **provoke:type_single**：这一格里前台有 3767ms 不在基线上（Safari），翻 1 次，最长连续 3767ms，Space 变化 0 次
+- `tauri` / **provoke:popup**：这一格里前台有 3342ms 不在基线上（Safari），翻 0 次，最长连续 3342ms，Space 变化 0 次
+- `tauri` / **hold+provoke:popup**：这一格里前台有 3315ms 不在基线上（Safari），翻 0 次，最长连续 3315ms，Space 变化 0 次
+- `swiftui` / **hold+provoke:type_single**：这一格里前台有 1135ms 不在基线上（aom-mx-swiftui/pid0），翻 3 次，最长连续 1135ms，Space 变化 0 次
+- `appkit` / **hold+provoke:type_single**：这一格里前台有 971ms 不在基线上（aom-mx-appkit），翻 2 次，最长连续 971ms，Space 变化 0 次
+- `flutter` / **stage_move_back**：这一格里前台有 957ms 不在基线上（WeCom），翻 1 次，最长连续 957ms，Space 变化 5 次
+- `jvm` / **stage_move_back**：这一格里前台有 952ms 不在基线上（WebStorm），翻 1 次，最长连续 952ms，Space 变化 5 次
+- `appkit` / **provoke:click_button**：这一格里前台有 887ms 不在基线上（aom-mx-appkit），翻 0 次，最长连续 887ms，Space 变化 0 次
+- `swiftui` / **provoke:click_button**：这一格里前台有 825ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 825ms，Space 变化 0 次
+- `swiftui` / **provoke:type_single**：这一格里前台有 654ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 654ms，Space 变化 0 次
+- `swiftui` / **provoke:checkbox**：这一格里前台有 539ms 不在基线上（aom-mx-swiftui），翻 0 次，最长连续 539ms，Space 变化 0 次
+- `appkit` / **provoke:checkbox**：这一格里前台有 338ms 不在基线上（aom-mx-appkit），翻 0 次，最长连续 338ms，Space 变化 0 次
+- `appkit` / **provoke:type_single**：这一格里前台有 302ms 不在基线上（aom-mx-appkit），翻 0 次，最长连续 302ms，Space 变化 0 次
 
 ### 最慢的十格
 
-- 11116ms — `browser` / **等 500ms 后出现的元素**（ax，而且没成）
-- 6220ms — `browser` / **快捷键 cmd+s**（menu_item，而且没成）
-- 6054ms — `swiftui` / **滚到第 50 行并点它**（pointer/scroll，而且没成）
-- 5897ms — `electron-ax` / **滚到第 50 行并点它**（ax（坐标点击不生效），而且没成）
-- 5878ms — `swiftui` / **下拉选项**（ax，而且没成）
-- 5441ms — `jvm` / **stage_move_back**（ax）
-- 5338ms — `electron-ax` / **打开模态并关闭**（ax，而且没成）
-- 4899ms — `swiftui` / **拖拽**（event_record，而且没成）
-- 4499ms — `swiftui` / **单行打字**（ax，而且没成）
-- 4443ms — `electron-ax` / **单行打字**（ax，而且没成）
+- 9205ms — `browser` / **等 500ms 后出现的元素**（ax，而且没成）
+- 6230ms — `appkit` / **下拉选项**（ax，而且没成）
+- 5894ms — `electron-ax` / **滚到第 50 行并点它**（ax（坐标点击不生效），而且没成）
+- 5885ms — `swiftui` / **下拉选项**（ax，而且没成）
+- 5801ms — `electron-ax` / **打开模态并关闭**（ax，而且没成）
+- 5322ms — `browser` / **快捷键 cmd+s**（menu_item，而且没成）
+- 5007ms — `swiftui` / **滚到第 50 行并点它**（pointer/scroll，而且没成）
+- 4868ms — `electron-ax` / **单行打字**（ax，而且没成）
+- 4843ms — `electron-ax` / **单行打字**（ax，而且没成）
+- 4808ms — `electron-ax` / **单行打字**（ax，而且没成）
 
 
 ## 读表的几点（手写，`test/matrix.mjs --md` 不会冲掉这一段）

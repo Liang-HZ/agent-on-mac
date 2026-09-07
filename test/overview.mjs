@@ -26,7 +26,7 @@
 import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, sleep, check, failures, skips, ROOT } from "./lib/client.mjs";
+import { startClient, sleep, check, failures, skips, ROOT, frontFromList } from "./lib/client.mjs";
 import { reapOrphans } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
@@ -55,7 +55,7 @@ if (!health.axTrusted) {
 // inside it would fail a suite that did nothing wrong.
 async function frontmostNow() {
   for (let i = 0; i < 15; i++) {
-    const n = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+    const n = frontFromList(await c.tool("desktop_app", { op: "list" }))?.name;
     if (n) return n;
     await sleep(200);
   }

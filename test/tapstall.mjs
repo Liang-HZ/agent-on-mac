@@ -174,7 +174,10 @@ async function ensureFront(tries = 16) {
   for (let i = 0; i < tries; i++) {
     await call("activate", { pid: fixture.pid });
     await sleep(400);
-    f = (await call("apps")).data?.apps?.find((a) => a.frontmost);
+    // 顶层 `frontmost` 优先：`apps` 只列 `.regular` 的应用，而前台可以是一个 accessory
+    // 应用（`--bg` 下这个 fixture 本身就是），那时按列表找永远找不到。
+    const d = (await call("apps")).data;
+    f = d?.frontmost ?? d?.apps?.find((a) => a.frontmost);
     if (/fixture/i.test(f?.name || "")) return f;
   }
   return f;
@@ -191,17 +194,36 @@ if (!ready) {
 } else {
   // 1) INVARIANT: a short stall must not let the user's keystroke through.
   if (await focusField()) {
-    const d0 = await tapDiag();
-    await call("test_stall_main", { ms: 1200 });
-    await sleep(150); // let the stall actually begin
-    const wPosted = postUserEvent("key W", "aom-fixture");
+    // 「拿到前台」和「投出去」之间还有一段，守卫会在那一段里把前台还给用户的应用，
+    // 于是 `--expect-front` 拒投、整条断言静默跳过（实测：全量里 `tapstall:1` 那一条
+    // 就是它）。**跳过不是绿**，而这里的前置条件是可以重建的：整套「重新激活 → 起
+    // 一段 stall → 立刻投」重来几轮就行。机器空闲这件事上面已经判过，所以几轮之后
+    // 还投不出去就是一件该查的事，红在这里，并说出每一轮前台是谁。
+    let d0 = await tapDiag();
+    let wPosted = false;
+    const seenFront = [];
+    for (let i = 0; i < 6 && !wPosted; i++) {
+      const f = await ensureFront(4);
+      seenFront.push(f?.name ?? null);
+      if (!/fixture/i.test(f?.name || "")) continue;
+      await focusField();
+      d0 = await tapDiag();
+      await call("test_stall_main", { ms: 1200 });
+      await sleep(150); // let the stall actually begin
+      wPosted = postUserEvent("key W", "aom-fixture");
+      if (!wPosted) await sleep(1300); // 让这一段 stall 走完再重来
+    }
+    check(
+      "precondition: 合成的那一下用户按键真的投出去了（每投一次前重新激活一次）",
+      wPosted, `六轮里前台依次是 ${JSON.stringify(seenFront)}`
+    );
     await sleep(1700); // outlast the stall before reading back
     const d1 = await tapDiag();
     const after = await fieldState();
     check("the field is readable after the stall (precondition)", after !== null);
     const stillW = await fixtureStillFront();
     if (!wPosted) {
-      skip("the block holds while the main thread is stalled - guard refused (front changed)");
+      // 上面那条已经红了；下面这条依赖它，没有可断言的现场
     } else if (!stillW.ok && (d1.swallowed - d0.swallowed) === 0) {
       // 看见了没吞 + 前台已经不是 fixture = 拦截按设计让路，不是失守。
       skip(`the block holds while the main thread is stalled — 这一段里 fixture 丢了前台`

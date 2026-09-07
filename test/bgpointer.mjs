@@ -13,7 +13,7 @@ import { spawn, execSync } from "node:child_process";
 import { existsSync, statSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startClient, sleep, check, skipHid, failures, skips, ROOT } from "./lib/client.mjs";
+import { startClient, sleep, check, skipHid, failures, skips, ROOT, frontFromList } from "./lib/client.mjs";
 import { reapOrphans } from "./lib/procs.mjs";
 
 // 隔离的状态目录，理由和 resilience/destructive 一样：坐标点击要过危险操作闸门，
@@ -48,7 +48,7 @@ const status = async () => {
   return (r.texts || []).find((t) => t.startsWith("status:")) ?? "";
 };
 const frontmost = async () =>
-  (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+  frontFromList(await c.tool("desktop_app", { op: "list" }))?.name;
 
 const health = await c.tool("desktop_app", { op: "status" });
 if (!health.axTrusted) {
@@ -274,10 +274,15 @@ if (panelRect.length === 4 && health.backgroundPointer === "available") {
     skips();
     console.log("skip 截图选窗 — 没有屏幕录制授权");
   } else {
+    // 判据是**哪一扇窗**，不是这台机器的缩放。原来写死 960x696（480×348 @2x），
+    // 于是窗口落在一块 1x 显示器上时（外接显示器、或者机器此刻的主显示器是一块虚拟屏）
+    // 这条就红，红的理由和它要验的事情毫无关系。现在按「窗口的点尺寸 × 这块屏的缩放」
+    // 判，1x 和 2x 都算对，而那块浮层（400×140 点）在任何缩放下都不会被误判成它。
+    const scale = s.width && s.height ? s.width / 480 : 0;
     check(
-      "无 ref 的截图截的是应用的窗口（480x348 @2x），不是浮在上面的那块面板（400x140）",
-      s.width === 960 && s.height === 696,
-      `${s.width}x${s.height}（面板会是 800x280）`
+      "无 ref 的截图截的是应用的窗口（480x348 点），不是浮在上面的那块面板（400x140 点）",
+      (scale === 1 || scale === 2) && s.height === 348 * scale,
+      `${s.width}x${s.height} → 缩放 ${scale}（面板在同样缩放下会是 ${400 * (scale || 1)}x${140 * (scale || 1)}）`
     );
   }
 }
@@ -432,12 +437,23 @@ offlist.kill();
   const probe = spawn(PROBE, ["300,320,520,380"], { stdio: ["ignore", "pipe", "inherit"] });
   probe.stdout.on("data", (d) =>
     String(d).split("\n").filter(Boolean).forEach((l) => seen.push(l)));
-  await sleep(1600);
   const P = { pid: probe.pid };
   const frame = async () => (await c.tool("desktop_app", { op: "windows", ...P })).windows?.[0]?.frame;
-  const f0 = await frame();
+  // 定睡 1600ms 取一次，机器忙的时候探针还没开出窗口，于是整段静默跳过——**跳过不是绿**，
+  // 而这是我们自己 spawn 的进程，它开不出窗口是一件该查的事，不是环境条件。
+  // 轮询到位再取样（上限 15s），到不了就红，并说清是没起来还是起来了读不到。
+  let f0 = null;
+  for (let i = 0; i < 60 && !Array.isArray(f0); i++) {
+    await sleep(250);
+    f0 = await frame();
+  }
+  check(
+    "precondition: 拖拽探针开出窗口了（我们自己 spawn 的进程，读不到就是该查的事）",
+    Array.isArray(f0),
+    `probe pid ${probe.pid} exit=${probe.exitCode} · 它自己报的行：${JSON.stringify(seen.slice(0, 3))}`
+  );
   if (!Array.isArray(f0)) {
-    skipHid("事件记录拖标题栏 — 探针窗口没读出来");
+    // 上面那条已经红了；下面几条依赖它，没有可断言的现场
   } else {
     const mark = seen.length;
     const from = { x: f0[0] + f0[2] / 2, y: f0[1] + 10 };   // 标题栏中点 +10px

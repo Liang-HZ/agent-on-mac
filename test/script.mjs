@@ -11,15 +11,19 @@
 //     和我们已有的应用级同意同构：拒绝要能认出来，且要说清楚是谁拒的。
 //   · 脚本正文是 agent 写的，但**返回值是应用给的**——必须带 _fromApp 标注。
 import { execSync, spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { startClient, sleep, check, failures, skips, skipHid, ROOT } from "./lib/client.mjs";
+import { startClient, sleep, check, failures, skips, ROOT } from "./lib/client.mjs";
 import { reapOrphans } from "./lib/procs.mjs";
+
+/// 造出来的那个「有脚本字典、从没被脚本化过」的样本（见下面 Automation 授权闸那一段）。
+/// 在这里声明，收尾才收得到它。
+let scriptable = null;
 
 // 需要一个「正在跑、但没有脚本字典」的应用来验反面，fixture 正好是。
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
 if (existsSync(FIXTURE)) {
-  reapOrphans(["aom-fixture"]);
+  reapOrphans(["aom-fixture", "AomScriptable"]);
   var fixture = spawn(FIXTURE, [], { stdio: "ignore" });
   await sleep(1200);
 }
@@ -167,10 +171,42 @@ check(
     if (cap.scriptable === true && cap.automation === "undetermined") { victim = { ...a, cap }; break; }
   }
   if (!victim) {
-    console.log("SKIP automation 授权闸 — 本机没有「有脚本字典且从没被脚本化过」的应用在跑"
-      + "（唯一的造法是 tccutil reset AppleEvents，那是改本机安全设置，不做）");
-    skipHid("automation 授权闸 — 本机找不到一个从没被脚本化过的可脚本应用");
-  } else {
+    // 本机此刻没有现成的样本，就**造一个**。以前这里是整段跳过，而跳过和通过在输出里
+    // 长得差不多——这一段验的又恰恰是「不去触发那扇抢前台的授权面板」，最不该静默。
+    //
+    // 样本是一个最小 .app：Info.plist 里 `NSAppleScriptEnabled = true`（`scriptCapabilities`
+    // 读的就是它），bundle id 是这个项目专用的一个，从没被授权过 → `automation` 恒为
+    // `undetermined`。造它不会引发任何面板：产品在发出第一条 Apple Event 之前就拒绝了。
+    const bundle = join(ROOT, "bin", "AomScriptable.app");
+    const macos = join(bundle, "Contents", "MacOS");
+    mkdirSync(macos, { recursive: true });
+    writeFileSync(join(bundle, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>AomScriptable</string>
+  <key>CFBundleIdentifier</key><string>org.agent-on-mac.fixture.scriptable</string>
+  <key>CFBundleName</key><string>AomScriptable</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSUIElement</key><true/>
+  <key>NSAppleScriptEnabled</key><true/>
+</dict></plist>
+`);
+    const exe = join(macos, "AomScriptable");
+    const src = join(ROOT, "test/fixture/scriptable.swift");
+    if (!existsSync(exe) || statSync(exe).mtimeMs < statSync(src).mtimeMs) {
+      execSync(`swiftc -O -swift-version 5 -framework AppKit -o "${exe}" "${src}"`, { stdio: "inherit" });
+    }
+    scriptable = spawn(exe, [], { stdio: "ignore" });
+    await sleep(1800);
+    const cap = await c.tool("desktop_script", { pid: scriptable.pid, op: "capabilities" });
+    check(
+      "造出来的样本确实是「有脚本字典、从没被脚本化过」的那种应用",
+      cap.scriptable === true && cap.automation === "undetermined",
+      JSON.stringify(cap).slice(0, 240)
+    );
+    victim = { name: "AomScriptable", pid: scriptable.pid, cap };
+  }
+  {
     check("capabilities 不弹面板就能报出 automation 状态，并说出授权记在谁头上",
       victim.cap.automation === "undetermined" && typeof victim.cap.automationHost === "string"
         && victim.cap.automationHost.length > 0,
@@ -195,6 +231,7 @@ check(
 }
 
 if (typeof fixture !== "undefined") fixture.kill();
+try { scriptable?.kill(); } catch {}
 c.kill();
 console.log(failures() ? `\n${failures()} failed` : `\nall passed${skips() ? `, ${skips()} skipped` : ""}`);
 process.exit(failures() ? 1 : 0);

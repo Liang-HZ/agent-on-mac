@@ -107,9 +107,29 @@ if (!/fixture/i.test(front || "")) {
     const px = sx + Math.floor(sw / 2);
     const py = sy + Math.floor(sh / 2);
 
-    const posted = postUserEvent(`click ${px} ${py}`, "aom-fixture");
+    // 护栏要的是「投递那一刻 fixture 就在前台」。而被托管的应用**不会自己留在前台**：
+    // 闸门挡住它自抢，毫秒级守卫在「agent 要的前台」那个标记过期之后就把前台还给用户
+    // 那个应用。上面那个循环拿到的前台，到这里往往已经不在了——`postUserEvent` 自己的
+    // 四次重试之间不重新 activate，于是四次全被护栏拒，整段静默跳过（实测：全量第一遍
+    // 就跳了这一条，而它验的正是「拦下来之后要说话」）。
+    // 所以每投一次之前重新 activate 一次；八轮还拿不到就**红**，并说出每一轮前台是谁——
+    // 机器此刻是空闲的（上面已经判过），拿不到前台就是一件该查的事，不是一次跳过。
+    let posted = false;
+    const seen = [];
+    for (let i = 0; i < 8 && !posted; i++) {
+      await c.tool("desktop_app", { op: "activate", ...APP });
+      await sleep(350);
+      const f = frontmostName();
+      seen.push(f);
+      if (!/fixture/i.test(f || "")) continue;
+      posted = postUserEvent(`click ${px} ${py}`, "aom-fixture");
+    }
+    check(
+      "前提：合成的那一下用户点击真的投出去了（每投一次前先把 fixture 重新激活一次）",
+      posted, `八轮里前台依次是 ${JSON.stringify(seen)}`
+    );
     if (!posted) {
-      skipHid("拦截提示用例 — 守卫拒绝了合成点击");
+      // 上面那条已经红了；下面几条依赖它，没有可断言的现场
     } else {
       await sleep(700);
       const after = await held();
@@ -174,12 +194,23 @@ if (!/fixture/i.test(front || "")) {
       // 过期之后毫秒级守卫就把前台还给用户的应用（那正是它该做的）。不重新要一次，
       // `--expect-front` 会拒掉这一发，整条用例静默跳过——实测（2026-09-05）单跑
       // 与全量各撞到一次 `按键记账用例 — 守卫拒绝了合成按键`。
-      for (let i = 0; i < 8; i++) {
+      // 和上面那条一样：拿到前台和投出去之间还有一段，守卫会在那一段里把前台还回去。
+      // 所以**每投一次之前**都重新 activate 一次，而不是先循环拿到前台再投一次。
+      let keyPosted = false;
+      const seenK = [];
+      for (let i = 0; i < 8 && !keyPosted; i++) {
         await c.tool("desktop_app", { op: "activate", ...APP });
         await sleep(300);
-        if (/fixture/i.test(frontmostName() || "")) break;
+        const f = frontmostName();
+        seenK.push(f);
+        if (!/fixture/i.test(f || "")) continue;
+        keyPosted = postUserEvent("key A", "aom-fixture");
       }
-      if (postUserEvent("key A", "aom-fixture")) {
+      check(
+        "前提：合成的那一下用户按键真的投出去了（每投一次前先把 fixture 重新激活一次）",
+        keyPosted, `八轮里前台依次是 ${JSON.stringify(seenK)}`
+      );
+      if (keyPosted) {
         await sleep(600);
         const afterKey = await held();
         check(
@@ -187,8 +218,6 @@ if (!/fixture/i.test(front || "")) {
           (afterKey?.userBlocked ?? 0) > beforeKeys,
           JSON.stringify({ before: beforeKeys, after: afterKey?.userBlocked })
         );
-      } else {
-        skipHid("按键记账用例 — 守卫拒绝了合成按键");
       }
     }
   }

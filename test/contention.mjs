@@ -211,10 +211,14 @@ check(
 const winner = la.ok ? A : B;
 const other = la.ok ? B : A;
 await sleep(1200);
+// 只数**这个套件自己起的那两个 helper** 的覆盖层。这台机器上常常同时有别的 agent
+// 会话，它们的 helper 也叫 `axd`，托管中同样会在屏上留下遮罩和角标——按名字数会把
+// 别人的窗口算进来，于是「至多一套」在一台正常使用的机器上永远为假。zorder 的行尾是 pid。
+const ourPids = [A.h.pid, B.h.pid];
 const overlays = execSync(`"${ZORDER}"`)
   .toString()
   .split("\n")
-  .filter((l) => /^axd /.test(l));
+  .filter((l) => /^axd /.test(l) && ourPids.some((p) => l.endsWith(` ${p}`)));
 // At most ONE set. Duplicate custody put four overlay windows on one window (a
 // scrim and a chip from each agent), so that is the number this rules out. Zero is
 // not a failure here: the overlay is only drawn once the target's AX window

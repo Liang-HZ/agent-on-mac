@@ -290,8 +290,17 @@ check(
 // 反向那一半，必须同样成立：应用真的没了，锁就得摘掉。少了这条，"别摘锁"可以
 // 用"永远不摘"来满足，而孤儿遮罩配一个还活着的键盘拦截比原来的毛病更糟。
 blindFixture.kill("SIGKILL");
-await sleep(2000);
-const afterExit = await blind.tool("desktop_session", { op: "status" });
+// 定睡取样会红在机器忙的时候：收割器每 0.4s 跑一次，但它要先等进程真的被内核回收，
+// 而 SIGKILL 之后那一步不是同步的。**轮询到位再取样**，到不了才红——和 continuity 里
+// 那条锁恢复断言同一个教训（定睡 2800ms 撞到过一次「其实回来了，只是晚了」）。
+let afterExit = await blind.tool("desktop_session", { op: "status" });
+{
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline && (afterExit.locks || []).length > 0) {
+    await sleep(250);
+    afterExit = await blind.tool("desktop_session", { op: "status" });
+  }
+}
 check(
   "应用真的退出时，锁照样被摘掉（缝只蒙住进程表，没蒙住内核）",
   (afterExit.locks || []).length === 0,

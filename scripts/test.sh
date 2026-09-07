@@ -259,7 +259,7 @@ BG_ONLY=0
 # 把前台还给用户那个应用——没有这一句时实测它会一直待到整轮结束（**86 秒**）。
 # frontgate 在这里是**故意的**：它证明的就是「用户的前台不动」——一个必须占前台才能跑的
 # 「不占前台」验收自相矛盾。它只碰自己 spawn 的挑衅 fixture 和自己 open 的应用。
-BG_SUITES="smoke installer primitives overview reach seam script bgpointer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent axflake web stage matrix frontgate axgeom keyfence blindlocks procstate"
+BG_SUITES="smoke installer primitives overview reach seam script bgpointer e2e-controls resilience efficiency trace tiering destructive contention continuity untrusted appconsent axflake web stage matrix frontgate axgeom keyfence blindlocks procstate sections effect pipinput"
 FG_SUITES="e2e takeover tapstall multidisplay focus intercept keyhold"
 
 if [ "$BG_ONLY" = "1" ]; then
@@ -296,11 +296,17 @@ fi
 #                               下一个套件的读全部超时，长得和这条分支要修的 bug 一样
 #   aom-provoke / aom-fsample   frontgate 的挑衅 fixture（每 300ms 抢一次前台）与采样器
 #   aom-seam* / aom-remote*     接缝那几个
+#   aom-sections                侧门子树那个（自报 AXSections 的窗口）
+#   aom-inert                   「答应了不做事」那个（自绘控件 / 不可操作节点 / 散文本）
+#   aom-fixture-pip             画中画转发那套搬上舞台的那扇窗
+#   aom-stagealert              开在舞台上的「外来对话框」——活过套件会一直挡在舞台上
+#   AomScriptable               Automation 授权闸那一段自己造的、有脚本字典的最小 .app
 cleanup() {
   node test/lib/procs.mjs reap \
     aom-fixture aom-fixture-b aom-fixture-c aom-fixture-stage aom-cover aom-dragprobe \
     aom-blindwindows aom-wedged aom-provoke aom-provoke-a aom-provoke-b aom-fsample \
-    aom-seamfixture aom-seamchild aom-remoteseam aom-remoterender 2>/dev/null
+    aom-seamfixture aom-seamchild aom-remoteseam aom-remoterender \
+    aom-sections aom-inert aom-fixture-pip aom-stagealert AomScriptable 2>/dev/null
   osascript -e 'tell application "TextEdit" to close every window saving no' \
             -e 'tell application "TextEdit" to quit' 2>/dev/null
   sleep 1.2

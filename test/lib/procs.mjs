@@ -67,8 +67,13 @@ export function findOrphans(names, { exclude = [] } = {}) {
     // axd 永远不在收割范围里：一个跑着的 helper 可能属于用户此刻的 agent 会话。
     if (name === "axd") continue;
     // 路径形如 `<某个检出>/bin/<名字>`。相对路径的两种写法也认（spawn 时给的是什么，
-    // `ps -o comm=` 里就是什么）。
-    if (!(path.endsWith(`/bin/${name}`) || path === `bin/${name}` || path === `./bin/${name}`)) continue;
+    // `ps -o comm=` 里就是什么）。打成 .app 包的 fixture 多一层壳，判据还是同一条：
+    // 「套件自己建进这个检出的 bin/ 里的东西」。
+    const bare = path.endsWith(`/bin/${name}`) || path === `bin/${name}` || path === `./bin/${name}`;
+    const bundled = path.endsWith(`/bin/${name}.app/Contents/MacOS/${name}`)
+      || path === `bin/${name}.app/Contents/MacOS/${name}`
+      || path === `./bin/${name}.app/Contents/MacOS/${name}`;
+    if (!bare && !bundled) continue;
     if (Number(ppid) !== 1) continue;
     out.push({ pid: Number(pid), path });
   }

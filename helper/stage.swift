@@ -106,6 +106,21 @@ func stageSerial(width: Int, height: Int, hiDPI: Bool) -> UInt32 {
   UInt32(truncatingIfNeeded: (width &* 4096 &+ height) &* 2 &+ (hiDPI ? 1 : 0))
 }
 
+/// 此刻已经在用的舞台序列号。
+///
+/// 这台机器上可以同时有好几个会话，每个会话一块舞台。序列号按几何算（上面那条），
+/// 于是**两个会话要同样大的舞台就会撞身份**——实测（2026-09-07）：一个会话已经持有
+/// 1920×1080 的舞台时，另一个会话要 1920×1080，`-[CGVirtualDisplay initWithDescriptor:]`
+/// 直接返回 nil，而错误里说的是「描述符里少了什么」——完全指错了方向。
+/// 所以身份要在**活着的显示器**里避让：从几何那个值起步，撞上就 +1。
+func stageSerialsInUse() -> Set<UInt32> {
+  var out: Set<UInt32> = []
+  for id in StageManager.activeDisplayIDs() where StageManager.isStageDisplay(id) {
+    out.insert(CGDisplaySerialNumber(id))
+  }
+  return out
+}
+
 /// 在**当前进程**里建一块虚拟显示器，逐级探测，任何一级不成立就抛 stage_unavailable。
 /// 只有舞台宿主进程调它——见 stageHostMain。
 func createVirtualDisplayInProcess(width: Int, height: Int, hiDPI: Bool) throws
@@ -119,6 +134,15 @@ func createVirtualDisplayInProcess(width: Int, height: Int, hiDPI: Bool) throws
   let w = max(640, min(width, 7680)), h = max(480, min(height, 4320))
   // 描述符和设置都是普通 @property，KVC 写得进去；点/尺寸包成 NSValue 由 KVC 拆箱。
   // 这一整套都是必需的：实测只给 name/maxPixels 时 initWithDescriptor: 返回 nil。
+  // 身份先避让已经在用的（见 stageSerialsInUse）：同一台机器上别的会话的舞台占着
+  // 同一个序列号时，initWithDescriptor: 会直接返回 nil。
+  let inUse = stageSerialsInUse()
+  var serial = stageSerial(width: w, height: h, hiDPI: hiDPI)
+  var bumped = 0
+  while inUse.contains(serial), bumped < 32 {
+    serial &+= 1
+    bumped += 1
+  }
   let desc = (api.descriptorClass as! NSObject.Type).init()
   let mmW = 500.0 * Double(w) / 1920.0  // 物理尺寸按 1920 宽 ≈ 500mm 给，不给会算出离谱的 DPI
   let props: [(String, Any)] = [
@@ -135,7 +159,7 @@ func createVirtualDisplayInProcess(width: Int, height: Int, hiDPI: Bool) throws
     // 就在那份 plist 里）。A/B：同身份要 1920×1080 → 1600×900；换一个没用过的 serial
     // → 1920×1080（两次都是）。按几何算 serial 兼顾两头：同一尺寸的身份是稳定的
     // （plist 不会每次建舞台就长一条），不同尺寸各有自己的身份（要多大就是多大）。
-    ("serialNum", NSNumber(value: stageSerial(width: w, height: h, hiDPI: hiDPI))),
+    ("serialNum", NSNumber(value: serial)),
     ("sizeInMillimeters", NSValue(size: NSSize(width: mmW, height: mmW * Double(h) / Double(w)))),
     ("redPrimary", NSValue(point: NSPoint(x: 0.64, y: 0.33))),
     ("greenPrimary", NSValue(point: NSPoint(x: 0.30, y: 0.60))),
@@ -147,9 +171,16 @@ func createVirtualDisplayInProcess(width: Int, height: Int, hiDPI: Bool) throws
     throw HelperError("stage_unavailable: CGVirtualDisplayDescriptor has no setter for \(k) on this macOS")
   }
   guard let vd = api.makeDisplay(descriptor: desc) else {
-    throw HelperError(
-      "stage_unavailable: -[CGVirtualDisplay initWithDescriptor:] returned nil — this macOS wants "
-        + "something in the descriptor this build does not set")
+    var msg = "stage_unavailable: -[CGVirtualDisplay initWithDescriptor:] returned nil"
+    if !inUse.isEmpty {
+      msg += " — \(inUse.count) stage display(s) are already active on this machine "
+      msg += "(serials \(inUse.sorted().map(String.init).joined(separator: ", ")); this one asked "
+      msg += "for \(serial) after \(bumped) bump(s)). Another agent session may be holding one; "
+      msg += "each stage needs an identity of its own."
+    } else {
+      msg += " — this macOS wants something in the descriptor this build does not set"
+    }
+    throw HelperError(msg)
   }
   guard let mode = api.makeMode(width: UInt32(w), height: UInt32(h), refresh: 60) else {
     throw HelperError("stage_unavailable: -[CGVirtualDisplayMode initWithWidth:height:refreshRate:] returned nil")
@@ -325,11 +356,265 @@ struct SpaceBridge {
   }
 }
 
-/// 舞台画中画：NON-ACTIVATING 的浮动面板，和 ConfirmPanel 同一条硬规矩——绝不成为
-/// key/main，点它不会把 helper 抬到前台、不会把用户正看着的应用挤出前台。
+/// 舞台画中画：NON-ACTIVATING 的浮动面板。硬规矩只有一条——**绝不改变前台应用**。
+///
+/// 它和 ConfirmPanel 的区别在键盘：画中画要能把用户的按键转给舞台上的窗口，而
+/// `keyDown` 只送给 key window，所以它必须**能**成为 key。非激活面板做得到这件事而
+/// 不动前台：实测（本机，用户前台停在 WeChat）`makeKeyAndOrderFront` 之后面板
+/// `isKeyWindow=true`、`keyDown` 照常送到，`NSWorkspace.frontmostApplication` 在之前、
+/// 之中、之后三次采样都还是 WeChat。
+///
+/// `canBecomeMain` 仍然是 false，而 key 是**要来的、不是白拿的**：`wantsKey` 默认
+/// false，只有用户在镜像里点过一下才打开。不这样的话，用户随手点一下面板边框就把
+/// 键盘从他自己的应用那里拿走了——那和抢前台一样讨厌，只是更难看出来。
 final class StagePanel: NSPanel {
-  override var canBecomeKey: Bool { false }
+  /// 见上：只有用户在镜像里点过之后才允许成为 key。
+  var wantsKey = false
+  override var canBecomeKey: Bool { wantsKey }
   override var canBecomeMain: Bool { false }
+  override func sendEvent(_ event: NSEvent) {
+    StageInput.note(event, panel: self)
+    super.sendEvent(event)
+  }
+}
+
+/// 画中画收到过什么、落在哪、有没有被转出去。
+///
+/// 「面板点不动」这句话，光靠猜是回答不了的：一发点击可能压根没送到这个进程、可能
+/// 送到了却落在留白上、可能落对了地方而舞台上那一点没有窗口。这三种都长成同一个样子。
+/// 所以面板把每一发指点/按键事件都记一条，`desktop_session {op:"stage", stage:"status"}`
+/// 的 `pip.input` 原样报出来——下次再出现同样的话，看的是数据，不是推测。
+enum StageInput {
+  struct Entry {
+    let at: Date
+    let kind: String
+    let inWindow: CGPoint
+    let hit: String
+    let stagePoint: CGPoint?
+    let target: String
+    let delivered: Bool
+    /// 从面板收到这一发到投递返回花了多久。转发这条路值不值得用，看的是这个数。
+    let ms: Double
+    let why: String
+  }
+  private static let lock = NSLock()
+  private static var entries: [Entry] = []
+  private static let cap = 24
+
+  static func record(_ e: Entry) {
+    lock.lock(); defer { lock.unlock() }
+    entries.append(e)
+    if entries.count > cap { entries.removeFirst(entries.count - cap) }
+  }
+
+  /// 面板自己收到的一发事件。`delivered` 这一层只说"送到了面板"，转发的结果由
+  /// 镜像视图另记一条——两件事分开记，才分得开"没送到"和"送到了没转出去"。
+  static func note(_ event: NSEvent, panel: NSPanel) {
+    switch event.type {
+    case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .scrollWheel, .keyDown,
+      .leftMouseDragged:
+      break
+    default: return
+    }
+    let p = event.locationInWindow
+    var hit = "nil"
+    if let cv = panel.contentView, let v = cv.hitTest(cv.convert(p, from: nil)) {
+      hit = String(describing: type(of: v))
+      if let b = v as? NSButton, !b.title.isEmpty { hit += "(\(b.title.trimmingCharacters(in: .whitespaces)))" }
+    }
+    record(Entry(
+      at: Date(), kind: "panel:\(event.type.rawValue)", inWindow: p, hit: hit, stagePoint: nil,
+      target: "", delivered: true, ms: 0,
+      why: "reached the panel; panel isKey=\(panel.isKeyWindow)"))
+  }
+
+  static func report() -> [[String: Any]] {
+    lock.lock(); defer { lock.unlock() }
+    let f = ISO8601DateFormatter()
+    return entries.map { e in
+      var d: [String: Any] = [
+        "at": f.string(from: e.at), "kind": e.kind,
+        "inPanel": [Int(e.inWindow.x), Int(e.inWindow.y)], "hit": e.hit,
+        "delivered": e.delivered, "ms": (e.ms * 100).rounded() / 100, "why": e.why,
+      ]
+      if let sp = e.stagePoint { d["onStage"] = [Int(sp.x), Int(sp.y)] }
+      if !e.target.isEmpty { d["target"] = e.target }
+      return d
+    }
+  }
+}
+
+/// 画中画里点一下 = 舞台上点一下。
+///
+/// 面板中间是一张 8fps 的舞台截图贴在 image view 上，所以「点面板」天然什么也不做——
+/// 一张图片不是界面。这个视图把落在图上的点换算回舞台显示器的**全局坐标**，再用
+/// `postMouseToWindow`（SkyLight 的按窗口投递，`desktop_pointer` 的后台通道走的同一条）
+/// 投给那一点上最靠前的那扇窗。
+///
+/// 这条路的三个性质都是它被选中的原因：
+///   · **不动光标**——事件带着目标窗口号直接进那扇窗，用户的指针留在原处；
+///   · **不换前台**——不经过 activate，也不经过托管状态机（接管仍然只有那个按钮一条路）；
+///   · **不要求那扇窗是 agent 搬上去的**——系统弹窗（授权框那一类）、别的应用自己开到
+///     舞台上的窗口，只要窗口服务器认得它、SkyLight 问得出它的 owner，就点得到。
+///     舞台上「不属于任何 staged pid、AX 也未必看得见」的窗口，这是唯一通得过的一条。
+final class StageMirrorView: NSImageView {
+  weak var manager: StageManager?
+  /// 一次按下—拖动—抬起要落在同一扇窗上：中途窗口顺序变了也不该把 up 投到别处。
+  private var dragTarget: (id: CGWindowID, origin: CGPoint, pid: pid_t, app: String)?
+
+  /// 面板永远不是 key（或者刚成为 key），第一下点击会被 AppKit 吃成「抬前这扇窗」。
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  /// 按键**不按落点派送**，只送给第一响应者。面板成为 key 还不够——镜像得是那个
+  /// 响应者，否则 keyDown 停在窗口这一层，`hit` 是 nil，转发根本看不到它（实测过一次：
+  /// 面板 isKey=true，keyDown 到了窗口，落点 (-589, 846) 在内容视图之外）。
+  override var acceptsFirstResponder: Bool { true }
+  /// 面板整块背景可拖动的话，落在镜像上的每一下按压都会变成「拖窗口」而不是点击。
+  /// 这一条和转发是互斥的，所以镜像明确说自己不是拖拽把手（面板另外也不再开
+  /// `isMovableByWindowBackground`，标题栏仍然照常拖）。
+  override var mouseDownCanMoveWindow: Bool { false }
+
+  /// 图上的一点落在舞台显示器的哪里。
+  ///
+  /// 两层换算叠在一起：`imageScaling = .scaleProportionallyUpOrDown` 等比缩放并**居中留白**，
+  /// 所以视图坐标和画面之间既有缩放又有偏移；视图是 Cocoa 坐标（y 向上），显示器是 CG
+  /// 坐标（y 向下），还要翻一次。落在留白上返回 nil——那里没有舞台，不该瞎投。
+  /// 只用图像的宽高比，不用它的像素数：hiDPI 的舞台抓回来是两倍像素，而窗口坐标要的是点。
+  static func stagePoint(
+    viewPoint v: CGPoint, viewSize: CGSize, imagePixels: CGSize, displayBounds b: CGRect
+  ) -> CGPoint? {
+    guard viewSize.width > 0, viewSize.height > 0, imagePixels.width > 0, imagePixels.height > 0,
+      b.width > 0, b.height > 0
+    else { return nil }
+    let s = min(viewSize.width / imagePixels.width, viewSize.height / imagePixels.height)
+    let drawnW = imagePixels.width * s, drawnH = imagePixels.height * s
+    let inX = v.x - (viewSize.width - drawnW) / 2
+    let inY = v.y - (viewSize.height - drawnH) / 2
+    guard inX >= 0, inX <= drawnW, inY >= 0, inY <= drawnH else { return nil }
+    return CGPoint(
+      x: b.minX + (inX / drawnW) * b.width,
+      y: b.minY + (1 - inY / drawnH) * b.height)
+  }
+
+  private func mapped(_ event: NSEvent) -> (CGPoint, (id: CGWindowID, origin: CGPoint, pid: pid_t, app: String)?)? {
+    guard let m = manager, m.active, let img = image else { return nil }
+    let v = convert(event.locationInWindow, from: nil)
+    guard
+      let sp = StageMirrorView.stagePoint(
+        viewPoint: v, viewSize: bounds.size,
+        imagePixels: CGSize(width: img.size.width, height: img.size.height),
+        displayBounds: m.bounds)
+    else { return nil }
+    return (sp, StageManager.topWindow(at: sp, excludingPid: getpid()))
+  }
+
+  private func log(_ event: NSEvent, _ sp: CGPoint?, _ t: (id: CGWindowID, origin: CGPoint, pid: pid_t, app: String)?,
+                   _ ok: Bool, _ why: String, _ began: Date) {
+    StageInput.record(StageInput.Entry(
+      at: Date(), kind: "forward:\(event.type.rawValue)", inWindow: event.locationInWindow,
+      hit: "StageMirrorView", stagePoint: sp,
+      target: t.map { "\($0.app) window \($0.id) (pid \($0.pid))" } ?? "", delivered: ok,
+      ms: Date().timeIntervalSince(began) * 1000, why: why))
+  }
+
+  /// 转发一发指点事件。失败的每一种都留下自己的话，不合并成一句「没转出去」。
+  @discardableResult
+  private func forward(_ event: NSEvent, _ type: CGEventType, reuseTarget: Bool = false) -> Bool {
+    let began = Date()
+    guard let m = manager, m.active else {
+      log(event, nil, nil, false, "the stage is not active", began)
+      return false
+    }
+    guard let (sp, found) = mapped(event) else {
+      log(event, nil, nil, false, "the point is in the letterboxing, not on the stage image", began)
+      return false
+    }
+    let target = reuseTarget ? (dragTarget ?? found) : found
+    guard let t = target else {
+      log(event, sp, nil, false, "no window of any app is at that point on the stage", began)
+      return false
+    }
+    if !reuseTarget { dragTarget = t; lastKeyTarget = t }
+    let ok = postMouseToWindow(type: type, at: sp, window: t.id, windowOrigin: t.origin)
+    log(event, sp, t, ok,
+      ok
+        ? "posted to that window (SkyLight per-window record; cursor and front app untouched)"
+        : "SkyLight refused the post — that window has no reachable owner", began)
+    return ok
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    // 用户在舞台画面里点了：从这一刻起把键盘也接过来（见 StagePanel.wantsKey）。
+    if let p = window as? StagePanel {
+      if !p.isKeyWindow {
+        p.wantsKey = true
+        p.makeKeyAndOrderFront(nil)
+      }
+      // key 之外还要**是第一响应者**：按键只送给它，不按落点派送。
+      if p.firstResponder !== self { p.makeFirstResponder(self) }
+      // **要来了没有，回读一遍。** 拿不到 key 的后果是无声的：用户照样打字，字一个也
+      // 到不了舞台，而面板看不出任何异样。所以成不成都记一条，`pip.input` 里看得见。
+      let gotKey = p.isKeyWindow
+      let firstResponder = p.firstResponder === self
+      StageInput.record(StageInput.Entry(
+        at: Date(), kind: "keyboard", inWindow: event.locationInWindow, hit: "StageMirrorView",
+        stagePoint: nil, target: "", delivered: gotKey && firstResponder, ms: 0,
+        why: gotKey && firstResponder
+          ? "the panel took the keyboard on this click (key window + first responder); the front app was not touched"
+          : "the panel did NOT take the keyboard on this click (isKeyWindow=\(gotKey), "
+            + "firstResponder=\(firstResponder)) — typing will not reach the stage until it does"))
+    }
+    forward(event, .leftMouseDown)
+  }
+  override func mouseDragged(with event: NSEvent) { forward(event, .leftMouseDragged, reuseTarget: true) }
+  override func mouseUp(with event: NSEvent) {
+    forward(event, .leftMouseUp, reuseTarget: true)
+    dragTarget = nil
+  }
+  override func rightMouseDown(with event: NSEvent) { forward(event, .rightMouseDown) }
+  override func rightMouseUp(with event: NSEvent) { forward(event, .rightMouseUp, reuseTarget: true) }
+
+  override func scrollWheel(with event: NSEvent) {
+    let began = Date()
+    guard let m = manager, m.active, let (sp, found) = mapped(event), let t = found else {
+      log(event, nil, nil, false, "no window at that point on the stage (or off the image)", began)
+      return
+    }
+    _ = m
+    let ok = backgroundScroll(
+      at: sp, window: t.id, windowOrigin: t.origin,
+      dx: Int(event.scrollingDeltaX.rounded()), dy: Int(event.scrollingDeltaY.rounded()))
+    log(event, sp, t, ok,
+      ok ? "scroll posted to that window" : "SkyLight refused the scroll post", began)
+  }
+
+  /// 键盘：面板成为 key 之后 `keyDown` 才会到这里（见 StagePanel）。按 **pid** 投——
+  /// 键盘事件没有「投给某扇窗」这一说，谁有键盘焦点谁收，而舞台上那个应用的焦点
+  /// 就在它自己那扇窗里。目标取最后一次点过的那扇窗的 pid：用户点哪儿就打给哪儿，
+  /// 没点过就没有目标，如实记一条而不是乱投。
+  override func keyDown(with event: NSEvent) { forwardKey(event) }
+  override func keyUp(with event: NSEvent) { forwardKey(event) }
+  override func flagsChanged(with event: NSEvent) { forwardKey(event) }
+  private func forwardKey(_ event: NSEvent) {
+    let began = Date()
+    guard let t = lastKeyTarget else {
+      StageInput.record(StageInput.Entry(
+        at: Date(), kind: "forward:key", inWindow: .zero, hit: "StageMirrorView", stagePoint: nil,
+        target: "", delivered: false, ms: 0,
+        why: "no window has been clicked in the mirror yet, so there is nothing to type into"))
+      return
+    }
+    let ok = event.cgEvent != nil
+    event.cgEvent?.postToPid(t.pid)
+    StageInput.record(StageInput.Entry(
+      at: Date(), kind: "forward:key", inWindow: .zero, hit: "StageMirrorView", stagePoint: nil,
+      target: "\(t.app) (pid \(t.pid))", delivered: ok,
+      ms: Date().timeIntervalSince(began) * 1000,
+      why: ok ? "posted to that app (CGEventPostToPid; the user's front app is untouched)"
+              : "this key event has no CGEvent to post"))
+  }
+  /// 最后一次点中的窗口，键盘按它的 pid 投。和 `dragTarget` 分开：拖拽结束就清空，
+  /// 键盘目标要留到下一次点击。
+  fileprivate var lastKeyTarget: (id: CGWindowID, origin: CGPoint, pid: pid_t, app: String)?
 }
 
 /// 搬上舞台的一个窗口：记住它原来在哪，release / 接管时按这个搬回去。
@@ -360,10 +645,15 @@ final class StageManager: NSObject, NSWindowDelegate {
   private var createdAt: Date?
   private(set) var staged: [StagedWindow] = []
   private var hostDiedNote: String?
+  /// SCK 在这块显示器上可不可信（见 sckDepictsDisplay）。一块舞台只试一次；
+  /// 舞台换了（displayID 变了）重试。
+  private var sckVerdict: (display: CGDirectDisplayID, ok: Bool, why: String)?
 
   // 画中画（只在 main 上碰）
   private var panel: StagePanel?
-  private var imageView: NSImageView?
+  private var imageView: StageMirrorView?
+  /// 最近一次摆放的结果（见 enforcePlacement），status 原样报。
+  private var placement: [String: Any] = [:]
   private var captionLabel: NSTextField?
   private var frameTimer: DispatchSourceTimer?
   private var retired = false
@@ -534,6 +824,25 @@ final class StageManager: NSObject, NSWindowDelegate {
       let H = primaryScreenHeight()  // 唯一一处定义，见 helper/main.swift 的 primaryScreenHeight
       pip["frame"] = [Int(f.minX), Int(H - f.maxY), Int(f.width), Int(f.height)]
     }
+    if pipVisible {
+      // 面板摆在哪块屏上、有没有被窗口服务器挪走过、此刻是不是落在舞台上（落在舞台上
+      // 就等于用户点不到任何东西）——见 enforcePlacement。
+      pip["placement"] = onMain { self.enforcePlacement("status") }
+      pip["keyboard"] = onMain { self.panel?.isKeyWindow ?? false }
+      pip["keyboardNote"] =
+        "the panel holds the keyboard only after the user clicks inside the picture, and gives it "
+        + "back as soon as they click anything else. Whether the last such click actually got it "
+        + "is the `keyboard` entry in `pip.input`."
+      pip["interactive"] = true
+      pip["howToUse"] =
+        "clicks, drags, right-clicks and the scroll wheel inside the picture are forwarded to "
+        + "whatever window is under that point ON THE STAGE — the agent's windows and anything "
+        + "else that opened there, system dialogs included. Nothing about it moves the cursor or "
+        + "changes the front app. Typing works after one click in the picture: the panel takes "
+        + "the keyboard (not the foreground) and keys go to the app that click landed in."
+    }
+    // 面板收到过什么、转到哪去了。「点不动」这句话只有这一份数据能回答。
+    pip["input"] = StageInput.report()
     d["pip"] = pip
     for (k, v) in extra { d[k] = v }
     return d
@@ -758,6 +1067,94 @@ final class StageManager: NSObject, NSWindowDelegate {
       remaining.append(s)
     }
     staged = remaining
+    if pid == nil {
+      let sweep = sweepForeignLocked()
+      moved += sweep.moved
+      failed += sweep.failed
+    }
+    return (moved, failed)
+  }
+
+  /// 舞台上**不是 agent 搬上去的**那些窗口，一并请回用户看得见的屏幕。
+  ///
+  /// 舞台是一块真的显示器，任何进程都能往上面开窗：agent 托管的应用自己弹的对话框、
+  /// 系统的授权面板、别的应用碰巧落过去的窗口。它们不在 `staged` 里，所以搬回那一步
+  /// 原来一个都不管——收工之后它们留在一块马上就要消失的显示器上，用户看不见也点不到。
+  /// 判据只有一条：窗口此刻和舞台的范围相交，而且不是 helper 自己的（画中画就在
+  /// 这个进程里，扫掉它等于把面板搬走）。
+  ///
+  /// 两条路，和搬上舞台时同一对：AX 看得见就 AX 写位置；看不见（弹窗那一类常常如此）
+  /// 就先用 SkyLight 的 Space 桥接把它挪进目标屏的当前 Space，AX 随即看得见，再写位置。
+  /// 两条都不成就如实记一条，写清楚卡在哪一层。
+  private func sweepForeignLocked() -> (moved: [[String: Any]], failed: [String]) {
+    guard displayID != 0, bounds.width > 0 else { return ([], []) }
+    let me = getpid()
+    guard
+      let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]]
+    else { return ([], []) }
+    let home = onMain { self.pipScreen() }
+    let vf = home.visibleFrame
+    var moved: [[String: Any]] = []
+    var failed: [String] = []
+    var i = 0
+    for w in infos {
+      // 层级窄到「真的是一扇窗」：0 普通、3 浮动、8 模态面板（系统的授权框就在这一档）。
+      // 再往上是**每块显示器各有一份**的系统装饰——20 程序坞、24 菜单栏、25 菜单栏项、
+      // 101 弹出菜单。舞台是一块真显示器，所以它也有自己的一整条菜单栏；不卡这一刀的
+      // 话，一次接管会去搬十几个菜单栏图标，然后报十几条搬不动（实测：Control Center、
+      // Spotlight、输入法、Window Server 的菜单栏条全在里面）。
+      guard let owner = (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init), owner != me,
+        let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= 8,
+        let id = (w[kCGWindowNumber as String] as? Int).map(CGWindowID.init),
+        let bd = w[kCGWindowBounds as String] as? [String: Any],
+        let r = CGRect(dictionaryRepresentation: bd as CFDictionary), bounds.intersects(r)
+      else { continue }
+      let app = (w[kCGWindowOwnerName as String] as? String) ?? "pid \(owner)"
+      // Cocoa 坐标的落点：右下角起，一扇一扇错开，整扇都在可见区里。
+      let step = CGFloat(28 * i)
+      let wantX: CGFloat = vf.minX + 40 + step
+      let maxX: CGFloat = max(vf.minX, vf.maxX - r.width)
+      let wantY: CGFloat = vf.maxY - r.height - 40 - step
+      let maxY: CGFloat = max(vf.minY, vf.maxY - r.height)
+      let tx: CGFloat = min(max(wantX, vf.minX), maxX)
+      let ty: CGFloat = min(max(wantY, vf.minY), maxY)
+      let target = CGPoint(x: tx, y: ty)
+      // setWindowOrigin 写的是 AX 的坐标系（CG，左上原点）
+      let cgTarget = CGPoint(x: target.x, y: primaryScreenHeight() - target.y - r.height)
+      i += 1
+      let axApp = AXUIElementCreateApplication(owner)
+      AXUIElementSetMessagingTimeout(axApp, 2.0)
+      func write() -> Bool {
+        guard let el = allAXWindows(axApp).first(where: { axWindowID($0) == id }) else { return false }
+        return setWindowOrigin(el, to: cgTarget)
+      }
+      if write() {
+        moved.append(["window": Int(id), "app": app, "pid": Int(owner), "method": "ax",
+                      "foreign": true, "to": rectArr(CGRect(origin: cgTarget, size: r.size))])
+        continue
+      }
+      var evidence: [String] = []
+      if let sb = SpaceBridge.probe.api,
+        let space = sb.currentSpace(of: StageManager.screenDisplayID(home)),
+        sb.move(window: id, to: space, evidence: &evidence) != nil, write()
+      {
+        moved.append(["window": Int(id), "app": app, "pid": Int(owner), "method": "space_bridge+ax",
+                      "foreign": true, "to": rectArr(CGRect(origin: cgTarget, size: r.size)),
+                      "spaces": evidence])
+        continue
+      }
+      let axSees: Bool = allAXWindows(axApp).contains(where: { axWindowID($0) == id })
+      let axNote: String = axSees ? "lists it but refused the position write" : "does not list it"
+      let bridgeNote: String =
+        evidence.isEmpty ? "the space bridge was unavailable" : "space bridge: " + evidence.joined(separator: "; ")
+      var msg = "a window that is NOT one the agent staged is still on the stage and could not be "
+      msg += "brought back: \(app) window \(id) (pid \(owner)) at \(rectArr(r)). "
+      msg += "AX \(axNote); \(bridgeNote). "
+      msg += "Until the stage is released it can still be driven by clicking it in the "
+      msg += "picture-in-picture, which posts straight to that window."
+      failed.append(msg)
+    }
     return (moved, failed)
   }
 
@@ -826,12 +1223,19 @@ final class StageManager: NSObject, NSWindowDelegate {
     if forceCG {
       sckNote = "forced onto CGDisplayCreateImage by the test hook (capture:\"cgdisplay\")"
     } else if #available(macOS 14.0, *) {
-      do {
-        let r = try StageManager.sckCapture(displayID: did, allowedPids: allowed)
-        img = r.image
-        excluded = r.excluded
-      } catch {
-        sckNote = "\(error)"
+      // 先确认 SCK 这条路在这块显示器上捕的确实是这块显示器（见 sckDepictsDisplay）。
+      // 不确认的话，失手的方向是把**用户自己的屏幕**当成舞台交出去。
+      let verdict = sckUsable(did)
+      if verdict.ok {
+        do {
+          let r = try StageManager.sckCapture(displayID: did, allowedPids: allowed)
+          img = r.image
+          excluded = r.excluded
+        } catch {
+          sckNote = "\(error)"
+        }
+      } else {
+        sckNote = verdict.why
       }
     } else {
       sckNote = "ScreenCaptureKit's per-application exclusion needs macOS 14"
@@ -874,6 +1278,53 @@ final class StageManager: NSObject, NSWindowDelegate {
     return out
   }
 
+  /// 舞台上落在这一点、**最靠前**的那扇窗。窗口服务器返回的列表本身就是从前到后的，
+  /// 所以第一条命中的就是答案。排掉自己（画中画本身不该是转发的目标）和层级为负的
+  /// 桌面元素；层级为正的（弹窗、菜单、系统面板）**留着**——舞台上要点的常常正是它们。
+  static func topWindow(at p: CGPoint, excludingPid: pid_t)
+    -> (id: CGWindowID, origin: CGPoint, pid: pid_t, app: String)?
+  {
+    guard
+      let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        as? [[String: Any]]
+    else { return nil }
+    for w in infos {
+      guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0,
+        let pid = (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init), pid != excludingPid,
+        let id = (w[kCGWindowNumber as String] as? Int).map(CGWindowID.init),
+        let bd = w[kCGWindowBounds as String] as? [String: Any],
+        let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.contains(p)
+      else { continue }
+      return (id, r.origin, pid, (w[kCGWindowOwnerName as String] as? String) ?? "")
+    }
+    return nil
+  }
+
+  /// 这块显示器是不是一块舞台。判据是身份，不是"是不是我建的那块"：这台机器上可能有
+  /// 好几个会话各开着自己的舞台，而画中画落到**任何一块**舞台上，用户都同样看不见、
+  /// 点不到。descriptor 里写死的 vendor/product 就是这个身份（见 createVirtualDisplayInProcess）。
+  static func isStageDisplay(_ id: CGDirectDisplayID) -> Bool {
+    CGDisplayVendorNumber(id) == 0x1234 && CGDisplayModelNumber(id) == 0x5678
+  }
+
+  /// 一块 NSScreen 背后的显示器号。
+  static func screenDisplayID(_ s: NSScreen) -> CGDirectDisplayID {
+    (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+  }
+
+  /// SCK 在这块显示器上可不可信，带缓存。只在处理命令的那根线程上调（`screenshot`
+  /// 是它唯一的调用点），所以缓存不上锁——上锁反而糟：自检要在 main 上开一扇窗再等
+  /// 350ms，那段时间里画中画上的「接管」会被这把锁挡住。
+  func sckUsable(_ did: CGDirectDisplayID) -> (ok: Bool, why: String) {
+    if let v = sckVerdict, v.display == did { return (v.ok, v.why) }
+    guard #available(macOS 14.0, *) else {
+      return (false, "ScreenCaptureKit's per-application exclusion needs macOS 14")
+    }
+    let v = StageManager.sckDepictsDisplay(did)
+    sckVerdict = (did, v.ok, v.why)
+    return v
+  }
+
   /// 此刻落在这块显示器上、且不属于名单的窗口（层级 0 以上的可见窗口）。退回
   /// `CGDisplayCreateImage` 时如实报告用。
   static func foreignWindowsOnDisplay(_ id: CGDirectDisplayID, bounds: CGRect, allowedPids: Set<pid_t>)
@@ -905,6 +1356,84 @@ final class StageManager: NSObject, NSWindowDelegate {
   /// 阻塞等是可以的（也是必须的：命令要同步回话）。两步各有 5 秒上限——SCK 的 XPC
   /// 对面卡住的话，宁可退回 `CGDisplayCreateImage` 并如实说没排除，也不能把命令挂住。
   @available(macOS 14.0, *)
+  /// ScreenCaptureKit 在**这块**显示器上捕到的，是不是真的这块显示器。
+  ///
+  /// 这不是多虑：实测（2026-09-07，本机同时有两块舞台虚拟显示器）——
+  /// `SCShareableContent` 把显示器 155 的 `frame` 报成 `(-1920, 0, 1920, 1080)`，和
+  /// `CGDisplayBounds(155)` 逐位相同，可是 `SCContentFilter(display:)` 抓回来的像素是
+  /// **主屏**的（图里是用户的 Finder 窗口）；同一时刻 `CGDisplayCreateImage(155)` 抓回来
+  /// 的是舞台，fixture 好端端在上面。`including:` 只包含舞台上那扇窗的形式同样是一张空图。
+  /// 也就是说元数据对、像素错——而错的方向最坏：`desktop_screenshot {stage:true}`
+  /// 会把**用户自己的屏幕**当成舞台交出去。
+  ///
+  /// 所以这条路和 `postMouseToWindow` 一样，`available` 是**试出来的**，不是符号解析
+  /// 出来的：往舞台上放一块自己的、颜色写死的小窗，用同一条 SCK 路径抓一张，再从图里
+  /// 把那个像素读回来。读到那个颜色才算这条路捕的是这块显示器。一块舞台只试一次。
+  private static let probeColor = (r: UInt8(37), g: UInt8(211), b: UInt8(102))
+
+  static func sckDepictsDisplay(_ displayID: CGDirectDisplayID) -> (ok: Bool, why: String) {
+    let b = CGDisplayBounds(displayID)
+    guard b.width > 200, b.height > 200 else { return (false, "display \(displayID) has no usable bounds") }
+    let side: CGFloat = 120
+    let centreCG = CGPoint(x: b.midX - side / 2, y: b.midY - side / 2)
+    let H = primaryScreenHeight()
+    let rect = NSRect(x: centreCG.x, y: H - centreCG.y - side, width: side, height: side)
+    let panel: NSPanel = onMain {
+      let p = NSPanel(
+        contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+        defer: false)
+      p.isReleasedWhenClosed = false
+      p.level = .normal
+      p.hidesOnDeactivate = false
+      p.isOpaque = true
+      p.ignoresMouseEvents = true
+      p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+      p.backgroundColor = NSColor(
+        srgbRed: CGFloat(probeColor.r) / 255, green: CGFloat(probeColor.g) / 255,
+        blue: CGFloat(probeColor.b) / 255, alpha: 1)
+      p.setFrame(rect, display: true)
+      p.orderFrontRegardless()
+      return p
+    }
+    defer { onMain { panel.orderOut(nil) } }
+    usleep(350_000)  // 让窗口服务器把它合成上去
+    guard let img = try? sckCapture(displayID: displayID, allowedPids: [getpid()]).image else {
+      return (false, "the ScreenCaptureKit capture itself failed")
+    }
+    // 图像像素 ↔ 显示器点：hiDPI 时不是 1:1
+    let sx = CGFloat(img.width) / b.width, sy = CGFloat(img.height) / b.height
+    let px = Int((b.midX - b.minX) * sx), py = Int((b.midY - b.minY) * sy)
+    guard let c = pixel(of: img, x: px, y: py) else {
+      return (false, "could not read pixel (\(px), \(py)) out of the capture")
+    }
+    let near = abs(Int(c.r) - Int(probeColor.r)) <= 12 && abs(Int(c.g) - Int(probeColor.g)) <= 12
+      && abs(Int(c.b) - Int(probeColor.b)) <= 12
+    if near { return (true, "verified: a probe window on this display comes back in the capture") }
+    return (
+      false,
+      "ScreenCaptureKit reports display \(displayID) at \(Int(b.minX)),\(Int(b.minY)) "
+        + "\(Int(b.width))x\(Int(b.height)) but the pixels it returns are not this display's: a "
+        + "probe window painted rgb(\(probeColor.r),\(probeColor.g),\(probeColor.b)) at its centre "
+        + "reads back rgb(\(c.r),\(c.g),\(c.b))")
+  }
+
+  /// 一张 CGImage 上某个像素的颜色。画进一个 1×1 的位图上下文取，不假设图的
+  /// 色彩空间、alpha 顺序或每行字节数。
+  static func pixel(of img: CGImage, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8)? {
+    guard x >= 0, y >= 0, x < img.width, y < img.height,
+      let crop = img.cropping(to: CGRect(x: x, y: y, width: 1, height: 1))
+    else { return nil }
+    var buf = [UInt8](repeating: 0, count: 4)
+    guard
+      let ctx = CGContext(
+        data: &buf, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    ctx.draw(crop, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+    return (buf[0], buf[1], buf[2])
+  }
+
   static func sckCapture(displayID: CGDirectDisplayID, allowedPids: Set<pid_t>) throws
     -> (image: CGImage, excluded: [[String: Any]])
   {
@@ -960,7 +1489,7 @@ final class StageManager: NSObject, NSWindowDelegate {
 
   // MARK: 画中画
 
-  func setPip(show: Bool) throws -> [String: Any] {
+  func setPip(show: Bool, width: Int? = nil) throws -> [String: Any] {
     if show {
       guard active else {
         throw HelperError("stage_not_active: create the stage first (desktop_session {op:\"stage\", stage:\"create\"})")
@@ -978,32 +1507,100 @@ final class StageManager: NSObject, NSWindowDelegate {
                 + "system prompt."
               : ""))
       }
-      onMain { self.showPanel() }
+      onMain { self.showPanel(width: width) }
     } else {
       onMain { self.hidePanel() }
     }
     return status()
   }
 
-  private func showPanel() {
+  private func showPanel(width: Int? = nil) {
     if panel == nil { buildPanel() }
     guard let p = panel else { return }
+    if let want = width { resizePanel(to: CGFloat(want)) }
     p.title = "舞台 · " + (staged.first?.appName ?? "agent-on-mac")
     p.orderFrontRegardless()
+    enforcePlacement("shown")
     startFrames()
   }
 
   private func hidePanel() {
     stopFrames()
+    // 键盘要还回去：面板藏起来了还占着 key，用户的按键会掉进一扇看不见的窗口里。
+    panel?.wantsKey = false
+    if panel?.isKeyWindow == true { panel?.resignKey() }
     panel?.orderOut(nil)
+  }
+
+  /// 画中画该摆在哪块屏上：**绝不能是舞台**。
+  ///
+  /// 舞台是一块虚拟显示器——用户面前没有对应的屏幕。面板落到那上面的后果不是"看不见"
+  /// 那么简单：它照样在窗口列表里、照样被截图截到，用户在截图里看得清清楚楚，可是
+  /// 光标没有办法走过去，于是面板上的一切——包括那个「接管」按钮——一下也点不动。
+  /// 所以候选屏先按身份排掉所有舞台（`isStageDisplay`，别的会话开的也算），再取主屏。
+  private func pipScreen() -> NSScreen {
+    let usable = NSScreen.screens.filter { !StageManager.isStageDisplay(StageManager.screenDisplayID($0)) }
+    return usable.first(where: { $0.frame.origin == .zero })
+      ?? usable.first
+      ?? NSScreen.main
+      ?? NSScreen.screens[0]
+  }
+
+  /// 摆好之后**回读一遍**，不对就再摆。
+  ///
+  /// 位置不是"设过就算数"：本机实测，同一段代码请求主屏右下角 (1424, 82)，
+  /// `orderFrontRegardless()` 之后回读到的是另一块显示器上的 (2936, 98)——窗口服务器
+  /// 自己挪的。挪到别的可见屏上只是难看，挪到舞台上就是"面板在、什么也点不动"。
+  /// 所以设完读回来对一遍，不在目标屏上就再设，最多三次；三次还不对就把实情写进
+  /// status（`pip.placement`），不假装摆好了。
+  @discardableResult
+  private func enforcePlacement(_ why: String) -> [String: Any] {
+    guard let p = panel else { return [:] }
+    let target = pipScreen()
+    var corrections: [[String: Any]] = []
+    for _ in 0..<3 {
+      let f = p.frame
+      // 判据只有一条：**别在舞台上**。不是"必须待在主屏"——用户把面板拖到第二块真显示器
+      // 上是他的自由，把它拽回来就成了和用户抢位置。`p.screen` 为 nil（面板落在所有
+      // 屏之外）同样要救。
+      let onScreen = p.screen
+      let onTarget = onScreen != nil
+        && !StageManager.isStageDisplay(StageManager.screenDisplayID(onScreen!))
+      if onTarget { break }
+      let vf = target.visibleFrame
+      let want = NSRect(
+        x: min(max(f.minX, vf.minX), max(vf.minX, vf.maxX - f.width)),
+        y: min(max(f.minY, vf.minY), max(vf.minY, vf.maxY - f.height)),
+        width: min(f.width, vf.width), height: min(f.height, vf.height))
+      corrections.append([
+        "from": [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)],
+        "to": [Int(want.minX), Int(want.minY), Int(want.width), Int(want.height)],
+      ])
+      p.setFrame(want, display: true)
+    }
+    let f = p.frame
+    let did = StageManager.screenDisplayID(p.screen ?? target)
+    var d: [String: Any] = [
+      "display": Int(did), "onStageDisplay": StageManager.isStageDisplay(did),
+      "corrections": corrections, "reason": why,
+    ]
+    if StageManager.isStageDisplay(did) {
+      d["note"] =
+        "the picture-in-picture is sitting ON a stage display, which no physical screen shows: "
+        + "it is visible in screenshots and completely unclickable, take-over button included. "
+        + "Three attempts to move it onto \(Int(StageManager.screenDisplayID(target))) did not land."
+    }
+    d["frame"] = [Int(f.minX), Int(f.minY), Int(f.width), Int(f.height)]
+    placement = d
+    return d
   }
 
   private func buildPanel() {
     let aspect = bounds.width > 0 ? bounds.width / bounds.height : 16.0 / 9.0
     let w: CGFloat = 480, h = (w / aspect).rounded()
-    // 放在原点屏右下角、菜单栏/程序坞之外。Cocoa 坐标。
-    let screen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main
-    let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    // 放在候选屏右下角、菜单栏/程序坞之外。Cocoa 坐标。
+    let screen = pipScreen()
+    let vf = screen.visibleFrame
     let rect = NSRect(x: vf.maxX - w - 16, y: vf.minY + 16, width: w, height: h + 36)
     let p = StagePanel(
       contentRect: rect,
@@ -1013,7 +1610,9 @@ final class StageManager: NSObject, NSWindowDelegate {
     p.level = .floating
     p.isFloatingPanel = true
     p.hidesOnDeactivate = false
-    p.isMovableByWindowBackground = true
+    // **不**开 isMovableByWindowBackground：开着的话落在镜像上的每一下按压都会被
+    // AppKit 当成"拖窗口"而不是点击，转发就永远没有机会看到它。标题栏照常能拖。
+    p.isMovableByWindowBackground = false
     p.minSize = NSSize(width: 240, height: 240 / aspect + 36)
     // 用户停在全屏 Space 里也要看得见：随所有 Space、允许盖在全屏应用上（同 ConfirmPanel）
     p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
@@ -1024,7 +1623,8 @@ final class StageManager: NSObject, NSWindowDelegate {
     content.wantsLayer = true
     content.layer?.backgroundColor = NSColor.black.cgColor
 
-    let iv = NSImageView(frame: NSRect(x: 0, y: 36, width: w, height: h))
+    let iv = StageMirrorView(frame: NSRect(x: 0, y: 36, width: w, height: h))
+    iv.manager = self
     iv.imageScaling = .scaleProportionallyUpOrDown
     iv.autoresizingMask = [.width, .height]
     content.addSubview(iv)
@@ -1059,6 +1659,52 @@ final class StageManager: NSObject, NSWindowDelegate {
     panel = p
     imageView = iv
     captionLabel = caption
+    // 显示器重排（插拔、别的会话建/撤舞台）会把窗口挪到别处——挪到舞台上就是
+    // "面板在、什么也点不动"。每次重排都重新对一遍位置。
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(screensChanged),
+      name: NSApplication.didChangeScreenParametersNotification, object: nil)
+  }
+
+  /// 把画中画改成这么宽（点）。高度按舞台的宽高比加上那条 36pt 的控件栏算出来，
+  /// 再由 AppKit 的 `constrainFrameRect` 收进目标屏的可见区——所以"要多大"是上限，
+  /// 拿到多大以 status 里的 `pip.frame` 为准。左上角钉住，长大的方向是右下，
+  /// 控件栏和「接管」按钮因此始终留在可见区里。
+  private func resizePanel(to width: CGFloat) {
+    guard let p = panel else { return }
+    let aspect = bounds.width > 0 ? bounds.width / bounds.height : 16.0 / 9.0
+    let h0 = { (w: CGFloat) in (w / aspect).rounded() + 36 }
+    // 落在哪块屏上就在哪块屏里长——用户把面板挪到第二块真显示器上是他的自由，
+    // 只有那块屏是舞台（或者面板不在任何屏上）时才拉回候选屏。
+    let onNow = p.screen
+    let host =
+      (onNow != nil && !StageManager.isStageDisplay(StageManager.screenDisplayID(onNow!)))
+      ? onNow! : pipScreen()
+    let vf = host.visibleFrame
+    // **要多大是上限，可见区才是硬边界。** 原来这里只按宽高比算完就 setFrame，指望
+    // AppKit 的 constrainFrameRect 收着——它只管顶边不越过菜单栏，**不管宽度**。
+    // 实测（2026-09-07）：pip width:4000 之后面板 frame 是 [2616,98,1451,944]，而那块屏
+    // 的可见区是 [1920,32,1512,950]——面板右边缘 4067 已经出界 635 点，「接管」按钮
+    // 落在 [3919,950,138,27]，光标根本走不到。所以宽高都先收进可见区，再把原点挪回去。
+    var w = max(240, min(width, 8192))
+    w = min(w, vf.width)
+    var h = h0(w)
+    if h > vf.height {
+      // 高度是宽度换算出来的，所以收高度要反过来收宽度，不然画面比例就不对了。
+      w = max(240, ((vf.height - 36) * aspect).rounded())
+      h = min(h0(w), vf.height)
+    }
+    let old = p.frame
+    // 左上角钉住，长大的方向是右下；顶到边就整体往回挪，保证整扇面板都在可见区里。
+    let x = min(max(old.minX, vf.minX), max(vf.minX, vf.maxX - w))
+    let y = min(max(old.maxY - h, vf.minY), max(vf.minY, vf.maxY - h))
+    p.setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
+    enforcePlacement("resized")
+  }
+
+  @objc private func screensChanged() {
+    guard panel?.isVisible == true else { return }
+    enforcePlacement("displays were rearranged")
   }
 
   /// 每秒 8 帧 `CGDisplayCreateImage`。不用 CGDisplayStream：那条路多一套 IOSurface→
@@ -1140,7 +1786,7 @@ func cmdStageMove(_ params: [String: Any]) throws -> [String: Any] {
 
 func cmdStagePip(_ params: [String: Any]) throws -> [String: Any] {
   let show = (params["show"] as? Bool) ?? true
-  return try stage.setPip(show: show)
+  return try stage.setPip(show: show, width: params["width"] as? Int)
 }
 
 // MARK: - 幽灵光标

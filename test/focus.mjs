@@ -15,8 +15,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   startClient, sleep, check, skipHid, failures, skips, ROOT, postUserEvent, waitMachineIdle,
-  frontmostName,
-} from "./lib/client.mjs";
+  frontmostName, frontFromList } from "./lib/client.mjs";
 import { reapOrphans } from "./lib/procs.mjs";
 
 const FIXTURE = join(ROOT, "bin", "aom-fixture");
@@ -94,7 +93,7 @@ if (!health.axTrusted) {
   process.exit(0);
 }
 const front = async () =>
-  (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name ?? "(none)";
+  frontFromList(await c.tool("desktop_app", { op: "list" }))?.name ?? "(none)";
 /// 两个 fixture 都叫 fixture，所以"被托管的那个在不在前台"必须精确匹配，
 /// 否则替身在前台也会被误判成"没还回去"。
 const isFixtureFront = async () => {

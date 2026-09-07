@@ -215,6 +215,10 @@ helper 建一块你看不见的虚拟显示器（私有 `CGVirtualDisplay`，默
 窗口搬上去，`desktop_do` / `desktop_pointer` / `desktop_screenshot { stage: true }` 都在那上面
 照常工作，主屏上什么都不盖；你通过一个**永不抢焦点**的浮动画中画看过程，角上有「接管」——
 按下窗口搬回主屏、托管翻到你手里（和角标同一个状态机，agent 的下一步收到 `takeover_by_user`）。
+**画中画是界面，不是一张图**：你在画面里的点击、拖拽、右键、滚轮、打字都转给舞台上那一点的
+那扇窗（单发 1.6 ms，不动你的光标、不换前台、不经过接管状态机），而且目标**不必**是 agent
+搬上去的窗口——舞台上弹出来的系统授权框那一类同样点得到，因为这条路一层 AX 都不走。收工时
+舞台上那些不是 agent 搬上去的窗口也会被一并请回你看得见的屏幕。
 收工 `release`：窗口回原位，显示器消失。显示器由一个子进程持有：`CGVirtualDisplay` 没有"拆掉"
 的方法，释放对象也不消失（实测），只有进程退出才消失——所以子进程退出就是释放，helper 被
 `kill -9` 它也跟着退（实测 302ms 内显示器消失），不会留下一块幽灵屏。搬窗两条路：AX 位置写入；
@@ -300,14 +304,17 @@ Claude Desktop · flomo-agent
   自动给出移交提示而不是硬啃——不是没试：`AXManualAccessibility` 写入返回 **-25205**、
   `AXEnhancedUserInterface` 返回 **-25208**，写完再读还是那些 AXGroup
 - **动得稳**：优先 AX 动作（`Press`），退而求其次才是投递给目标 pid 的合成事件；
-  永不碰全局输入队列
+  永不碰全局输入队列。而「成功」不等于「做了」——有的工具包对**任意**动作名都答成功
+  （实测 Qt：连一个根本不存在的动作名都答成功，同一发在 AppKit 上是 AXError -25205），
+  所以动作之后回读一份可观测签名，结果里的 `effect` 才是答案，`effect:"none"` 还会
+  指出这类控件该走哪条路
 - **托管是围栏，不是牢笼**：挡用户的输入靠「一块盖在窗口上的面板」和「一个只在
   被托管应用位于前台时才丢事件的键盘 tap」，逃生快捷键永远放行，helper 进程一死
   拦截立刻全部失效
 - **权限面小**：只需要 Accessibility（托管的键盘拦截也是它，不额外要
   Input Monitoring）；Screen Recording 可选（只影响截图）
-- **可通读**：三个 Swift 源文件（`main.swift` 10.5k 行 + `stack.swift` + `stage.swift`）
-  + 两个零依赖 Node 文件（`server.mjs` 1.7k 行 + CDP 通道 `web.mjs`），外加移植来的
+- **可通读**：三个 Swift 源文件（`main.swift` 12.8k 行 + `stack.swift` + `stage.swift`）
+  + 两个零依赖 Node 文件（`server.mjs` 1.9k 行 + CDP 通道 `web.mjs`），外加移植来的
   身份 / trace 模块，编译产物约 1.4MB，无遥测
 
 ## 安装

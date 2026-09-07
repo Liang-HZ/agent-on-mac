@@ -33,8 +33,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   startClient, check, checkHid, skipHid, failures, skips, sleep, ROOT, waitMachineIdle,
-  humanIdleSeconds,
-} from "./lib/client.mjs";
+  humanIdleSeconds, frontFromList } from "./lib/client.mjs";
 import { reapOrphans } from "./lib/procs.mjs";
 
 /// Build when the binary is missing OR older than its source. The plain
@@ -1026,7 +1025,7 @@ if (!h.axTrusted) {
     AGENT_ON_MAC_STATE_DIR: stateDir(),
     AGENT_ON_MAC_CONFIRM_TIMEOUT_MS: "33000",
   });
-  const frontBefore = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+  const frontBefore = frontFromList(await c.tool("desktop_app", { op: "list" }))?.name;
   const t0 = Date.now();
   const r = await clickDelete(c);
   const elapsed = Date.now() - t0;
@@ -1056,7 +1055,26 @@ if (!h.axTrusted) {
       elapsed > 30_000,
       `${elapsed}ms`
     );
-    const frontAfter = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost)?.name;
+    // 「谁在前台」偶尔答不出来（`NSWorkspace` 的那份缓存要 run loop 转过才更新，
+    // 见 helper 里 frontmostApp 上的实测），而答不出来和「人换了应用」是两件事——
+    // 原来两者都落进同一条 skip，报出来是「人在 33 秒里换了应用（WeChat -> undefined）」，
+    // 把一次读不到说成了一次人的动作。**答不出来就再问**，最多 5 秒；还是答不出来
+    // 就红在这里，因为那时候连"前台有没有被抢"这件事都没法回答。
+    // `apps` 只列 `.regular` 的应用（那是这个列表自己的契约），而前台**可以是一个
+    // accessory 应用**——菜单栏应用，以及跑测时的 fixture 本身。所以先问顶层那一栏
+    // `frontmost`：它正是为这件事存在的，不按 activationPolicy 过滤。
+    let frontAfter;
+    for (let i = 0; i < 20; i++) {
+      const list = await c.tool("desktop_app", { op: "list" });
+      frontAfter = frontFromList(list)?.name;
+      if (frontAfter) break;
+      await sleep(250);
+    }
+    check(
+      "real panel: 收工时问得出「谁在前台」（问不出来就没法判断前台有没有被抢）",
+      !!frontAfter,
+      `frontmost=${JSON.stringify(frontAfter)}`
+    );
     // The hard requirement, asserted unconditionally: a panel that took focus
     // would capture the user's next Return and approve the deletion itself.
     check(

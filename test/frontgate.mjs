@@ -49,8 +49,7 @@ import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
 import {
   startClient, sleep, check, skipHid, failures, skips, ROOT, humanIdleSeconds, waitMachineIdle,
-  postUserEvent,
-} from "./lib/client.mjs";
+  postUserEvent, frontFromList } from "./lib/client.mjs";
 import { killPid, reapOrphans } from "./lib/procs.mjs";
 
 const EXP = join(ROOT, "docs/experiments/no-foreground");
@@ -100,18 +99,102 @@ function gateHas(pid) {
   const out = execFileSync(PERMFRONT, ["has", String(pid)]).toString();
   return /in=1/.test(out);
 }
+const HOSTS_JSON = join(homedir(), ".agent-on-mac/front-gate/hosts.json");
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const OUR_AXD = join(ROOT, "bin", "axd");
+const exeOf = (pid) => { try { return execSync(`ps -p ${pid} -o comm=`).toString().trim(); } catch { return ""; } };
+
+/// 协调点里此刻有哪些条目：`{ "<宿主pid>": { helper, blocked, at } }`。
+function gateOwners() {
+  try {
+    const j = JSON.parse(readFileSync(HOSTS_JSON, "utf8"));
+    return Object.entries(j).map(([host, v]) => ({
+      host: Number(host), helper: Number(v?.helper ?? 0), blocked: v?.blocked ?? [],
+    }));
+  } catch { return []; }
+}
+
+/// **残留**的条目数。这不等于「名单非空」。
+///
+/// 会话级名单只有一张，全机器共用（见 docs/NO-FOREGROUND-ROUTES.md 最后一节）。这台
+/// 机器上常常同时有别的 agent 会话在跑，它们托管应用时立起来的闸是产品在**正常工作**，
+/// 不是残留。实测撞到过：全量里 frontgate 的每一条「闸门已清」都红，`count=145`，而
+/// `hosts.json` 里只有另一个会话的一条（`helper 68472`，装在 `~/.agent-on-mac/runtime`），
+/// 我们自己的条目一条都没有——那一跑什么都没漏，红的是判据。
+///
+/// 残留的准确判据是三条之一：
+///   · 条目的宿主或 helper 已经死了（没人会来撤它）；
+///   · 条目属于**这个检出**的 helper（那就是我们自己没收干净）；
+///   · 名单立着、而协调点里一条都没有（没有主人的名单，最坏的一种）。
+function gateResidue() {
+  const n = gateCount();
+  const owners = gateOwners();
+  if (n <= 0) return { count: 0, n, owners };
+  if (owners.length === 0) return { count: 1, n, owners, why: "名单立着，协调点里却一条都没有" };
+  const bad = owners.filter(
+    (o) => !alive(o.host) || !alive(o.helper) || exeOf(o.helper) === OUR_AXD
+  );
+  return { count: bad.length, n, owners, bad };
+}
+
+
+/// 别的 agent 会话此刻有没有把闸立着。
+///
+/// 会话级名单只有一张，全机器共用，谁写谁就覆盖整张（见 docs/NO-FOREGROUND-ROUTES.md
+/// 最后一节）。所以这一套里凡是要**独占**那张名单的段落，都必须先等到没有别人在用它——
+/// 否则量出来的每一个数都不是产品的行为。实测撞到过：另一个会话（helper 68472）在
+/// 托管剪映，闸立着 `count=145`，于是这一套十几条断言同时红，而我们自己什么都没漏。
+///
+/// 「名单立着、但没有活着的外来主人」不在等待之列：那正是残留，是这一套要抓的东西。
+async function awaitNoForeignGate(label, ms = 120_000) {
+  const t0 = Date.now();
+  const foreign = () => gateOwners().filter((o) => alive(o.host) && exeOf(o.helper) !== OUR_AXD);
+  while (Date.now() - t0 < ms) {
+    if (foreign().length === 0) return true;
+    await sleep(1000);
+  }
+  check(
+    `${label}: 等到别的会话把闸撤掉（这一段要独占那张会话级名单）`,
+    false,
+    `等了 ${Math.round((Date.now() - t0) / 1000)}s，owners=${JSON.stringify(gateOwners())}`
+  );
+  return false;
+}
+
+
+/// 一段测量期间，别的会话有没有往那张共用名单里写过。
+const foreignGateStamp = () =>
+  JSON.stringify(gateOwners().filter((o) => alive(o.host) && exeOf(o.helper) !== OUR_AXD));
+
+/// 量一次名单的形状；量到不对时先问一句「刚才有没有别的会话动过这张名单」。
+///
+/// 会话级名单只有一张，别人写一次就是**整张覆盖**——那一刻量到的不是产品的行为。
+/// 所以：没有外来主人时量到什么就是什么（红就是红）；有外来主人时等它撤掉再量，
+/// 最多三次。实测撞到过：另一个会话在托管剪映，同一段用例这一跑四条红、下一跑全绿。
+async function measureGate(fn, tries = 3) {
+  let r;
+  for (let i = 0; i < tries; i++) {
+    const before = foreignGateStamp();
+    r = await fn();
+    const after = foreignGateStamp();
+    if (r.ok) return r;
+    if (before === "[]" && after === "[]") return r;
+    await awaitNoForeignGate(`重测（第 ${i + 1} 次量到的名单是别的会话写的）`, 60_000);
+  }
+  return r;
+}
+
 /// 退出前无条件核实一次。这是本文件里最重要的一行：残留的名单没有界面提示。
 function assertGateClear(label) {
-  const n = gateCount();
-  // 名单非空时**必须**说得出「谁还在挡」。这一行是取证：协调点里剩下的条目就是答案，
-  // 而「残留」和「另一个活着的宿主正在挡人」从 count 上分不开——只有这个文件分得开。
-  let who = "";
-  if (n > 0) {
-    try { who = ` hosts.json=${readFileSync(join(homedir(), ".agent-on-mac/front-gate/hosts.json"), "utf8").slice(0, 400)}`; }
-    catch (e) { who = ` hosts.json unreadable: ${e.code}`; }
-  }
-  check(`${label}: 闸门已清（permittedFrontASNs 为空或不存在）`, n <= 0, `count=${n}${who}`);
-  return n;
+  const r = gateResidue();
+  const who = r.n > 0
+    ? ` count=${r.n} owners=${JSON.stringify(r.owners)}${r.why ? " " + r.why : ""}`
+    : "";
+  check(
+    `${label}: 闸门没有留下残留（清了，或者立着的那张属于另一个活着的会话）`,
+    r.count === 0, `residue=${r.count}${who}`
+  );
+  return r.count;
 }
 
 function sampler(seconds, baseline, tag) {
@@ -191,7 +274,6 @@ function attendWatch() {
   }, 500);
   return { stop: () => { clearInterval(t); return { seenActive, min }; } };
 }
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 // ---------------------------------------------------------------------------
 // 兜底 ①：helper 启动时无条件清一次
@@ -210,7 +292,7 @@ console.log("=== 兜底 ①：helper 启动无条件清残留 ===");
     { stdio: "ignore" });
   const probe = startClient();
   await probe.rpc("initialize", { protocolVersion: "2024-11-05" });
-  const front0 = (await probe.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost).pid;
+  const front0 = frontFromList(await probe.tool("desktop_app", { op: "list" })).pid;
   probe.kill();
   await sleep(1200);
   const residue = spawn(PERMFRONT, ["allow", String(seed.pid), String(front0), "5"], { stdio: "ignore" });
@@ -221,7 +303,7 @@ console.log("=== 兜底 ①：helper 启动无条件清残留 ===");
   await c0.tool("desktop_app", { op: "status" });
   const after = gateCount();
   check("启动前确实有残留名单", before > 0, `count=${before}`);
-  check("helper 启动后残留已被清掉", after <= 0, `count=${after}`);
+  check("helper 启动后残留已被清掉", gateResidue().count === 0, `count=${after} residue=${JSON.stringify(gateResidue())}`);
   kill(residue.pid);
   kill(seed.pid, "SIGKILL");
   c0.kill();
@@ -245,10 +327,11 @@ if (health.frontGate === "unavailable" || health.frontGate === "disabled") {
 }
 const HELPER_PID = health.pid;
 check("闸门起来时是撤着的（不常开）", health.frontGate === "off");
+await awaitNoForeignGate("开场");
 assertGateClear("开场");
 
 const apps = await c.tool("desktop_app", { op: "list" });
-const userFront = apps.apps.find((a) => a.frontmost);
+const userFront = frontFromList(apps);
 console.log(`用户此刻的前台：${userFront?.name} (pid ${userFront?.pid})`);
 
 // ---------------------------------------------------------------------------
@@ -389,7 +472,7 @@ for (const appName of ["Obsidian", "draw.io"]) {
     skipHid(`${appName}：本机没装`);
     continue;
   }
-  const front = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost);
+  const front = frontFromList(await c.tool("desktop_app", { op: "list" }));
   const idleOk2 = await waitMachineIdle();
   const watch2 = attendWatch();
   const s = sampler(14, front.pid, `gate-open-${appName}`);
@@ -468,6 +551,7 @@ for (const appName of ["Obsidian", "draw.io"]) {
 // 三、兜底 ②：SIGTERM
 // ---------------------------------------------------------------------------
 console.log("\n=== 兜底 ②：SIGTERM helper → 闸门撤掉 ===");
+await awaitNoForeignGate("兜底 ②：SIGTERM hel");
 {
   const c2 = startClient();
   await c2.rpc("initialize", { protocolVersion: "2024-11-05" });
@@ -480,8 +564,8 @@ console.log("\n=== 兜底 ②：SIGTERM helper → 闸门撤掉 ===");
   check("SIGTERM 前闸门确实立着", up > 0, `count=${up}`);
   kill(h2.pid, "SIGTERM");
   let cleared = -1, waited = 0;
-  while (waited < 2000) { await sleep(100); waited += 100; cleared = gateCount(); if (cleared <= 0) break; }
-  check("SIGTERM 后闸门已清", cleared <= 0, `count=${cleared} 用了 ${waited}ms`);
+  while (waited < 2000) { await sleep(100); waited += 100; cleared = gateResidue().count; if (cleared <= 0) break; }
+  check("SIGTERM 后这个 helper 的闸门条目没了", cleared <= 0, `residue=${cleared} 用了 ${waited}ms`);
   kill(p.pid, "SIGKILL");
   c2.kill();
   await sleep(800);
@@ -491,6 +575,7 @@ console.log("\n=== 兜底 ②：SIGTERM helper → 闸门撤掉 ===");
 // 四、兜底 ③：kill -9（helper 留不下任何通知，只有宿主子进程的 getppid 轮询能救）
 // ---------------------------------------------------------------------------
 console.log("\n=== 兜底 ③：kill -9 helper → 1 秒内闸门已清 ===");
+await awaitNoForeignGate("兜底 ③：kill -9 hel");
 {
   // 这一套自己还开着一个 helper（`c`），它的宿主是**应该**活着的。所以「有没有留下
   // 孤儿」只能比对「被 kill 的那个 helper 的宿主」，不能数总数。
@@ -507,8 +592,8 @@ console.log("\n=== 兜底 ③：kill -9 helper → 1 秒内闸门已清 ===");
   const t0 = Date.now();
   kill(h3.pid, "SIGKILL");
   let cleared = -1, ms = 0;
-  while (Date.now() - t0 < 3000) { await sleep(50); cleared = gateCount(); if (cleared <= 0) { ms = Date.now() - t0; break; } }
-  check("kill -9 后 1 秒内闸门已清", cleared <= 0 && ms > 0 && ms <= 1000, `count=${cleared} 用了 ${ms}ms`);
+  while (Date.now() - t0 < 3000) { await sleep(50); cleared = gateResidue().count; if (cleared <= 0) { ms = Date.now() - t0; break; } }
+  check("kill -9 后 1 秒内这个 helper 的闸门条目没了", cleared <= 0 && ms > 0 && ms <= 1000, `residue=${cleared} 用了 ${ms}ms`);
   // 宿主自己也该走掉——留一个持有过名单的孤儿进程比留名单本身还难查。
   await sleep(500);
   const after = execSync("pgrep -f front-gate-host || true").toString().trim().split(/\s+/).filter(Boolean);
@@ -540,6 +625,7 @@ console.log("\n=== 兜底 ③：kill -9 helper → 1 秒内闸门已清 ===");
 //     (960.0, 540.0)——**0 px**，一个键都没有。
 // ---------------------------------------------------------------------------
 console.log("\n=== 五、边界三：用户一动手 → 闸门撤；他停手 → 闸门回来 ===");
+await awaitNoForeignGate("五、边界三：用户一动手 → 闸门");
 {
   const p = spawn(PROVOKE, ["--secs", "30", "--warmup", "25", "--activate-ms", "0", "--quiet"],
     { stdio: "ignore" });
@@ -611,7 +697,10 @@ console.log("\n=== 五、边界三：用户一动手 → 闸门撤；他停手 �
           `count=${back} 用了 ${backMs}ms frontGate=${st5.frontGate} idleMin=${idleMin.toFixed(1)}s`);
         check("重新立起来的时间 = 1.2s 的让路窗口 + 一拍（≤1.5s）",
           backMs >= 0 && backMs <= 1500, `${backMs}ms（让路窗口 1200ms + 一拍 100ms）`);
-        check("重新立起来之后挡的仍是那个 fixture", !gateHas(p.pid));
+        const rBack = await measureGate(async () => ({
+          ok: !gateHas(p.pid), detail: `count=${gateCount()}`,
+        }));
+        check("重新立起来之后挡的仍是那个 fixture", rBack.ok, rBack.detail);
       }
     }
     await c.toolErr("desktop_session", { op: "release", pid: p.pid });
@@ -629,6 +718,7 @@ console.log("\n=== 五、边界三：用户一动手 → 闸门撤；他停手 �
 // 有没有重拉、重拉之后闸门是不是真的又管用了、以及不再拉的时候有没有说。
 // ---------------------------------------------------------------------------
 console.log("\n=== 六、kill -9 闸门宿主 → helper 重拉；5 次之后放弃并上报 ===");
+await awaitNoForeignGate("六、kill -9 闸门宿主 →");
 {
   const c4 = startClient();
   await c4.rpc("initialize", { protocolVersion: "2024-11-05" });
@@ -673,10 +763,12 @@ console.log("\n=== 六、kill -9 闸门宿主 → helper 重拉；5 次之后放
           JSON.stringify((now.frontGateHostLog ?? []).slice(-3)));
         // 重拉之后闸门要**真的又管用**，不是只有一行 available。再做一次挑衅验证：
         // 名单非空、而被托管的那个 fixture 不在名单里。
-        let up = 0, w = 0;
-        while (w < 3000) { up = gateCount(); if (up > 0) break; await sleep(100); w += 100; }
-        check("重拉之后闸门功能恢复：名单非空且不含被托管的 fixture",
-          up > 0 && !gateHas(p.pid), `count=${up}`);
+        const rUp = await measureGate(async () => {
+          let up = 0, w = 0;
+          while (w < 3000) { up = gateCount(); if (up > 0) break; await sleep(100); w += 100; }
+          return { ok: up > 0 && !gateHas(p.pid), detail: `count=${up}` };
+        });
+        check("重拉之后闸门功能恢复：名单非空且不含被托管的 fixture", rUp.ok, rUp.detail);
       }
     }
     if (ok) {
@@ -713,6 +805,7 @@ console.log("\n=== 六、kill -9 闸门宿主 → helper 重拉；5 次之后放
 // 这一条不占前台：只托管一个 warmup 期内不开窗的 fixture，然后读名单。
 // ---------------------------------------------------------------------------
 console.log("\n=== 七、测试缝关掉闸门时，名单确实没立 ===");
+await awaitNoForeignGate("七、测试缝关掉闸门时，名单确实没");
 {
   const c5 = startClient({ AGENT_ON_MAC_TEST_FRONT_GATE: "off" });
   await c5.rpc("initialize", { protocolVersion: "2024-11-05" });
@@ -730,9 +823,12 @@ console.log("\n=== 七、测试缝关掉闸门时，名单确实没立 ===");
     skipHid(`测试缝用例 — 托管失败：${hold5.error}`);
   } else {
     // 同样的托管，在缝**关掉**的那一跑里（第一节）名单是非空的；这里必须一直是空的。
-    let maxSeen = -1;
-    for (let i = 0; i < 12; i++) { maxSeen = Math.max(maxSeen, gateCount()); await sleep(100); }
-    check("缝下托管 1.2s 期间名单一次都没立起来", maxSeen <= 0, `最大 count=${maxSeen}`);
+    const rSeam = await measureGate(async () => {
+      let maxSeen = -1;
+      for (let i = 0; i < 12; i++) { maxSeen = Math.max(maxSeen, gateCount()); await sleep(100); }
+      return { ok: maxSeen <= 0, detail: `最大 count=${maxSeen}` };
+    });
+    check("缝下托管 1.2s 期间名单一次都没立起来", rSeam.ok, rSeam.detail);
     check("缝下没有闸门宿主子进程", !((await c5.tool("desktop_app", { op: "status" })).frontGateHostPid > 0),
       `frontGateHostPid=${(await c5.tool("desktop_app", { op: "status" })).frontGateHostPid}`);
     await c5.toolErr("desktop_session", { op: "release", pid: p.pid });
@@ -764,6 +860,7 @@ console.log("\n=== 七、测试缝关掉闸门时，名单确实没立 ===");
 //   ③ 两个都退出之后名单是空的（`(absent)`）。
 // ---------------------------------------------------------------------------
 console.log("\n=== 八、两个独立 helper 同时立闸：并集，不互相盖写 ===");
+await awaitNoForeignGate("八、两个独立 helper 同时");
 {
   const dirA = mkdtempSync(join(tmpdir(), "aom-gate-a-"));
   const dirB = mkdtempSync(join(tmpdir(), "aom-gate-b-"));
@@ -795,7 +892,7 @@ console.log("\n=== 八、两个独立 helper 同时立闸：并集，不互相�
     await sleep(1000);
     const holdA = await cA.toolErr("desktop_session", { op: "hold", pid: pa.pid });
     const holdB = await cB.toolErr("desktop_session", { op: "hold", pid: pb.pid });
-    const front8 = (await c.tool("desktop_app", { op: "list" })).apps.find((a) => a.frontmost);
+    const front8 = frontFromList(await c.tool("desktop_app", { op: "list" }));
     const idleOk8 = await waitMachineIdle();
     if (holdA.error || holdB.error || !idleOk8) {
       skipHid(`两个 helper 的闸门 — ${holdA.error ?? holdB.error ?? "机器上有人在动，闸门本来就撤着"}`);
@@ -957,24 +1054,30 @@ console.log("\n=== 八、两个独立 helper 同时立闸：并集，不互相�
       //    的死条目要剔除，否则一个被 kill -9 的 helper 会永久挡住一个应用。
       kill(hA, "SIGKILL");
       hA = null;
-      const t1 = Date.now();
-      const after = [];
       // 前 500ms 不采：A 的宿主发现父进程没了会先把名单整张清掉（那是安全方向的
       // 兜底），B 的宿主下一拍（≤50ms）重新立起来。判据是「3 秒内仍然完整」，
       // 不是「一个采样点都不许空」。
-      await sleep(500);
-      while (Date.now() - t1 < 3000) {
-        after.push({ t: Date.now() - t1, n: gateCount(), a: gateHas(pa.pid), b: gateHas(pb.pid) });
-        await sleep(200);
-      }
-      const stillB = after.filter((x) => x.b || x.n <= 0);
+      const rAB = await measureGate(async () => {
+        const after = [];
+        const t2 = Date.now();
+        await sleep(500);
+        while (Date.now() - t2 < 3000) {
+          after.push({ t: Date.now() - t2, n: gateCount(), a: gateHas(pa.pid), b: gateHas(pb.pid) });
+          await sleep(200);
+        }
+        const stillB = after.filter((x) => x.b || x.n <= 0);
+        const freedA = after.filter((x) => x.a).length;
+        return {
+          ok: after.length > 0 && stillB.length === 0 && freedA >= after.length - 2,
+          after, stillB, freedA,
+          detail: `B 失守 ${stillB.length}/${after.length}，A 仍在名单里 ${freedA}/${after.length} `
+            + JSON.stringify(after.slice(0, 3)),
+        };
+      });
       check("杀掉 A 之后，B 的闸门 3 秒内仍然完整（名单非空且不含 B 的目标）",
-        after.length > 0 && stillB.length === 0,
-        `${stillB.length}/${after.length} 次失守 ` + JSON.stringify(after.slice(0, 3)));
-      const freedA = after.filter((x) => x.a).length;
+        rAB.after.length > 0 && rAB.stillB.length === 0, rAB.detail);
       check("杀掉 A 之后，A 挡着的那个 pid 被放行（协调点剔除了死条目）",
-        after.length > 0 && freedA >= after.length - 2,
-        `${freedA}/${after.length} 次在名单里 ` + JSON.stringify(after.slice(0, 3)));
+        rAB.after.length > 0 && rAB.freedA >= rAB.after.length - 2, rAB.detail);
 
       await cB.toolErr("desktop_session", { op: "release", pid: pb.pid });
       await sleep(500);

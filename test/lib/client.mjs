@@ -57,6 +57,16 @@ export function startClient(env = {}) {
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/// 「谁在前台」，按 `desktop_app {op:"list"}` 的两栏读。
+///
+/// 顶层 `frontmost` **不按 activationPolicy 过滤**；`apps` 只列 `.regular` 的应用，那是
+/// 它自己的契约。只读后者的话，前台恰好是一个 accessory 应用的那一刻（菜单栏应用，以及
+/// 跑测时好几个 fixture 本身）会读到 `undefined`——而 `undefined` 和「前台是别人」在调用方
+/// 看来一模一样，于是一次读不到被写成一次人的动作。这个函数是那件事的唯一读法。
+export const frontFromList = (list) =>
+  list.frontmost ?? (list.apps || []).find((a) => a.frontmost);
+
+
 // ---------------------------------------------------------------------------
 // Foreground sessions for the suites whose assertions NEED the front (takeover,
 // tapstall, e2e's cmd+s micro-activations). Three layers, all sharing the same

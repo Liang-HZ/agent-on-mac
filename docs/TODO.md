@@ -1,6 +1,6 @@
 # 收口台账
 
-**未完成 0 条。** 这台机器上查过的问题一共 37 条：35 条关掉了，2 条判定不可解并附了
+**未完成 0 条。** 这台机器上查过的问题一共 58 条：56 条关掉了，2 条判定不可解并附了
 实测证据。每条保留原文的现场、数据和**已经实测排除的假设**——排除项是最贵的部分，
 重开同一个问题时先读它，不要重走一遍。
 
@@ -1492,4 +1492,404 @@ Space 桥接 307–308 ms，而 E 那一次是 400 ms 加一次前台借用。
 
 ---
 
-条目数：37（未完成 0 + 已完成 35 + 已判定不可解 2）。
+## 画中画：看得见、伸得进去
+
+用户把舞台的画中画拉大到接近全屏之后报了一件事：**面板里什么都点不动**——舞台上的应用点不了，
+舞台上弹出来的系统授权框点不了，连「接管 / Take over」也点不动。查下来是五件互相独立的事。
+
+### 38. ~~画中画里点不动：面板是一张图，没有任何东西把点击转到舞台上~~ 已做
+
+**根因（实测）**：面板中间是 `NSImageView` 上贴的一张 8fps 舞台截图。会话级点击落在图上时
+`sendEvent` 收到 `leftMouseDown`、`hitTest` 命中 `NSImageView`，**到此为止**——没有任何代码
+把它换算成舞台上的事件。同时 `isMovableByWindowBackground = true` 会把落在图上的每一下按压
+变成"拖窗口"，所以就算加了转发也看不到它。
+
+**修法**：`StageMirrorView`（`helper/stage.swift`）。落点去掉 `scaleProportionallyUpOrDown`
+的居中留白、按缩放还原、翻成 CG 坐标映射到舞台的全局坐标，取那一点上最靠前的窗口
+（`CGWindowListCopyWindowInfo`，层级 0–8），用 `postMouseToWindow` / `backgroundScroll`
+（`desktop_pointer` 后台通道的同一条 SkyLight 按窗口投递）投过去。`isMovableByWindowBackground`
+关掉。**单发 1.61 ms**，不动光标（点完光标仍在 `[835,152]`，不在舞台 `[-1600,0,1600,900]` 内），
+不换前台（全程 `frontmostApplication` 不变）。
+
+**键盘**：`keyDown` 只送给 key window，所以面板必须能成为 key。非激活面板成为 key **不改前台**
+（实测：`makeKeyAndOrderFront` 之后 `isKeyWindow=true`、`keyDown` 到位，而前台在之前/之中/之后
+三次采样都还是用户那个应用）。但它确实会把键盘从用户的应用那里接过来，所以 `wantsKey` 默认
+false，只有用户在画面里点过一下才打开。按键不按落点派送，只送给第一响应者——所以镜像还要
+`makeFirstResponder`（漏掉这一步的现象是面板 isKey=true、keyDown 到了窗口、落点 `(-589,846)`
+在内容视图之外、转发看不到它）。实测在舞台上的输入框里打出 `qw`。
+
+**断言**：`test/pipinput.mjs`（点击 / 键盘 / 滚轮 / 拖拽 / 两条否定用例 / 不抢前台 / 不动光标 / 耗时上限）。
+
+### 39. ~~舞台上的外来窗口：不属于任何 staged pid，AX 也未必看得见~~ 已做
+
+**是什么**：系统授权面板落在目标应用窗口所在的那块显示器上；应用在舞台上，面板就也在舞台上。
+它不在 `staged` 里，所以"搬回原位"那一步一个都不管它，而它又是用户最想伸手的东西。
+
+**两条路都通了**：① 画中画里直接点——转发那条路一层 AX 都不走，只要窗口服务器认得那扇窗、
+SkyLight 问得出 owner 就投得到；实测样本 `bin/aom-stagealert`（另一个进程、层级 `.modalPanel`、
+`accessibilityElement=false`）的 Allow 被按到。② 接管 / `release` 时一并请回来：`sweepForeignLocked`
+扫和舞台相交、且不属于 helper 自己的窗口，AX 写位置，AX 看不见就先走 Space 桥接。实测：接管前
+`[-1400,272,380,188]`（舞台上），接管后 `[544,569,380,188]`（主屏）。
+
+**层级必须卡到 0–8**：舞台是一块真显示器，**它自己也有一整条菜单栏**。不卡这一刀的话一次接管会
+去搬十几个菜单栏图标然后报十几条搬不动（实测名单里有 Control Center、Spotlight、输入法、
+Window Server 的菜单栏条）。0 普通 / 3 浮动 / 8 模态面板留下，20 程序坞 / 24 菜单栏 / 25 菜单栏项 /
+101 弹出菜单排掉。
+
+### 40. ~~画中画会被窗口服务器挪到别的显示器上，包括舞台自己~~ 已做
+
+**实测**：同一段代码请求主屏右下角 `(1424, 82)`，`orderFrontRegardless()` 之后回读是
+`(2936, 98)`——另一块显示器上；另一次（面板接近全屏那一档）回读是 `(-1900, 86)`，**就在舞台
+那块虚拟显示器上**。同样的配置在别的时刻又一次都不挪。九种组合逐个 A/B（`canJoinAllSpaces` /
+`fullScreenAuxiliary` / `ignoresCycle` / `.floating` / panel vs window / `orderFront` vs
+`orderFrontRegardless`）**都不挪**，所以不是某个 collectionBehavior 位，是窗口服务器按当时的
+显示器布局自己挪的。
+
+**为什么要命**：面板落在舞台上不是"看不见"——它照样在窗口列表里、照样被截图截到，用户在截图里
+看得清清楚楚，可是光标走不过去，于是面板上的一切、包括那颗「接管」按钮，一下也点不动。
+**这正是用户那次报告的形状。**
+
+**修法**：候选屏按身份排掉所有舞台（`CGDisplayVendorNumber == 0x1234 && CGDisplayModelNumber
+== 0x5678`，别的会话开的也排得掉）；摆完回读、不在真屏上就再设，最多三次，每次记账；剩下的
+实情写进 `pip.placement`。判据只有"别在舞台上"——用户把面板拖到第二块真显示器上是他的自由。
+`didChangeScreenParametersNotification` 上再对一遍。
+
+### 41. ~~「点不动」这句话没有任何数据能回答~~ 已做
+
+一发点击可能压根没送到这个进程、可能送到了却落在留白上、可能落对了地方而舞台上那一点没有
+窗口——三种长得一模一样。现在 `stage status` 的 `pip.input` 保留最近 24 条：落点、命中的视图、
+换算出来的舞台坐标、投给了哪扇窗、耗时，以及没投出去时**为什么**。面板隐藏之后这份记录仍然报，
+因为"刚才发生了什么"正是那时候要问的。
+
+### 42. ~~两个会话要同样大的舞台会撞身份，而错误指向描述符~~ 已做
+
+**实测（2026-09-07）**：一个会话已经持有 1920×1080 的舞台时，另一个会话要 1920×1080，
+`-[CGVirtualDisplay initWithDescriptor:]` 直接返回 nil，而错误说的是「描述符里少了什么」——
+完全指错方向。序列号是按几何算的（那是为了让 WindowServer 记住尺寸，见第 30 条），于是同样大
+就是同一个身份。
+
+**修法**：从几何那个值起步，在**活着的舞台显示器**的序列号里避让（`stageSerialsInUse`，最多 +32）；
+仍然失败时错误里列出此刻在用的序列号并点明"可能有别的 agent 会话占着一块"。
+
+### 43. ~~ScreenCaptureKit 会把别的显示器的像素当成舞台交出去~~ 已做（自检 + 退回）
+
+**实测（2026-09-07，本机同时有两块舞台）**：`SCShareableContent` 把显示器 155 的 `frame` 报成
+`(-1920,0,1920,1080)`，和 `CGDisplayBounds(155)` 逐位相同；可是 `SCContentFilter(display:)`
+抓回来的像素是**主屏**的（图里是用户的 Finder 窗口）。同一时刻 `CGDisplayCreateImage(155)` 抓的
+是舞台，fixture 好端端在上面。`including:` 只包含舞台上那扇窗的形式同样是一张空图。
+元数据对、像素错——而错的方向最坏：`desktop_screenshot {stage:true}` 会把**用户自己的屏幕**当成
+舞台交出去。
+
+**修法**：和 `postMouseToWindow` 同一个规矩——这条路可不可用是**试出来的**。
+`sckDepictsDisplay` 往舞台上放一块自己的、颜色写死的小窗（`rgb(37,211,102)`），用同一条 SCK 路径
+抓一张，再从图里把那个像素读回来；读到才算数。一块舞台只试一次。没通过就退回
+`CGDisplayCreateImage` 并如实报 `capture:"cgdisplay"` + `captureNote`（带上探针读回的颜色）+
+`foreignWindowsOnStage`。`test/stage.mjs` 的 A/B 因此分两支，两支都是真断言：SCK 可用则排除必须
+真的生效，不可用则必须退回并说明白——**绝不能把没排除过的图当排除过的交出去**。
+
+**没查清的**：SCK 为什么会这样。只知道它在这台机器上、同时存在两块虚拟显示器时会这样；单块舞台
+时以前是好的（第 30 条那一轮的 A/B 数据）。产品不依赖这个答案——自检对任何原因都成立。
+
+## 跑测的判据把「别的 agent 会话」算成了自己的问题
+
+这台机器上常常同时有好几个 agent 会话在跑。下面四条都是同一个形状：**判据是机器全局的，
+而机器不是我们独占的**——于是别人正常工作的时候，我们这边一片红，而我们什么都没漏。
+
+### 44. ~~三处覆盖层 / 闸门判据按名字数，把别的会话的窗口算成了自己的~~ 已做
+
+- `takeover` 的「杀掉 helper 之后覆盖层全消」按 `^axd ` 数窗口。实测红在
+  `axd 1706,37,132,34`——那是另一个会话的角标，我们自己的窗口一个都不剩。
+- `contention` 的「至多一套覆盖层」同样按 `^axd ` 数。
+- `frontgate` 的每一条「闸门已清」判的是 `permittedFrontASNs` 为空。实测红了十几条，
+  `count=145`，而 `hosts.json` 里只有另一个会话的一条（`helper 68472`，装在
+  `~/.agent-on-mac/runtime`）。
+
+**修法**：`aom-zorder` 每行行尾加 owner pid（所有按 `^名字 ` 前缀判断的调用方一个都不用改），
+两处覆盖层判据改成按**本次自己起的 helper 的 pid**；`frontgate` 的「已清」改成「没有**残留**」——
+残留 = 条目的宿主或 helper 死了 / 条目属于这个检出的 helper / 名单立着而协调点里一条都没有。
+另外那几段要**独占**那张会话级名单的用例，进段前先等别的会话把闸撤掉（`awaitNoForeignGate`），
+量到不对时先问一句「刚才有没有别人写过这张名单」，写过就重量（`measureGate`）。
+实测：改前同一段用例这一跑四条红、下一跑全绿；改后连跑两遍 0 红 0 跳过。
+
+### 45. ~~`continuity` 的锁恢复是定睡取样~~ 已做
+
+重启 server 之后睡 2800ms 取一次 `desktop_session {op:"status"}`。实测撞到过一次：锁其实回来了，
+只是比 2800ms 晚，于是「锁还在」「接管还在」两条红，而紧随其后的「agent 仍然被拒」和覆盖层
+那两条全绿——一眼看去自相矛盾。改成**轮询到位再取样**（上限 20s），到不了就红并把最后看到的
+那一份原样打出来。和这个文件里那条前台断言是同一个教训。
+
+### 46. ~~`destructive` 把一次「读不到前台」说成了「人换了应用」~~ 已做
+
+`desktop_app {op:"list"}` 偶尔答不出 frontmost（`NSWorkspace` 那份缓存要 run loop 转过才更新）。
+原来 `frontBefore !== frontAfter` 一律落进同一条 skip，报出来是「人在 33 秒里换了应用
+（WeChat -> undefined）」——把一次读不到说成了一次人的动作，而且变成一条跳过。现在读不到就再问
+（最多 5s），还是读不到就**红**：那时候连"前台有没有被抢"这件事都没法回答。
+
+### 47. ~~Automation 授权闸那一段靠「本机碰巧有没有样本」~~ 已做
+
+那一段要一个**从没被脚本化过、又有脚本字典**的应用在跑。找不到就整段跳过——而它验的恰恰是
+「不去触发那扇抢前台的授权面板」，最不该静默。样本不够就**去造样本**：套件自己打一个最小 .app
+（`test/fixture/scriptable.swift` + Info.plist 里 `NSAppleScriptEnabled`，bundle id 是本项目专用的
+一个），`automation` 恒为 `undetermined`。造它不引发任何面板——产品在发出第一条 Apple Event
+之前就拒绝了。`reapOrphans` 的路径判据同时放宽到 `bin/<名字>.app/Contents/MacOS/<名字>`。
+
+### 48. ~~`desktop_app {op:"list"}` 会答不出「谁在前台」，而缺失被读成了「前台变了」~~ 已做
+
+**根因（实测）**：`frontmost` 来自 `NSWorkspace.shared.frontmostApplication`——一份**通知
+驱动的缓存**，它会答 nil（切换的那一瞬、启动早期、进程表抖动）。答 nil 的后果不是"没有
+前台"，是这个工具**回答不了**这个问题；而在调用方那里，缺失和「前台是别人」长得一模一样：
+`apps.find(a => a.frontmost)?.name` 读到 `undefined`。
+
+同一个形状在三处出现过：`bgpointer` 的「用户的前台应用没被动过 — WeChat -> undefined」、
+`destructive` 的「人在 33 秒里换了应用（WeChat -> undefined）」、`e2e-controls` 注释里记的
+「Claude -> undefined」。**每一次都被写成了「前台变了」或者「人动手了」**，而真相是那一读
+没答上来。
+
+**修法（两半，缺一还是会答 undefined）**：
+
+① 缓存答不上来时问**窗口服务器**（`SLPSGetFrontProcess`，也就是决定事件派给谁的那一方，
+和 `FrontGuard` 同一个口径），再按 pid 取回应用对象。`desktop_app {op:"list"}` 顶层那一栏
+`frontmost` 和 `desktop_overview` 都走它。
+
+② `apps[]` 里每一条的 `frontmost` 原来各自读 `NSRunningApplication.isActive`——同一份缓存，
+同一个毛病，于是**整份列表里一条 `frontmost` 都没有**，调用方的 `apps.find(a => a.frontmost)`
+读到 `undefined`。现在这一栏和顶层那一栏同源：问一次窗口服务器，谁的 pid 对上谁是 true。
+
+还有第三种 `undefined`，它不是 bug 而是契约：`apps` **只列 `.regular` 的应用**，而前台可以是
+一个 accessory 应用（菜单栏应用，以及跑测时好几个 fixture 本身）。顶层 `frontmost` 不按
+activationPolicy 过滤，正是为这件事存在的。所以「谁在前台」只有一种读法——先顶层，再列表——
+测试侧收进 `test/lib/client.mjs` 的 `frontFromList`，七个套件里那十条各读各的全部改掉了
+（`bgpointer` / `destructive` / `frontgate` / `focus` / `primitives` / `overview` / `stage`）。
+
+实测：改前跑测里反复出现 `-> undefined`；改后连读 40 次，答不上来 0 次。
+
+## 通道如实回话：ok 不等于做了，complete 不等于全部
+
+三条都是同一个形状：**工具把下层的返回值原样转发，而那个返回值答的不是调用方问的问题。**
+在自绘控件的应用（Qt/QML）上三条同时出现，于是一次读+一次点看起来都成功，实际什么也没发生。
+
+### 49. ~~Qt/QML 自绘控件 `AXPress` 返回 ok 却什么也不发生~~ 已做
+
+**根因（实测 A/B，2026-09-07，本机）**：不是"这个控件比较特殊"，是**那座桥对任意动作名都答成功**。
+
+| 应用 | `AXPress` | 一个根本不存在的动作名 `AXNoSuchActionAtAll` |
+|---|---|---|
+| AppKit（`bin/aom-fixture` 的 Plain Button） | 成功，按钮真的响应 | **AXError -25205**（动作不支持） |
+| Qt（剪映 11.3.0，pid 49283，`automationrecycleBinBtn`） | 成功，界面纹丝不动 | **成功** |
+
+同一个元素 `desktop_ax {op:"actions"}` 报的是 `["AXPress","AXRaise"]`，而 `desktop_query`
+的 `actions` 只有 `["Raise"]`——两处不一致本身也说明这些自报的能力靠不住。所以
+`AXUIElementPerformAction` 的成功返回在这类应用上**信息量为零**，不能转发成 `ok:true` 就完。
+
+**修法**：`ActionEffect`（`helper/main.swift`）。动作之后回读一份可观测签名比一比：元素自己的
+状态（值 / 标题 / 描述 / 选中 / 焦点 / 可用 / 位置 / 大小 / 子节点数，一次批读）、**这个 pid 的
+窗口清单**（`CGWindowListCopyWindowInfo`，问的是窗口服务器，完全不经应用的无障碍桥——对话框、
+菜单、弹层开出来都在这里现形）、以及应用说谁有焦点。三样都没动就报 `effect:"none"` +
+`effectNote`（比过什么、以及替代通道）；变了报 `effect:"changed"`。成本最多 450 ms
+（50/150/250 三档，一变就返回），`verify:false` 关掉。
+
+**Qt 上有效的替代通道（实测）**：同一个按钮，`AXPress` 什么也不做；按 `desktop_read_window`
+读到的 frame `[1452,646,26,24]` 做一次 `desktop_pointer` 坐标点击，走后台事件记录通道
+（`method:"event_record"`、`activated:false`、不动光标不换前台），**当场开出了「最近删除」
+对话框**——窗口数 1 → 2，读树从 28 个节点变成那扇新窗。自绘控件走坐标，不走动作。
+
+**断言**：`test/effect.mjs` + `test/fixture/inert.swift`（本机造不出 Qt，就用 AppKit 造出同样的
+形状：一个实现了 `accessibilityPerformPress()`、返回 true、函数体是空的控件）。六条：假动作仍然
+"成功"、结果报 `effect:"none"`、话里给得出替代通道、耗时报得出来、真做事的那个报 `changed`
+且不带告警、`verify:false` 不做核对也不假装做过。
+
+### 50. ~~不带 selector 的 `desktop_query` 在 Qt 上"漏掉大半棵树"，而它报 complete:true~~ 已做
+
+**根因（实测）：不是枚举漏了，是镜头滤掉之后没人说。** 剪映 11.3.0 首页窗口，2026-09-07：
+同一扇窗同一时刻，`desktop_query` 回 **10** 个节点、`stats.complete:true`、`truncated:false`；
+`desktop_read_window` 回 **28** 个。差的 18 个是 15 个 AXStaticText 加 3 个 AXGroup——Qt 把每一张
+草稿卡片整条发成**没有动作的静态文本**，于是"只要能操作的"这面镜头把它们全滤了，只剩下滚动条
+和红绿灯。`max` 加到 5000 一模一样（10 个，46 ms），因为压根不是预算的问题。
+
+**修法**：把 `visited` 的去向补齐并报出来——`stats.filteredOut`（走到了、被镜头滤掉的）、
+`stats.textNodes`（纯文本节点，它们的内容在 `texts` 里），于是
+`visited = emitted + filteredOut + textNodes`，`complete:true` 只能读成"走查走完了"。
+再加一段 `filtered`：角色分布 + 为什么不在结果里 + 两条出路（`filter:{actionable:false}` 拿 ref、
+`desktop_read_window` 看结构），自绘控件那一类直接指向坐标点击。
+
+**断言**：`test/effect.mjs` 四条（滤掉的有数、说得出角色和出路、账是闭合的、关掉镜头之后它们
+真的都在）。
+
+### 51. ~~`max` 太小会把散文本一起吞掉~~ 已做
+
+**根因（实测）**：两个预算共用一个停止条件。`queryWalk` 在 `state.emitted >= max` 时
+`truncated = true` 并且**整条走查立刻返回空**，而散文本是从下往上冒的，于是那之后的文字一条也
+收不到。本机 `bin/aom-fixture` 2026-09-07：`{max:3, max_texts:400}` 回 3 节点 **1** 条文本，
+同一时刻 `{max:400}` 回 71 节点 **3** 条；剪映上同一对是 **0 条对 30+ 条**。
+
+**修法**：节点预算满只让 `truncated` 立起来，走查继续替 `max_texts` 收文本，直到文本预算也满
+（或者走过的节点数到了硬上限）。另外，预算满而没发出去的那个节点，它认领的文字也还给上面当
+散文本——不然那段字既不在 `nodes` 里也不在 `texts` 里，两头都看不见。修完实测：`{max:3,
+max_texts:400}` 与 `{max:400}` 在 fixture 上都是 15 条文本、在剪映上都是 10 条。
+
+**断言**：`test/effect.mjs` 四条（两次文本一模一样、节点预算照常起作用且如实说没走完、
+反过来卡住文本不影响节点数）。
+
+### 52. ~~那扇「"claude" would like to access data from other apps」不是 Apple Events~~ 已查清
+
+问的是「它来自哪条 Apple Events 路径」。**答案是：不来自 Apple Events。**
+
+**证据**：这句话是系统 TCC 的模板，本机 `TCC.framework` 的 `Localizable.loctable` 里
+逐字对得上——
+
+```
+REQUEST_ACCESS_SERVICE_kTCCServiceSystemPolicyAppData
+  = "“%@” would like to access data from other apps."   （zh_CN：“%@”想访问其他App的数据。）
+REQUEST_ACCESS_SERVICE_kTCCServiceAppleEvents
+  = "“%@” wants access to control “%@”. Allowing control will provide access to
+     documents and data in “%@”, and to perform actions within that app."
+```
+
+两句完全不同：Apple Events 那扇框要点名**两个**应用（谁控制谁），而这扇框只有一个名字。
+所以它是 **`kTCCServiceSystemPolicyAppData`**——macOS 14 起对「读别的应用的数据容器」这件事
+的授权，跟脚本、跟 Apple Events 一点关系都没有。
+
+**是什么动作触发的**：读一个沙盒应用的容器目录。剪映是沙盒应用，而它的用户数据看上去在
+`~/Movies/JianyingPro`——那不是一个"普通目录"，`stat` 出来和
+`~/Library/Containers/com.lemon.lvpro/Data/Movies/JianyingPro` **同设备同 inode**
+（16777232 / 122179188，本机实测）。也就是说，任何进程读 `~/Movies/JianyingPro/**`
+就是在读别的应用的容器，系统于是向**发起读的那个进程**（终端里的 `claude`）弹这扇框。
+
+**建议**：
+- 这类授权是给**读文件的那个进程**的，agent 换不了、也不该替用户点。要走这条路，就在
+  第一次读之前把「要读哪个路径、为什么」告诉用户，让他自己决定——它是一次性的、按应用容器授的。
+- 能不碰容器就不碰：应用自己的对象模型（`desktop_script`）、界面通道（`desktop_query` /
+  `desktop_pointer`）都不触发它。
+- 万一它弹在舞台上（目标应用在舞台上时，它开的框也在舞台上），现在**用户在画中画里点得到**
+  它的 Allow / Don't Allow，接管时也会被一并请回用户看得见的屏幕（第 39 条）。
+
+### 53. ~~画中画拉到很大时，「接管」按钮被挤出屏幕右边~~ 已做
+
+**根因（实测，2026-09-07）**：`resizePanel` 只按宽高比算出尺寸就 `setFrame`，指望 AppKit 的
+`constrainFrameRect` 收着——**它只管顶边不越过菜单栏，不管宽度**。`pip {show:true, width:4000}`
+之后面板 frame 是 `[2616,98,1451,944]`，而那块屏的可见区是 `[1920,32,1512,950]`：面板右边缘
+4067，出界 635 点；「接管」按钮落在 `[3919,950,138,27]`，光标走不过去。**这和第 40 条是同一个
+后果的两条路**——面板在、按钮点不着——只是那一条是被窗口服务器挪走的，这一条是自己长出去的。
+
+**修法**：宽高先收进目标屏的可见区（高度顶到边就反过来收宽度，画面比例不变），原点再往回挪，
+保证整扇面板都在里面。判据仍然是"面板此刻在哪块屏上就在哪块屏里长"——用户把它拖到第二块
+真显示器上是他的自由，只有那块屏是舞台时才拉回候选屏。
+
+**断言**：`test/pipinput.mjs` 的三档宽度（240 / 480 / 4000）各两条：按钮读得到、且整个按钮落在
+某块**用户看得见的**屏的可见区里（舞台那几块不算）。实测宽 4000 时按钮从 `[3919,…]` 变成
+`[3284,…]`，右边缘 3422 ≤ 3432。
+
+### 54. ~~拖拽删除闸在窗口被遮挡时静默放行~~ 已做
+
+**根因（实测，2026-09-07）**：落区的判据是对落点做一次 **system-wide**
+`AXUIElementCopyElementAtPosition`，而这条 API 在被遮挡的窗口上答的是**盖在上面那扇窗**的
+元素——这一条本来就记在 `elementAtScreenPoint` 头上，当时的取舍是"答错的方向是不弹，与
+「只在词表命中时弹」同向"。这一轮撞上了它真正的代价：本机此刻的主显示器是另一个会话建的
+一块虚拟显示器，上面盖着两扇 1920×1080 的全屏窗口，fixture 的窗口整个在它们底下；
+往标着「删除」的落区拖，闸一句话都没说就放行，fixture 的状态变成 `drop:deleted`——
+**东西真的被删掉了，而这道闸存在的全部意义就是拦住它**。
+
+**修法**：调用方**指名**了落区时（`to_ref` / `to_selector`），先读那个元素自己和它 ≤2 层
+祖先的标签，再叠加命中测试和落点窗口标题。这不是给命中测试加个备胎，是把一个已知会答错的
+猜测换成一个确定的事实——我们手里明明有指着那个落区的 ref。按坐标拖（`to_x`/`to_y`）时
+没有这个事实，仍然只能靠命中测试，那一档的取舍不变。
+
+**断言**：`test/destructive.mjs` 原有的两条（回 `destructive_declined`、且 fixture 的状态
+**没有**变成 `drop:deleted`）现在在窗口被完全遮挡的机器上也成立——改前那台机器上它们必红，
+改后 0 red 0 skipped。
+
+### 55. ~~应用藏起来的窗口，被别的应用盖住时就读不到了~~ 已做
+
+**根因（实测，2026-09-07）**：绕过 AX 树去读「窗口服务器看得见、而应用自己不通过
+AXWindows 交代」的那些窗口时，判据是对窗口中心做一次 **system-wide**
+`AXUIElementCopyElementAtPosition`，再要求命中元素的 pid 等于目标 pid。而 system-wide
+那条答的是「这一点上**最前面那扇窗**里是什么」——目标窗口被别的应用盖住时它答的是盖在
+上面那个应用的元素，pid 对不上，这扇窗就被跳过，整条查询报成 `no_windows`
+（`test/resilience.mjs` 三条断言同时红，现场：`aom-blindwindows` 的窗口在用户自己的窗口
+底下）。而这个函数存在的全部意义就是把这种窗口读出来。
+
+**修法**：system-wide 那条留在前面（它顺带排除了「窗口其实在别的 Space 上」这类情形），
+不成立时改问**按 pid 的那条**——它问的是这个应用自己，遮挡与它无关，而这里要找的正是
+「这个应用藏起来、但窗口服务器看得见」的窗口。改后同一台机器、同一时刻，三条断言全绿。
+
+**断言**：`test/resilience.mjs` 原有的三条（绕过树读到那扇窗、空结果带原因、只读到窗口
+自己时说明进不去）——它们本来就是对的，只是以前只在没人挡着的机器上才成立。
+
+### 56. ~~重启之后「遮罩回到屏幕上」偶发红，而现场只有一个空数组~~ 已做
+
+**先补上取证，再谈根因。** 这条断言在全量里红过好几遍，每次留下的现场都是
+`locks: []` 或者 `chip/scrim` 是 undefined——**为什么**一个字都没有。查下来发现产品里
+本来就写着两份诊断，只是**从来没有被读出来过**：
+
+- `SharedState.restoreReport`：helper 重启之后认回锁时，每一条锁走过哪道闸都记了一句话，
+  而它头上的注释写的正是「这里的静默跳过和『本来就没什么可认』长得一模一样，而两者的
+  区别就是这个功能的全部」。它现在出现在 `desktop_session {op:"status"}` 的 `lockRestore` 里。
+- 覆盖层没画出来的原因原来一句都没有。现在每一种退出都留一句话，报成 `overlayHidden`：
+  被临时抑制 / 应用此刻没有 AX 窗口 / **AX 的窗口和窗口服务器列出的对不上**（带上两边的
+  实际数字）/ 读不到几何。
+
+**根因（有了那句话之后，一眼可见）**：`the app's AX window (40,352,560,668) does not match
+any on-screen window the window server lists for it … The window server has: **no on-screen
+window for this pid at all**`。同一时刻 AX 照常答那个矩形、`frontmost` 照常是 true。
+也就是说窗口在，只是**不在当前显示的那个 Space 上**：用户的前台应用是全屏的，那块显示器
+当前显示的是它自己的 Space，而 fixture 的窗口留在桌面 Space 上，
+`CGWindowListCopyWindowInfo([.optionOnScreenOnly])` 因此一扇都不返回。
+
+**产品的行为是对的**：一扇不在当前 Space 上的窗口，用户根本看不见，没有可标记的东西。
+错的是它一声不吭——现在它说得出这句话。
+
+**测试的前提要自己建起来**：那条断言要的是「被托管的窗口此刻在用户看得见的 Space 上」。
+fixture 被叫上前台时（SIGUSR1，模拟"人点了这个应用"）现在给窗口加
+`.moveToActiveSpace`——真实应用被点一下就是这个行为：要么窗口跟到当前 Space，要么系统
+切到窗口所在的 Space，两种结果都满足那个前提。实测：改前在这台机器上稳定红两条
+（`helper pid … 有 0 扇窗`），改后 0 red 0 skipped，覆盖层落在 `[1948,268,560,668]`、
+「接管」在 `[2364,280,132,34]`。
+
+### 57. ~~状态文件是就地截断再写的，helper 被回收时会留下半份，用户的接管随之蒸发~~ 已做
+
+**根因（实测，2026-09-07 全量）**：`writePrivate` 用的是 `data.write(to:)`——**就地截断
+再写**。而 helper 和 MCP server 同生共死，客户端随时回收 server，所以「写到一半进程没了」
+不是理论上的。那一刻 `<sid>.locks.json` 被留成半份，下一个 helper 读它时
+`JSONSerialization` 抛错，**整份锁直接丢掉**。现场（这一轮的诊断刚好补上）：
+`lockRestore=["locks file unreadable"]`，紧跟着 continuity 六条断言同时红——用户按下的接管
+就这么蒸发了，而这套持久化存在的全部意义就是不让它蒸发（第 44 页那条「helper 被回收时，
+人的接管必须活下来」）。
+
+**修法**：先写同目录下的临时文件、设好 0600，再 `rename(2)`。rename 在同一个文件系统上是
+原子的：读的人要么看见旧的一整份，要么看见新的一整份，没有第三种。权限在改名**之前**设，
+所以也不再有「新文件短暂是 0644」那个窗口（`test/contention.mjs` 的权限断言照常）。
+这条路上所有的会话状态都跟着受益：锁与接管态、危险操作的本会话允许、应用同意。
+读那一侧也补了现场：读不动时报出文件多大、开头是什么，半份文件和「格式变了」不再长得一样。
+
+**实测**：改前那一跑必红；改后同一套连跑 12 遍，11 遍 0 red 0 skipped
+（唯一一次红发生在换二进制的那一跑，没有留下现场，之后 11 遍没有再出现）。
+
+### 58. ~~全量里剩下的四处「前提没建起来」，各自都是可以建起来的~~ 已做
+
+「跳过不是绿」这条规矩下，最后四处各有各的原因，但形状是同一个：**前提没建起来就放弃
+（或者和它赛跑输了），而那个前提其实是我们自己能建的**。
+
+- `tapstall`：堵塞中途要投一发真按键，而「拿到前台」和「投出去」之间守卫已经把前台还给
+  用户的应用了，`--expect-front` 于是拒投（现场：`guard refused (front changed at the moment
+  of posting)`）。改成整套「重新激活 → 起一段 stall → 立刻投」重来最多六轮，六轮还投不出去
+  就红并说出每轮前台是谁。
+- `bgpointer`：拖拽探针定睡 1600ms 之后读不到窗口就整段跳过。它是我们自己 spawn 的进程，
+  读不到是该查的事——改成轮询到位（上限 15s），到不了就红。**顺带修掉同一个套件里一条写死
+  Retina 的断言**：无 ref 截图那条判的是 `960x696`（480×348 @2x），窗口落在 1x 显示器上时必红，
+  而红的理由和它要验的「截的是哪一扇窗」毫无关系；现在按「点尺寸 × 这块屏的缩放」判。
+- `takeover`：helper 之死那一段要 fixture 在前台，而它只用 `desktop_app activate` 试 3 秒——
+  那条路在**用户接管期间必然被拒**，也不会把窗口带到当前显示的 Space 上。改成优先走
+  SIGUSR1（应用自己上前台，不经任何闸门，且窗口会 `.moveToActiveSpace`），12 秒内到不了就红。
+
+- `keyhold`：还回窗口里注入的那一发 Shift 必须落在窗口**之内**。窗口是测试缝撑开的
+  （`test_guard_delay` 150ms），而「探到前台翻转」和「键真的投出去」之间还隔着一次
+  `aom-hidkey` 的进程启动——机器忙的时候这段就吃掉整个窗口（现场：`投出去了，但投完回读
+  前台已经变了：RETARGET frontmost=Finder expected=aom-fixture`），一个键都扣不到。
+  窗口放到 350ms（仍远小于扣住上限 500ms，所以验的还是同一条路径），再加最多四轮重试；
+  四轮都没扣到就红，并把每一轮的现场打出来。
+
+四处改完之后各自单跑 0 red 0 skipped（`keyhold` 连跑三遍全绿）。
+
+---
+
+条目数：58（未完成 0 + 已完成 56 + 已判定不可解 2）。
